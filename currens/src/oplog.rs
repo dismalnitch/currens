@@ -2055,6 +2055,14 @@ impl<T> OpLog<T> {
 
     /// How an event's inserts are ordered against concurrent ones at the
     /// same place: by agent name, then sequence number.
+    /// When event `lv` was made, comparably on every replica that has it:
+    /// its Lamport time, then its writer's name and seq, the order
+    /// concurrent writes are decided by. Later events have larger stamps;
+    /// concurrent ones, some order every replica agrees on.
+    pub fn stamp(&self, lv: Lv) -> (u64, (&str, u64)) {
+        (self.lamport(lv), self.order_key(lv))
+    }
+
     pub(crate) fn order_key(&self, lv: Lv) -> (&str, u64) {
         let run = self.run_of(lv);
         (

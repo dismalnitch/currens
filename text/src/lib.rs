@@ -60,7 +60,7 @@ mod units;
 
 mod reconcile;
 
-pub use containers::{Also, Changes, Held, ItemId, ListId, MapId, TextId, Written};
+pub use containers::{Also, Changes, Held, ItemId, ListId, MapId, Stamp, TextId, Written};
 pub use isolates::{Direction, Isolate, IsolateId};
 pub use currens::{Action, ContainerKind, Value, serde_json};
 pub use paragraphs::{Kind, Paragraph};

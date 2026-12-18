@@ -477,6 +477,24 @@ impl<M: Measure> Text<M> {
             .map(|(_, c)| c)
     }
 
+    /// When map `map` was made (a tree's node, say), comparably on every
+    /// replica: for putting things in the order they were made, the same
+    /// everywhere, whatever their place in a list. It stays the same
+    /// through undo and redo, which keep a thing's identity. `None` for
+    /// the root map, or no map of this document's.
+    pub fn made_at(&self, map: MapId) -> Option<Stamp> {
+        let lv = map.0?;
+        if self.log.container_kind(lv) != Some(ContainerKind::Map) {
+            return None;
+        }
+        let (lamport, (writer, seq)) = self.log.stamp(lv);
+        Some(Stamp {
+            lamport,
+            writer: writer.to_string(),
+            seq,
+        })
+    }
+
     /// What `key` in `map` holds, if anything.
     pub fn get(&self, map: MapId, key: &str) -> Option<Held> {
         let by = self.keys.get(map.0, key)?.by;
@@ -563,4 +581,13 @@ impl<M: Measure> Text<M> {
         })
         .map(|(_, c)| c)
     }
+}
+
+/// When something was made, comparably on every replica (see
+/// [`Text::made_at`]): ordered by Lamport time, then by writer and seq.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Stamp {
+    pub lamport: u64,
+    pub writer: String,
+    pub seq: u64,
 }
