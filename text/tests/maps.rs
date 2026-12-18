@@ -250,6 +250,11 @@ proptest! {
                     let (map, key) = (ms[m % ms.len()], KEYS[k as usize]);
                     let before = t.get(map, key);
                     let c = set(t, map, key, v);
+                    if c.is_empty() {
+                        // The value it held already: no step to undo.
+                        prop_assert_eq!(t.get(map, key), before);
+                        continue;
+                    }
                     wire_out(&mut wire, w, &c);
                     let c = t.undo().expect("the set to undo");
                     prop_assert_eq!(t.get(map, key), before);
@@ -316,4 +321,16 @@ proptest! {
         prop_assert_eq!(render(&ts[0]), render(&ts[1]));
         prop_assert_eq!(render(&ts[0]), render(&ts[2]));
     }
+}
+
+/// Setting the value a key already holds writes nothing: no change, no
+/// step, so undo takes back the step before it (#103, ledger #5).
+#[test]
+fn setting_the_same_value_is_no_step() {
+    let mut t = Text::new("a");
+    assert!(!t.set(MapId::ROOT, "k", Value::Int(1)).unwrap().is_empty());
+    assert!(!t.set(MapId::ROOT, "k", Value::Int(2)).unwrap().is_empty());
+    assert!(t.set(MapId::ROOT, "k", Value::Int(2)).unwrap().is_empty());
+    assert!(t.undo().is_some());
+    assert_eq!(t.get(MapId::ROOT, "k"), Some(Held::Value(Value::Int(1))));
 }

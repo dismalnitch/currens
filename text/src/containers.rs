@@ -65,9 +65,10 @@ pub struct Written {
     pub value: Option<Held>,
     /// Who wrote it, by writer name.
     pub writer: String,
-    /// The writes it beat that its writer hadn't seen, latest first. A
-    /// write a writer made after seeing another replaced it, so it isn't
-    /// here.
+    /// Every write it beat that its writer hadn't seen, latest first,
+    /// a writer's earlier ones too: Kat sets a, then b, and Maya's c wins
+    /// without having seen either: `also` is b, then a (#103, ledger #3).
+    /// A write the winner had seen, it replaced, so that isn't here.
     pub also: Vec<Also>,
 }
 
@@ -271,11 +272,19 @@ impl<M: Measure> Text<M> {
     /// of its own, [`set_text`](Self::set_text) or
     /// [`set_map`](Self::set_map). Of writes to a key made at once, the
     /// latest wins everywhere (#70). A step of its own, as any edit is.
+    ///
+    /// Setting the value `key` already holds here writes nothing and
+    /// changes nothing, so it's no step for undo, as with
+    /// [`remove`](Self::remove) (#103, ledger #5). Writes made at once
+    /// that it lost to stay reported in [`written`](Self::written).
     pub fn set(&mut self, map: MapId, key: &str, value: Value) -> Result<Changes, TextError> {
         if matches!(value, Value::Ref(_) | Value::New(_)) {
             return Err(TextError::NotAPlainValue);
         }
         self.check_map(map)?;
+        if self.get(map, key) == Some(Held::Value(value.clone())) {
+            return Ok(Changes::default());
+        }
         self.write(|t| {
             Ok((
                 (),
