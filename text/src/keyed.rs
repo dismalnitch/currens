@@ -17,7 +17,7 @@ use std::cmp::Ordering;
 
 use mamre::cursor::Bias;
 use mamre::{Item, SeekTarget, SumTree, Summary};
-use mamre_egg_walker::{Lv, OpLog};
+use currens::{Lv, OpLog};
 
 /// A map's key: the map (`None` for the root map) and the key's name.
 pub(crate) type Key = (Option<Lv>, String);

@@ -3,8 +3,8 @@
 
 use std::collections::BTreeSet;
 
-use mamre_egg_walker::copies;
-use mamre_egg_walker::{Accountant, AgentId, Change, Lv, Op, OpLog};
+use currens::copies;
+use currens::{Accountant, AgentId, Change, Lv, Op, OpLog};
 use proptest::prelude::*;
 
 /// A writer: its books and document, at its version of the shared log.

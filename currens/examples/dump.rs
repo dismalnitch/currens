@@ -10,7 +10,7 @@ fn main() {
         eprintln!("{path}: {e}");
         std::process::exit(1);
     });
-    match mamre_egg_walker::file::dump::<char>(&bytes) {
+    match currens::file::dump::<char>(&bytes) {
         Ok(shown) => println!("{}", serde_json::to_string_pretty(&shown).unwrap()),
         Err(e) => {
             eprintln!("{path}: {e:?}");

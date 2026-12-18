@@ -3,7 +3,7 @@
 //! through chunks and files as a paste does, it costs references rather
 //! than its text, and what's watched on moved characters follows them.
 
-use mamre_egg_walker::{Accountant, Copied, Follow, Lv, OpLog};
+use currens::{Accountant, Copied, Follow, Lv, OpLog};
 
 /// "abcdef", then "bc" moved to the end as a delete and a paste: the log,
 /// and the version after.
@@ -147,10 +147,10 @@ fn it_follows_after_a_load() {
     let mut books = Accountant::new();
     let mut doc = Vec::new();
     text(&mut books, &log, &v, &mut doc);
-    let mut file = mamre_egg_walker::file::create();
+    let mut file = currens::file::create();
     let doc_now: Vec<char> = doc.clone();
-    mamre_egg_walker::file::save(&mut file, &log, 0, doc_now, &books);
-    let loaded = mamre_egg_walker::file::load::<char>(&file).unwrap();
+    currens::file::save(&mut file, &log, 0, doc_now, &books);
+    let loaded = currens::file::load::<char>(&file).unwrap();
     let snapshot = loaded.snapshot.expect("a snapshot");
     let mut books = snapshot.accountant;
     let mut doc = snapshot.doc;

@@ -12,8 +12,8 @@
 //! they swap a hash of the document: it must match.
 //!
 //! ```text
-//! cargo run --release -p mamre-egg-walker --example peer -- listen 100.70.81.83:7171 cocchi
-//! cargo run --release -p mamre-egg-walker --example peer -- connect 100.70.81.83:7171 lillet
+//! cargo run --release -p currens --example peer -- listen 100.70.81.83:7171 cocchi
+//! cargo run --release -p currens --example peer -- connect 100.70.81.83:7171 lillet
 //! ```
 //!
 //! `EDITS` (default 2000), `MOVES` (percent of edits, default 3) and `SEED`
@@ -26,8 +26,8 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use mamre_egg_walker::sync::{Message, Summary};
-use mamre_egg_walker::{Accountant, OpLog, copies};
+use currens::sync::{Message, Summary};
+use currens::{Accountant, OpLog, copies};
 
 /// What goes on the wire: a sync message; "I'm done typing"; and, once
 /// both are done and have the same events, the document's hash.

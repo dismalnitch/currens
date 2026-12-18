@@ -551,7 +551,7 @@ fn converge<I: Pick>(acts: Vec<Act<I>>) -> Result<(), TestCaseError> {
             r.text
                 .sections()
                 .iter()
-                .filter(|s| s.start == mamre_egg_walker::Start::Heading)
+                .filter(|s| s.start == currens::Start::Heading)
                 .map(|s| (s.at, s.level))
                 .collect()
         })
@@ -718,7 +718,7 @@ fn section_edits_keep_an_outline() {
 }
 
 /// A move, and an insert made inside what it moves at the same time, used
-/// to panic the merge: "origins in a loop", in egg-walker's `copies.rs`,
+/// to panic the merge: "origins in a loop", in currens's `copies.rs`,
 /// with no loop there (mamre#59: the check was a limit on the stack, not a
 /// loop found). Found by the isolates' two-writer test; nothing here is an
 /// isolate.

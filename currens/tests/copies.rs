@@ -13,9 +13,9 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use mamre_egg_walker::copies::{self, Loss};
-use mamre_egg_walker::runs;
-use mamre_egg_walker::{Lv, Op, OpLog, reference};
+use currens::copies::{self, Loss};
+use currens::runs;
+use currens::{Lv, Op, OpLog, reference};
 use proptest::prelude::*;
 
 #[derive(Clone, Debug)]
@@ -372,14 +372,14 @@ proptest! {
             prop_assert_eq!(text(&doc), text(&copies::checkout(&log, &both)), "{:?} to {:?}\n{}", a, b, describe(&log));
         }
         // A replica keeping books, merging each version in turn.
-        let mut books = mamre_egg_walker::Accountant::new();
+        let mut books = currens::Accountant::new();
         let mut doc: Vec<char> = Vec::new();
         let mut lost: Vec<Lv> = Vec::new();
         struct Doc<'a>(&'a mut Vec<char>, &'a mut Vec<Lv>);
-        impl mamre_egg_walker::Sequence<char> for Doc<'_> {
+        impl currens::Sequence<char> for Doc<'_> {
             fn insert(&mut self, pos: usize, items: &[char]) { self.0.insert(pos, items[0]); for (k, &c) in items.iter().enumerate().skip(1) { self.0.insert(pos + k, c); } }
             fn delete(&mut self, range: std::ops::Range<usize>) { self.0.drain(range); }
-            fn move_range(&mut self, range: std::ops::Range<usize>, to: usize) { mamre_egg_walker::Sequence::move_range(self.0, range, to) }
+            fn move_range(&mut self, range: std::ops::Range<usize>, to: usize) { currens::Sequence::move_range(self.0, range, to) }
             fn lost(&mut self, op: Lv, _: Option<Lv>, _: &[std::ops::Range<usize>]) { self.1.push(op); }
         }
         for v in &versions {
@@ -390,7 +390,7 @@ proptest! {
             prop_assert_eq!(text(&doc), text(&copies::checkout(&log, &at)), "replica at {:?}\n{}", at, describe(&log));
             let ids: Vec<Lv> = (0..books.len()).map(|p| books.identities().item(p)).collect();
             prop_assert_eq!(ids, copies::identities(&log, &at), "replica ids at {:?}\n{}", at, describe(&log));
-            let levels: std::collections::BTreeMap<Lv, u8> = books.sections().iter().filter(|s| s.start == mamre_egg_walker::Start::Heading).map(|s| (s.item, s.level)).collect();
+            let levels: std::collections::BTreeMap<Lv, u8> = books.sections().iter().filter(|s| s.start == currens::Start::Heading).map(|s| (s.item, s.level)).collect();
             let want: std::collections::BTreeMap<Lv, u8> = copies::levels(&log, &at)
                 .into_iter()
                 .filter(|(item, _)| copies::identities(&log, &at).contains(item))

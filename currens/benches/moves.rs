@@ -9,13 +9,13 @@
 //!    one by one (an `Accountant`, as `examples/peer.rs` does).
 //! 3. An offline merge: each side edits a lot before they meet.
 //!
-//! `cargo bench -p mamre-egg-walker --bench moves`. `SIZES=10000,100000`
+//! `cargo bench -p currens --bench moves`. `SIZES=10000,100000`
 //! picks the book sizes, in characters; `OFFLINE=` the edits each side
 //! makes apart.
 
 use std::time::{Duration, Instant};
 
-use mamre_egg_walker::{Accountant, Identities, Lv, OpLog};
+use currens::{Accountant, Identities, Lv, OpLog};
 
 /// A small deterministic random source, so every run builds the same book.
 struct Rng(u64);

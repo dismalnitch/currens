@@ -8,7 +8,7 @@
 //! must check out to the same text in both.
 
 use diamond_types::list::OpLog as Diamond;
-use mamre_egg_walker::{Lv, OpLog};
+use currens::{Lv, OpLog};
 use proptest::prelude::*;
 
 #[derive(Clone, Debug)]

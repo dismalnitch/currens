@@ -4,8 +4,8 @@
 // Range moves are research since #68: `--features range-moves` runs these.
 #![cfg(feature = "range-moves")]
 
-use mamre_egg_walker::copies;
-use mamre_egg_walker::{Accountant, Change, Lv, OpLog};
+use currens::copies;
+use currens::{Accountant, Change, Lv, OpLog};
 
 fn typed(log: &mut OpLog<char>, who: &str, text: &str) -> Vec<Lv> {
     let a = log.agent(who);

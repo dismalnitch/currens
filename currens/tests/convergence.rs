@@ -7,7 +7,7 @@
 //! everyone, and every replica must hold the same document, though each
 //! log numbered the events differently.
 
-use mamre_egg_walker::{Anchors, Identities, Lv, Op, OpLog, reference};
+use currens::{Anchors, Identities, Lv, Op, OpLog, reference};
 use proptest::prelude::*;
 
 #[derive(Clone, Debug)]
@@ -330,7 +330,7 @@ fn text(log: &OpLog<char>, v: &[Lv]) -> String {
 fn revived(log: &OpLog<char>, from: &[Lv], to: &[Lv]) -> Vec<(String, u64)> {
     let mut out = Vec::new();
     for change in log.changes(from, to) {
-        if let mamre_egg_walker::Change::Insert { items, first, .. } = change {
+        if let currens::Change::Insert { items, first, .. } = change {
             for k in 0..items.len() {
                 let e = log.event(first + k);
                 out.push((log.agent_name(e.agent).to_string(), e.seq));

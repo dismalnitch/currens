@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use mamre_egg_walker::{Accountant, AgentId, AuthorRange, Change, Lv, OpLog, copies, ranges};
+use currens::{Accountant, AgentId, AuthorRange, Change, Lv, OpLog, copies, ranges};
 use proptest::prelude::*;
 
 struct Writer {

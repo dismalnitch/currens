@@ -11,8 +11,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use mamre_egg_walker::sync::Message;
-use mamre_egg_walker::{Accountant, ContainerKind, Lv, Value};
+use currens::sync::Message;
+use currens::{Accountant, ContainerKind, Lv, Value};
 use mamre_rope::{Measure, Plain, Rope};
 
 use crate::piece::Piece;

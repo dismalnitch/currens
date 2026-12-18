@@ -9,8 +9,8 @@
 //! until nothing new), every peer must have the same events and the same
 //! document.
 
-use mamre_egg_walker::sync::Message;
-use mamre_egg_walker::{Identities, Lv, Op, OpLog, reference};
+use currens::sync::Message;
+use currens::{Identities, Lv, Op, OpLog, reference};
 use proptest::prelude::*;
 
 /// A message on the wire: its bytes.
@@ -434,7 +434,7 @@ proptest! {
 
 /// A summary saying how many events of each agent: built by decoding, the
 /// way one arrives.
-fn summary_of(counts: &[(&str, u64)]) -> mamre_egg_walker::sync::Summary {
+fn summary_of(counts: &[(&str, u64)]) -> currens::sync::Summary {
     use mamre::codec::{Codec, put_str, put_usize, put_varint};
     let mut bytes = Vec::new();
     let counts: Vec<_> = counts.iter().filter(|(_, n)| *n > 0).collect();
@@ -443,5 +443,5 @@ fn summary_of(counts: &[(&str, u64)]) -> mamre_egg_walker::sync::Summary {
         put_str(&mut bytes, name);
         put_varint(&mut bytes, *n);
     }
-    mamre_egg_walker::sync::Summary::decode(&mut &bytes[..]).unwrap()
+    currens::sync::Summary::decode(&mut &bytes[..]).unwrap()
 }

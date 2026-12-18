@@ -482,7 +482,7 @@ impl Accountant {
     /// anything from elsewhere, use [`merge`](Self::merge).
     ///
     /// ```
-    /// use mamre_egg_walker::{Accountant, OpLog};
+    /// use currens::{Accountant, OpLog};
     ///
     /// let mut log = OpLog::new();
     /// let me = log.agent("me");

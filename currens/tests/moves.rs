@@ -8,7 +8,7 @@
 #![cfg(feature = "range-moves")]
 
 // The reference for moves as copies (#20).
-use mamre_egg_walker::{Lv, OpLog, copies as reference};
+use currens::{Lv, OpLog, copies as reference};
 use proptest::prelude::*;
 
 #[derive(Clone, Debug)]
@@ -75,7 +75,7 @@ fn live(log: &OpLog<char>, version: &[Lv]) -> Vec<Lv> {
     }
     let mut deleted = std::collections::HashSet::new();
     for lv in (0..log.len()).filter(|&lv| at[lv]) {
-        if let mamre_egg_walker::Op::Delete { .. } = log.event(lv).op {
+        if let currens::Op::Delete { .. } = log.event(lv).op {
             // Which item it deleted: the reference knows; ask it for the
             // items just before and after.
             let before = reference::identities(log, &log.event(lv).parents);
@@ -88,7 +88,7 @@ fn live(log: &OpLog<char>, version: &[Lv]) -> Vec<Lv> {
     let mut ids: Vec<Lv> = (0..log.len())
         .filter(|&lv| {
             at[lv]
-                && matches!(log.event(lv).op, mamre_egg_walker::Op::Insert { .. })
+                && matches!(log.event(lv).op, currens::Op::Insert { .. })
                 && !deleted.contains(&lv)
         })
         .collect();
@@ -481,8 +481,8 @@ fn crossing_moves_drop_the_later() {
 // ---- The simple walk, against the reference ----
 
 /// Applies `changes` to a document and its identities.
-fn apply(changes: &[mamre_egg_walker::Change<'_, char>], doc: &mut Vec<char>, ids: &mut Vec<Lv>) {
-    use mamre_egg_walker::Change;
+fn apply(changes: &[currens::Change<'_, char>], doc: &mut Vec<char>, ids: &mut Vec<Lv>) {
+    use currens::Change;
     for c in changes {
         c.apply(doc);
         match c {
@@ -509,11 +509,11 @@ fn apply(changes: &[mamre_egg_walker::Change<'_, char>], doc: &mut Vec<char>, id
 /// Applies the mark changes among `changes` to `levels`, checking each
 /// position names its item in the document as changed so far.
 fn apply_marks(
-    changes: &[mamre_egg_walker::Change<'_, char>],
+    changes: &[currens::Change<'_, char>],
     ids: &mut Vec<Lv>,
     levels: &mut std::collections::BTreeMap<Lv, u8>,
 ) {
-    use mamre_egg_walker::Change;
+    use currens::Change;
     let mut doc: Vec<char> = vec!['?'; ids.len()];
     for c in changes {
         if let Change::Mark { item, pos, level } = c {
@@ -584,7 +584,7 @@ fn history(actions: Vec<Action>) -> (OpLog<char>, Vec<Vec<Lv>>) {
                                 log.contains(&v, lv)
                                     && matches!(
                                         log.event(lv).op,
-                                        mamre_egg_walker::Op::Delete { .. }
+                                        currens::Op::Delete { .. }
                                     )
                             })
                             .collect();
@@ -790,7 +790,7 @@ proptest! {
                 prop_assert_eq!(&ids, &want_ids, "changes {:?} to {:?}, in\n{}", from, to, describe(&log));
 
                 // A replica that keeps its identities (and so its blocks).
-                let mut kept = mamre_egg_walker::Identities::new();
+                let mut kept = currens::Identities::new();
                 let mut doc = Vec::new();
                 for c in log.changes_with(&[], from, &mut kept) {
                     c.apply(&mut doc);
@@ -802,7 +802,7 @@ proptest! {
 
                 // An accountant, which keeps the blocks too: to `from`, then
                 // to the merge.
-                let mut books = mamre_egg_walker::Accountant::new();
+                let mut books = currens::Accountant::new();
                 let mut kept_doc = Vec::new();
                 for c in books.merge(&log, from) {
                     c.apply(&mut kept_doc);
@@ -827,7 +827,7 @@ proptest! {
                     .filter_map(|(pos, id)| want_levels.get(id).map(|&l| (pos, *id, l)))
                     .collect();
                 let got_sections: Vec<(usize, Lv, u8)> =
-                    books.sections().iter().filter(|s| s.start == mamre_egg_walker::Start::Heading).map(|s| (s.pos, s.item, s.level)).collect();
+                    books.sections().iter().filter(|s| s.start == currens::Start::Heading).map(|s| (s.pos, s.item, s.level)).collect();
                 prop_assert_eq!(got_sections, want_sections, "sections, in\n{}", describe(&log));
                 prop_assert_eq!(&doc, &want, "changes_with {:?} to {:?}, in\n{}", from, to, describe(&log));
                 prop_assert_eq!(&kept_ids, &want_ids, "changes_with {:?} to {:?}, in\n{}", from, to, describe(&log));
@@ -1036,7 +1036,7 @@ fn a_mark_waits_out_a_delete() {
 /// the same one throughout, by identity.
 #[test]
 fn moving_a_marked_chapter() {
-    use mamre_egg_walker::Accountant;
+    use currens::Accountant;
     let mut log = OpLog::new();
     let me = log.agent("me");
     let mut books = Accountant::new();
@@ -1105,7 +1105,7 @@ fn moving_a_marked_chapter() {
 /// some actions ago (`back`), as a message that was slow to arrive brings:
 /// then the base is often a version neither writer had.
 fn replicas_agree(actions: Vec<(Action, usize)>) -> Result<(), TestCaseError> {
-    use mamre_egg_walker::Accountant;
+    use currens::Accountant;
     let mut log: OpLog<char> = OpLog::new();
     let agents: Vec<_> = ["a", "b", "c"].iter().map(|n| log.agent(n)).collect();
     let mut books: Vec<Accountant> = (0..3).map(|_| Accountant::new()).collect();
@@ -1158,7 +1158,7 @@ fn replicas_agree(actions: Vec<(Action, usize)>) -> Result<(), TestCaseError> {
                                 log.contains(&v, lv)
                                     && matches!(
                                         log.event(lv).op,
-                                        mamre_egg_walker::Op::Delete { .. }
+                                        currens::Op::Delete { .. }
                                     )
                             })
                             .collect();
@@ -1275,7 +1275,7 @@ proptest! {
     /// earlier one. The merge must still be the reference's.
     #[test]
     fn a_merge_from_books_kept_earlier(actions in actions(), picks in prop::collection::vec(any::<prop::sample::Index>(), 6)) {
-        use mamre_egg_walker::Accountant;
+        use currens::Accountant;
         let (log, versions) = history(actions);
         for from in &versions {
             let before: Vec<Lv> = (0..log.len()).filter(|&lv| log.contains(from, lv)).collect();
@@ -1310,14 +1310,14 @@ proptest! {
 
 /// The books, as a replica keeps them, against the reference and against
 /// an accountant that found them from nothing.
-fn books_agree(log: &OpLog<char>, books: &mamre_egg_walker::Accountant, doc: &[char]) {
+fn books_agree(log: &OpLog<char>, books: &currens::Accountant, doc: &[char]) {
     let v = books.version().to_vec();
     assert_eq!(doc, &reference::checkout(log, &v)[..], "document");
     let ids: Vec<Lv> = (0..books.len())
         .map(|i| books.identities().item(i))
         .collect();
     assert_eq!(ids, reference::identities(log, &v), "identities");
-    let mut fresh = mamre_egg_walker::Accountant::new();
+    let mut fresh = currens::Accountant::new();
     fresh.merge(log, &v);
 }
 
@@ -1327,7 +1327,7 @@ fn books_agree(log: &OpLog<char>, books: &mamre_egg_walker::Accountant, doc: &[c
 /// blocks and all: c's typing lands inside a moved block.
 #[test]
 fn a_base_the_replica_never_was_at() {
-    use mamre_egg_walker::Accountant;
+    use currens::Accountant;
     let mut log = OpLog::new();
     let (a, b, c) = (log.agent("a"), log.agent("b"), log.agent("c"));
     let v = log.add_insert(a, &[], 0, "abcdef".chars());
@@ -1359,7 +1359,7 @@ fn a_base_the_replica_never_was_at() {
 /// run does.
 #[test]
 fn a_block_ending_in_a_run() {
-    use mamre_egg_walker::Accountant;
+    use currens::Accountant;
     let mut log = OpLog::new();
     let (a, b) = (log.agent("a"), log.agent("b"));
     let v = log.add_insert(a, &[], 0, "abcdef".chars());
@@ -1419,7 +1419,7 @@ proptest! {
 /// both. (Found by `live_replicas_keep_their_books` at 1,000 cases.)
 #[test]
 fn blocks_showing_the_same_items_stay_two() {
-    use mamre_egg_walker::Accountant;
+    use currens::Accountant;
     let mut log = OpLog::new();
     let (a, b, c) = (log.agent("a"), log.agent("b"), log.agent("c"));
     log.add_insert(a, &[], 0, ['f']);
@@ -1459,7 +1459,7 @@ fn blocks_showing_the_same_items_stay_two() {
 /// elements, as the block's end, cut out, draws nothing where it lies.
 #[test]
 fn a_block_whose_end_was_moved_away() {
-    use mamre_egg_walker::Accountant;
+    use currens::Accountant;
     let mut log = OpLog::new();
     let (a, x, y) = (log.agent("a"), log.agent("x"), log.agent("y"));
     let v = log.add_insert(a, &[], 0, "abcdef".chars());
@@ -1494,7 +1494,7 @@ fn a_block_whose_end_was_moved_away() {
 /// and typing at their front from two places lands outside both.
 #[test]
 fn nested_blocks_both_hiding_their_heads() {
-    use mamre_egg_walker::Accountant;
+    use currens::Accountant;
     let mut log = OpLog::new();
     let (a, y, z) = (log.agent("a"), log.agent("y"), log.agent("z"));
     let v = log.add_insert(a, &[], 0, "abcdef".chars());
@@ -1582,12 +1582,12 @@ fn typing_beside_a_lost_moves_copies_lands_alike_everywhere() {
     let e8 = log.add_move(a, &log.union(&e3, &e6), 0..3, 4);
     let both = log.union(&e7, &e8);
     let e9 = log.add_insert(a, &both, 3, ['z']);
-    let want = mamre_egg_walker::copies::identities(&log, &e9);
+    let want = currens::copies::identities(&log, &e9);
     assert_eq!(want, vec![3, 1, 4, 9, 0, 5, 2]);
     // Every replica, merging however it does, gets there: the window is
     // checked against the reference in debug builds.
     for from in [&e7, &e8, &both, &e2] {
-        let mut books = mamre_egg_walker::Accountant::new();
+        let mut books = currens::Accountant::new();
         let mut doc = Vec::new();
         for c in books.merge(&log, from) {
             c.apply(&mut doc);

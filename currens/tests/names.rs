@@ -1,7 +1,7 @@
 //! Step actions and users in chunks (#84): beside the step ends, in the
 //! extension.
 
-use mamre_egg_walker::{Action, OpLog};
+use currens::{Action, OpLog};
 
 fn named() -> (OpLog<char>, Vec<u8>) {
     let mut log = OpLog::new();

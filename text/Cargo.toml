@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 mamre-rope = { path = "../rope" }
-mamre-egg-walker = { path = "../egg-walker" }
+currens = { path = "../currens" }
 mamre = { path = ".." }
 
 [dev-dependencies]

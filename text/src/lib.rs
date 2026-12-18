@@ -45,8 +45,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 
-use mamre_egg_walker::sync::Message;
-use mamre_egg_walker::{Accountant, AgentId, Change, Copied, Follow, Lv, OpLog, Sequence, file};
+use currens::sync::Message;
+use currens::{Accountant, AgentId, Change, Copied, Follow, Lv, OpLog, Sequence, file};
 use mamre_rope::Measure;
 pub use mamre_rope::{Plain, Rope, Unit, Units};
 
@@ -62,7 +62,7 @@ mod reconcile;
 
 pub use containers::{Also, Changes, Held, ItemId, ListId, MapId, TextId, Written};
 pub use isolates::{Direction, Isolate, IsolateId};
-pub use mamre_egg_walker::{Action, ContainerKind, Value, serde_json};
+pub use currens::{Action, ContainerKind, Value, serde_json};
 pub use paragraphs::{Kind, Paragraph};
 pub use pins::Pin;
 use piece::Piece;
@@ -94,7 +94,7 @@ pub struct Text<M: Measure = Plain> {
     group_from: Lv,
     /// Where the tree puts each node (#71), as last reported: a list a
     /// node leaves or joins changed, though nothing was written in it.
-    placed: HashMap<Lv, mamre_egg_walker::Placed>,
+    placed: HashMap<Lv, currens::Placed>,
     /// Whether the document has made a node yet: until it has, there's no
     /// tree to work out.
     trees: bool,
@@ -102,7 +102,7 @@ pub struct Text<M: Measure = Plain> {
     keys: keyed::Keys,
     /// Each list's items as they are now, worked out again only when an
     /// event changes the list (mamre#103).
-    lists_now: HashMap<Lv, Vec<(Lv, mamre_egg_walker::Value)>>,
+    lists_now: HashMap<Lv, Vec<(Lv, currens::Value)>>,
 }
 
 /// What an edit did to the text, in byte offsets, in order: each as the
@@ -168,7 +168,7 @@ pub struct Section {
     pub at: usize,
     pub level: u8,
     /// Whether its heading shows, and if not, how it's shown (#19).
-    pub start: mamre_egg_walker::Start,
+    pub start: currens::Start,
 }
 
 /// A step in the history (#84): one undo's worth of edits.
@@ -704,7 +704,7 @@ impl<M: Measure> Text<M> {
     fn item_bytes(&self, items: Range<Lv>) -> usize {
         items
             .map(|x| match self.log.event(x).op {
-                mamre_egg_walker::Op::Insert {
+                currens::Op::Insert {
                     item: Piece::Char(c),
                     ..
                 } => c.len_utf8(),
@@ -1336,7 +1336,7 @@ impl<M: Measure> Text<M> {
     /// [`root`]), so a moved section keeps it. Where two show with one
     /// root (two writers moved it at once), the first keeps it and the
     /// rest go by their headings.
-    fn section_items(&self) -> Vec<(SectionId, mamre_egg_walker::Section)> {
+    fn section_items(&self) -> Vec<(SectionId, currens::Section)> {
         let mut seen = std::collections::HashSet::new();
         self.books
             .sections()
@@ -1456,7 +1456,7 @@ impl<M: Measure> Text<M> {
             let headings: Vec<(usize, u8)> = t
                 .sections()
                 .into_iter()
-                .filter(|s| moved.contains(&s.at) && s.start == mamre_egg_walker::Start::Heading)
+                .filter(|s| moved.contains(&s.at) && s.start == currens::Start::Heading)
                 .filter(|s| Kind::of(s.level).is_heading() && shift(s.level) != s.level)
                 .map(|s| (s.at, shift(s.level)))
                 .collect();

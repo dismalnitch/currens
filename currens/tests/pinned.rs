@@ -2,7 +2,7 @@
 //! of it by default (#85, as #79 decided), on every replica. Undo puts it
 //! back, and one only partly moved stays where it was.
 
-use mamre_egg_walker::{Accountant, AgentId, Change, Lv, OpLog};
+use currens::{Accountant, AgentId, Change, Lv, OpLog};
 
 struct Writer {
     me: AgentId,
@@ -141,9 +141,9 @@ fn they_follow_on_another_replica() {
 fn they_follow_after_a_load() {
     let (mut log, mut w, c, r) = three();
     w.move_items(&mut log, 4..8, 13);
-    let mut file = mamre_egg_walker::file::create();
-    mamre_egg_walker::file::save(&mut file, &log, 0, w.doc.clone(), &w.books);
-    let loaded = mamre_egg_walker::file::load::<char>(&file).unwrap();
+    let mut file = currens::file::create();
+    currens::file::save(&mut file, &log, 0, w.doc.clone(), &w.books);
+    let loaded = currens::file::load::<char>(&file).unwrap();
     let snapshot = loaded.snapshot.expect("a snapshot");
     let mut again = Writer {
         me: w.me,
@@ -177,7 +177,7 @@ fn one_made_while_it_moved_follows() {
 
 // ---- What a move touched (#85) ----
 
-use mamre_egg_walker::{Pin, Touch, Touched};
+use currens::{Pin, Touch, Touched};
 
 fn touched(pin: Pin, touch: Touch) -> Touched {
     Touched { pin, touch }
@@ -326,9 +326,9 @@ fn a_repin_round_trips_in_a_chunk() {
 #[test]
 fn a_repin_survives_a_load() {
     let (log, w, c) = repinned();
-    let mut file = mamre_egg_walker::file::create();
-    mamre_egg_walker::file::save(&mut file, &log, 0, w.doc.clone(), &w.books);
-    let loaded = mamre_egg_walker::file::load::<char>(&file).unwrap();
+    let mut file = currens::file::create();
+    currens::file::save(&mut file, &log, 0, w.doc.clone(), &w.books);
+    let loaded = currens::file::load::<char>(&file).unwrap();
     let snapshot = loaded.snapshot.expect("a snapshot");
     let mut again = Writer {
         me: w.me,
@@ -342,7 +342,7 @@ fn a_repin_survives_a_load() {
 
 // ---- Many writers ----
 
-use mamre_egg_walker::Follow;
+use currens::Follow;
 use proptest::prelude::*;
 
 #[derive(Clone, Debug)]

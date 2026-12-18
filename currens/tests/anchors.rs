@@ -6,7 +6,7 @@
 //! the paragraph is deleted the anchor is parked; after the delete is
 //! undone it is back on the very same item, wherever that is now.
 
-use mamre_egg_walker::{Anchors, Identities, Lv, Op, OpLog};
+use currens::{Anchors, Identities, Lv, Op, OpLog};
 
 /// A replica: its log, its document at a version, and what's kept beside
 /// the document.

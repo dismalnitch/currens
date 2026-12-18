@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use mamre_egg_walker::{Accountant, AgentId, Change, Comment, CommentState, Lv, OpLog, copies};
+use currens::{Accountant, AgentId, Change, Comment, CommentState, Lv, OpLog, copies};
 use proptest::prelude::*;
 
 struct Writer {
@@ -357,7 +357,7 @@ proptest! {
 /// Whether both of comment `c`'s end items show.
 fn ends_live(log: &OpLog<char>, c: Lv, ids: &BTreeSet<Lv>) -> bool {
     match log.event(c).op {
-        mamre_egg_walker::Op::Aside(mamre_egg_walker::Aside::CommentAdd { start, end }) => {
+        currens::Op::Aside(currens::Aside::CommentAdd { start, end }) => {
             ids.contains(&start) && ids.contains(&end)
         }
         _ => false,

@@ -2,15 +2,15 @@
 //! diamond-types and egg-walker, checked to check out to exactly the same
 //! text, and timed.
 //!
-//! Fetch the traces first: `egg-walker/benchmark_data/fetch.sh`. Then
-//! `cargo bench -p mamre-egg-walker --bench traces`.
+//! Fetch the traces first: `currens/benchmark_data/fetch.sh`. Then
+//! `cargo bench -p currens --bench traces`.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use diamond_types::list::OpLog as Diamond;
 use diamond_types::list::operation::OpKind;
-use mamre_egg_walker::{Lv, Op, OpLog, Sequence};
+use currens::{Lv, Op, OpLog, Sequence};
 use mamre_rope::Rope;
 
 const TRACES: [(&str, &str); 7] = [

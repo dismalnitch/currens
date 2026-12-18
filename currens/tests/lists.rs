@@ -3,7 +3,7 @@
 //! latest, so the later of two moves at once wins, and an undo of a move
 //! wins over a move made since.
 
-use mamre_egg_walker::{Accountant, AgentId, ContainerKind, Lv, OpLog, Value};
+use currens::{Accountant, AgentId, ContainerKind, Lv, OpLog, Value};
 use proptest::prelude::*;
 
 struct Replica {

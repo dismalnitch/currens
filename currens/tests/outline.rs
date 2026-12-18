@@ -2,8 +2,8 @@
 //! place by default; policies can carry it on or fold it; every deletion
 //! that leaves a section headless is reported once, and so is its end.
 
-use mamre_egg_walker::copies;
-use mamre_egg_walker::{
+use currens::copies;
+use currens::{
     Accountant, Ambiguity, Lv, Next, Op, OpLog, Policy, Resolution, Section, Start,
 };
 use proptest::prelude::*;
@@ -241,9 +241,9 @@ fn headless_sections_are_saved_with_the_books() {
     let v = log.add_delete(a, &v, 9..10);
     let v = log.add_delete(a, &v, 5..6);
     r.merge(&log, &v);
-    let mut file = mamre_egg_walker::file::create();
-    mamre_egg_walker::file::save(&mut file, &log, 0, r.doc.iter().cloned(), &r.books);
-    let loaded = mamre_egg_walker::file::load::<char>(&file).unwrap();
+    let mut file = currens::file::create();
+    currens::file::save(&mut file, &log, 0, r.doc.iter().cloned(), &r.books);
+    let loaded = currens::file::load::<char>(&file).unwrap();
     let back = loaded.snapshot.unwrap().accountant;
     assert_eq!(back.sections(), r.books.sections());
     assert_eq!(back.headless(), vec![5, 9]);

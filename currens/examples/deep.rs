@@ -1,7 +1,7 @@
 //! Scratch: moves nested `N` deep. Each round types a character at the
 //! end, then moves everything before it to after it: that block holds
 //! the last one, so they nest.
-use mamre_egg_walker::{Accountant, OpLog};
+use currens::{Accountant, OpLog};
 use std::time::Instant;
 fn main() {
     let n: usize = std::env::var("N").map_or(1000, |s| s.parse().unwrap());
@@ -34,7 +34,7 @@ fn main() {
     println!("merge-checkout {:?}, {} chars", t.elapsed(), merged.len());
     if std::env::var("REF").is_ok() {
         let t = Instant::now();
-        let r = mamre_egg_walker::reference::checkout(&log, &all);
+        let r = currens::reference::checkout(&log, &all);
         println!("reference {:?}, matches: {}", t.elapsed(), r == merged);
     }
     let t = Instant::now();

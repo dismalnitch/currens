@@ -1,7 +1,7 @@
 //! Trees (#71) in the log: a node is a map a list's insert makes, and a
 //! move to another list is a reference to it put there.
 
-use mamre_egg_walker::{ContainerKind, OpLog, Placed, Value};
+use currens::{ContainerKind, OpLog, Placed, Value};
 
 #[test]
 fn a_chunk_with_a_node_reads_back_byte_for_byte() {

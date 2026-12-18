@@ -1,7 +1,7 @@
 //! Pastes (#36): an insert of copies, each remembering its source. The
 //! engines see only inserts; chunks carry the source by identity.
 
-use mamre_egg_walker::{Lv, OpLog, copies};
+use currens::{Lv, OpLog, copies};
 
 fn text(log: &OpLog<char>) -> String {
     copies::checkout(log, log.version()).into_iter().collect()

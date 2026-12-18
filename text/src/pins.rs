@@ -34,7 +34,7 @@
 
 use std::ops::Range;
 
-use mamre_egg_walker::{ContainerKind, Follow, Lv, Value};
+use currens::{ContainerKind, Follow, Lv, Value};
 use mamre_rope::Measure;
 
 use crate::containers::{Changes, ListId, MapId};

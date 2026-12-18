@@ -2,8 +2,8 @@
 //! at any byte must lose only the save it cut off, a damaged byte must be
 //! caught, and a chunk must sync a log as `pull` does.
 
-use mamre_egg_walker::file::{self, Loaded};
-use mamre_egg_walker::{Accountant, Lv, Op, OpLog};
+use currens::file::{self, Loaded};
+use currens::{Accountant, Lv, Op, OpLog};
 use proptest::prelude::*;
 
 #[derive(Clone, Debug)]
