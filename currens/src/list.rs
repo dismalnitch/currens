@@ -76,66 +76,71 @@ impl<T: Clone> OpLog<T> {
         let own = self.list_log(list);
         let mut books = Accountant::new();
         books.merge(&own, version);
-        let ids = books.identities();
         let seen = self.closure(version);
-        // When each place came alive: its insert, or the latest undelete
-        // that brought it back.
-        let key = |lv: Lv| (self.lamport(lv), self.order_key(lv));
         let mut alive: HashMap<Lv, Lv> = HashMap::new();
         for run in own.runs.iter().filter(|r| r.target.is_none()) {
             if let RunOp::Undelete { target, len } = run.op {
                 for k in 0..len {
                     let u = run.start + k;
-                    if !seen[u] {
-                        continue;
-                    }
-                    let place = books.deleted_by(&own, target + k);
-                    let e = alive.entry(place).or_insert(u);
-                    if key(u) > key(*e) {
-                        *e = u;
+                    if seen[u] {
+                        self.revived(&mut alive, books.deleted_by(&own, target + k), u);
                     }
                 }
             }
         }
-        let mut places: Vec<Place> = (0..ids.len())
+        self.places_of(&books, &alive)
+            .into_iter()
+            .map(|(p, came)| (p, (self.lamport(came), self.order_key(came))))
+            .collect()
+    }
+
+    /// Notes that undelete `u` brought `place` back: when each place came
+    /// alive is its insert, or the latest undelete that brought it back.
+    pub(crate) fn revived(&self, alive: &mut HashMap<Lv, Lv>, place: Lv, u: Lv) {
+        let key = |lv: Lv| (self.lamport(lv), self.order_key(lv));
+        let e = alive.entry(place).or_insert(u);
+        if key(u) > key(*e) {
+            *e = u;
+        }
+    }
+
+    /// A list's places from its books and when each came back (`alive`,
+    /// by [`revived`](Self::revived)): each with the event it came alive
+    /// by, and whether it shows by this list alone.
+    pub(crate) fn places_of(&self, books: &Accountant, alive: &HashMap<Lv, Lv>) -> Vec<(Place, Lv)> {
+        let ids = books.identities();
+        let key = |lv: Lv| (self.lamport(lv), self.order_key(lv));
+        let mut places: Vec<(Place, Lv)> = (0..ids.len())
             .map(|pos| {
                 let place = ids.item(pos);
-                Place {
+                let came = alive
+                    .get(&place)
+                    .copied()
+                    .filter(|&u| key(u) > key(place))
+                    .unwrap_or(place);
+                let p = Place {
                     pos,
                     place,
                     item: self.list_item(place),
                     shown: false,
                     value: self.list_value(place).expect("a list's insert").clone(),
-                }
+                };
+                (p, came)
             })
             .collect();
-        let came = |p: &Place| {
-            let lv = alive
-                .get(&p.place)
-                .copied()
-                .filter(|&u| key(u) > key(p.place))
-                .unwrap_or(p.place);
-            key(lv)
-        };
         let mut best: HashMap<Lv, usize> = HashMap::new();
-        for (i, p) in places.iter().enumerate() {
+        for (i, (p, came)) in places.iter().enumerate() {
             match best.get(&p.item) {
-                Some(&j) if came(&places[j]) >= came(p) => {}
+                Some(&j) if key(places[j].1) >= key(*came) => {}
                 _ => {
                     best.insert(p.item, i);
                 }
             }
         }
         for i in best.into_values() {
-            places[i].shown = true;
+            places[i].0.shown = true;
         }
         places
-            .into_iter()
-            .map(|p| {
-                let c = came(&p);
-                (p, c)
-            })
-            .collect()
     }
 
     /// Where an insert at index `index` of the items shown at `version`
@@ -223,7 +228,7 @@ impl<T: Clone> OpLog<T> {
     /// Deletes `places` (each in its list, at its position at `parents`),
     /// in that order: an undo brings them back in the same order, so the
     /// last comes alive last.
-    fn delete_places(&mut self, agent: crate::AgentId, parents: &[Lv], places: &[(Lv, Place)]) -> Vec<Lv> {
+    pub(crate) fn delete_places(&mut self, agent: crate::AgentId, parents: &[Lv], places: &[(Lv, Place)]) -> Vec<Lv> {
         let mut v = parents.to_vec();
         let mut gone: Vec<(Lv, usize)> = Vec::new();
         for (l, p) in places {

@@ -67,6 +67,13 @@ impl<T: Clone> OpLog<T> {
                 }
             }
         }
+        self.place_nodes(all)
+    }
+
+    /// Where the tree puts each node, from every live place of one, with
+    /// when it came alive: the latest wins, unless it would put the node
+    /// under itself.
+    pub(crate) fn place_nodes<K: Ord>(&self, mut all: Vec<(K, Lv, Lv, Lv)>) -> HashMap<Lv, Placed> {
         all.sort_by(|a, b| a.0.cmp(&b.0));
         let mut placed = HashMap::new();
         for (_, list, place, node) in all {
@@ -85,7 +92,7 @@ impl<T: Clone> OpLog<T> {
 
     /// Whether putting `node` in `list` would make it its own ancestor,
     /// with the nodes `placed` as they are.
-    fn would_cycle(&self, node: Lv, list: Lv, placed: &HashMap<Lv, Placed>) -> bool {
+    pub(crate) fn would_cycle(&self, node: Lv, list: Lv, placed: &HashMap<Lv, Placed>) -> bool {
         let mut map = self.home(list);
         while let Some(m) = map {
             if m == node {

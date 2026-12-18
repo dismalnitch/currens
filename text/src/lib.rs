@@ -92,17 +92,11 @@ pub struct Text<M: Measure = Plain> {
     texts: HashMap<Lv, containers::Inner>,
     /// Where the history was when the editor's outermost group began.
     group_from: Lv,
-    /// Where the tree puts each node (#71), as last reported: a list a
-    /// node leaves or joins changed, though nothing was written in it.
-    placed: HashMap<Lv, currens::Placed>,
-    /// Whether the document has made a node yet: until it has, there's no
-    /// tree to work out.
-    trees: bool,
     /// Every map's keys as they are now, kept as events land (mamre#103).
     keys: keyed::Keys,
-    /// Each list's items as they are now, worked out again only when an
-    /// event changes the list (mamre#103).
-    lists_now: HashMap<Lv, Vec<(Lv, currens::Value)>>,
+    /// Every list's places and the tree's placement (#71) as they are
+    /// now, worked out again only from what's new (mamre#103).
+    lists: currens::ListState,
 }
 
 /// What an edit did to the text, in byte offsets, in order: each as the
@@ -606,10 +600,8 @@ impl<M: Measure> Text<M> {
             markers: isolates::Markers::default(),
             texts: HashMap::new(),
             group_from: 0,
-            placed: HashMap::new(),
-            trees: false,
             keys: keyed::Keys::default(),
-            lists_now: HashMap::new(),
+            lists: currens::ListState::new(),
         }
     }
 
@@ -1606,10 +1598,8 @@ impl<M: Measure> Text<M> {
             markers: isolates::Markers::default(),
             texts: HashMap::new(),
             group_from: 0,
-            placed: HashMap::new(),
-            trees: false,
             keys: keyed::Keys::default(),
-            lists_now: HashMap::new(),
+            lists: currens::ListState::new(),
         };
         if let Some(snapshot) = loaded.snapshot {
             let mut doc = String::new();

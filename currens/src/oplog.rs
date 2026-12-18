@@ -657,33 +657,7 @@ impl<T: Clone> OpLog<T> {
     /// and Lamport times.
     pub fn list_log(&self, list: Lv) -> OpLog<Value> {
         assert_eq!(self.container_kind(list), Some(ContainerKind::List), "{list} isn't a list");
-        let runs = self
-            .runs
-            .iter()
-            .map(|run| {
-                let own = |op: RunOp<Value>| (None, op);
-                let (target, op) = match &run.op {
-                    _ if run.target != Some(list) => (Some(list), RunOp::Foreign { len: run.len() }),
-                    RunOp::Values { pos, values } => own(RunOp::Insert {
-                        pos: *pos,
-                        items: values.clone(),
-                    }),
-                    &RunOp::Delete { pos, len } => own(RunOp::Delete { pos, len }),
-                    &RunOp::Undelete { target, len } => own(RunOp::Undelete { target, len }),
-                    &RunOp::Undo { target } => own(RunOp::Undo { target }),
-                    _ => unreachable!("a list holds value inserts, deletes and undeletes"),
-                };
-                Run {
-                    agent: run.agent,
-                    seq: run.seq,
-                    start: run.start,
-                    parents: run.parents.clone(),
-                    op,
-                    lamport: run.lamport,
-                    target,
-                }
-            })
-            .collect();
+        let runs = self.runs.iter().map(|run| Self::list_run(list, run)).collect();
         let lineage = self
             .lineage
             .iter()
@@ -703,6 +677,71 @@ impl<T: Clone> OpLog<T> {
             users: self.users.clone(),
             depth: self.depth.clone(),
             lineage,
+        }
+    }
+
+    /// Brings `into`, list `list`'s own log as [`list_log`](Self::list_log)
+    /// made it (or an empty log), up to this one, projecting only the runs
+    /// it hasn't: its last again, as it may have grown since. What a merge
+    /// reads is kept whole; the steps (#14, #84), which it doesn't, aren't
+    /// copied.
+    pub(crate) fn project_list(&self, list: Lv, into: &mut OpLog<Value>) {
+        let from = into.runs.len().saturating_sub(1);
+        into.runs.truncate(from);
+        let start = self.runs.get(from).map_or(self.len(), |r| r.start);
+        into.runs.extend(self.runs[from..].iter().map(|run| Self::list_run(list, run)));
+        into.spans.resize_with(self.spans.len(), Default::default);
+        for (a, spans) in self.spans.iter().enumerate() {
+            // The stretch each agent had going at `start`, and every after:
+            // an agent's events are numbered in the order of its seqs, so
+            // this looks back only over what's new.
+            let first = spans
+                .iter()
+                .rev()
+                .find(|(_, (lv, _))| *lv < start)
+                .map_or(0, |(&seq, _)| seq);
+            for (&seq, &span) in spans.range(first..) {
+                into.spans[a].insert(seq, span);
+            }
+        }
+        for (&k, &v) in self.lineage.range(start..) {
+            if self.target(k) == Some(list) {
+                into.lineage.insert(k, v);
+            }
+        }
+        into.agents.clone_from(&self.agents);
+        into.by_name.clone_from(&self.by_name);
+        into.next_seq.clone_from(&self.next_seq);
+        into.frontier.clone_from(&self.frontier);
+        into.naming.clone_from(&self.naming);
+        into.users.clone_from(&self.users);
+        into.depth.clone_from(&self.depth);
+        into.step_ends.resize_with(self.step_ends.len(), Default::default);
+        into.step_names.resize_with(self.step_names.len(), Default::default);
+    }
+
+    /// Run `run` as list `list`'s own log has it.
+    fn list_run(list: Lv, run: &Run<T>) -> Run<Value> {
+        let own = |op: RunOp<Value>| (None, op);
+        let (target, op) = match &run.op {
+            _ if run.target != Some(list) => (Some(list), RunOp::Foreign { len: run.len() }),
+            RunOp::Values { pos, values } => own(RunOp::Insert {
+                pos: *pos,
+                items: values.clone(),
+            }),
+            &RunOp::Delete { pos, len } => own(RunOp::Delete { pos, len }),
+            &RunOp::Undelete { target, len } => own(RunOp::Undelete { target, len }),
+            &RunOp::Undo { target } => own(RunOp::Undo { target }),
+            _ => unreachable!("a list holds value inserts, deletes and undeletes"),
+        };
+        Run {
+            agent: run.agent,
+            seq: run.seq,
+            start: run.start,
+            parents: run.parents.clone(),
+            op,
+            lamport: run.lamport,
+            target,
         }
     }
 

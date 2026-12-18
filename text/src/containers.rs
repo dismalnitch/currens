@@ -190,58 +190,23 @@ impl<M: Measure> Text<M> {
         fresh: Lv,
     ) -> (Vec<(TextId, Vec<Edit>)>, Vec<(MapId, Vec<String>)>, Vec<ListId>) {
         let mut dirty: BTreeSet<Lv> = BTreeSet::new();
-        let mut lists: BTreeSet<Lv> = BTreeSet::new();
         let mut maps: BTreeMap<Option<Lv>, BTreeSet<String>> = BTreeMap::new();
-        // Lists to work out again: the ones that changed, and new ones.
-        let mut made_lists: BTreeSet<Lv> = BTreeSet::new();
         for lv in fresh..self.log.len() {
             if let Some((map, key, value)) = self.log.write(lv) {
                 maps.entry(map).or_default().insert(key.to_string());
                 self.keys.write(&self.log, map, key, lv);
-                match value {
-                    Some(Value::New(ContainerKind::Text)) => {
-                        self.texts.entry(lv).or_insert_with(Inner::new);
-                    }
-                    Some(Value::New(ContainerKind::List)) => {
-                        made_lists.insert(lv);
-                    }
-                    _ => {}
+                if let Some(Value::New(ContainerKind::Text)) = value {
+                    self.texts.entry(lv).or_insert_with(Inner::new);
                 }
-            } else if let Some(t) = self.log.target(lv) {
-                if self.log.container_kind(t) == Some(ContainerKind::List) {
-                    lists.insert(t);
-                    if self.log.is_node(lv) {
-                        self.trees = true;
-                    }
-                } else {
-                    dirty.insert(t);
-                }
+            } else if let Some(t) = self.log.target(lv)
+                && self.log.container_kind(t) == Some(ContainerKind::Text)
+            {
+                dirty.insert(t);
             }
         }
-        // A node (#71) that moved, left or joined the tree changed the
-        // lists it left and joined, whichever list the events were in.
-        if self.trees && !lists.is_empty() {
-            let placed = self.log.placement(self.log.version());
-            for (node, at) in &placed {
-                if self.placed.get(node) != Some(at) {
-                    lists.insert(at.list);
-                    if let Some(was) = self.placed.get(node) {
-                        lists.insert(was.list);
-                    }
-                }
-            }
-            for (node, was) in &self.placed {
-                if !placed.contains_key(node) {
-                    lists.insert(was.list);
-                }
-            }
-            self.placed = placed;
-        }
-        let version = self.books.version().to_vec();
-        for &l in lists.iter().chain(&made_lists) {
-            let items = self.log.list(l, &version);
-            self.lists_now.insert(l, items);
-        }
+        // The lists events changed, and those a node (#71) moved out of or
+        // into, whichever list the events were in.
+        let lists = self.lists.catch_up(&self.log);
         let mut texts = Vec::new();
         for t in dirty {
             let log = self.log.container_log(t);
@@ -368,10 +333,7 @@ impl<M: Measure> Text<M> {
         if self.log.container_kind(list.0) != Some(ContainerKind::List) {
             return Err(TextError::NoSuchList(list));
         }
-        Ok(match self.lists_now.get(&list.0) {
-            Some(items) => items.clone(),
-            None => self.log.list(list.0, self.books.version()),
-        })
+        Ok(self.lists.list(list.0).expect("every list is kept"))
     }
 
     /// List `list`'s items, in order, each once: its id (the same through
@@ -400,7 +362,8 @@ impl<M: Measure> Text<M> {
             return Err(TextError::IndexOutOfBounds { index, len });
         }
         self.write(|t| {
-            let v = t.log.list_insert(list.0, t.me, t.books.version(), index, vec![Value::New(ContainerKind::Map)]);
+            let parents = t.books.version().to_vec();
+            let v = t.lists.insert(&mut t.log, list.0, t.me, &parents, index, vec![Value::New(ContainerKind::Map)]);
             Ok((MapId(Some(v[0])), v))
         })
     }
@@ -409,11 +372,10 @@ impl<M: Measure> Text<M> {
     /// `None` if it isn't in the tree.
     pub fn node_place(&self, node: MapId) -> Option<(ListId, usize)> {
         let n = node.0.filter(|&n| self.log.is_node(n))?;
-        let version = self.books.version();
-        let at = *self.log.placement(version).get(&n)?;
+        let at = *self.lists.placement().get(&n)?;
         let index = self
-            .log
-            .list_places(at.list, version)
+            .lists
+            .places(at.list)?
             .iter()
             .filter(|p| p.shown)
             .position(|p| p.place == at.place)?;
@@ -438,14 +400,17 @@ impl<M: Measure> Text<M> {
         let len = self.check_list(list)?.len();
         let (from, _) = self.node_place(node).ok_or(TextError::NotANode(node))?;
         let n = node.0.expect("a node is a map made in a list");
-        if !self.log.can_place(n, list.0, self.books.version()) {
+        if !self.lists.can_place(&self.log, n, list.0) {
             return Err(TextError::UnderItself);
         }
         let len = if from == list { len - 1 } else { len };
         if index > len {
             return Err(TextError::IndexOutOfBounds { index, len });
         }
-        self.write(|t| Ok(((), t.log.tree_move(n, t.me, t.books.version(), list.0, index))))
+        self.write(|t| {
+            let parents = t.books.version().to_vec();
+            Ok(((), t.lists.move_node(&mut t.log, n, t.me, &parents, list.0, index)))
+        })
             .map(|(_, c)| c)
     }
 
@@ -460,7 +425,10 @@ impl<M: Measure> Text<M> {
         if values.iter().any(|v| matches!(v, Value::Ref(_) | Value::New(_))) {
             return Err(TextError::NotAPlainValue);
         }
-        self.write(|t| Ok(((), t.log.list_insert(list.0, t.me, t.books.version(), index, values))))
+        self.write(|t| {
+            let parents = t.books.version().to_vec();
+            Ok(((), t.lists.insert(&mut t.log, list.0, t.me, &parents, index, values)))
+        })
             .map(|(_, c)| c)
     }
 
@@ -471,7 +439,10 @@ impl<M: Measure> Text<M> {
         if index >= len {
             return Err(TextError::IndexOutOfBounds { index, len });
         }
-        self.write(|t| Ok(((), t.log.list_remove(list.0, t.me, t.books.version(), index))))
+        self.write(|t| {
+            let parents = t.books.version().to_vec();
+            Ok(((), t.lists.remove(&mut t.log, list.0, t.me, &parents, index)))
+        })
             .map(|(_, c)| c)
     }
 
@@ -488,7 +459,10 @@ impl<M: Measure> Text<M> {
         if to >= len {
             return Err(TextError::IndexOutOfBounds { index: to, len: len - 1 });
         }
-        self.write(|t| Ok(((), t.log.list_move(list.0, t.me, t.books.version(), from, to))))
+        self.write(|t| {
+            let parents = t.books.version().to_vec();
+            Ok(((), t.lists.move_item(&mut t.log, list.0, t.me, &parents, from, to)))
+        })
             .map(|(_, c)| c)
     }
 
