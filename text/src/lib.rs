@@ -82,6 +82,9 @@ pub struct Text<M: Measure = Plain> {
     me: AgentId,
     /// How many of the history's events the file holds.
     saved: usize,
+    /// Whether the text has a file it appends to ([`Text::append`]): it was
+    /// opened from one, or has started one.
+    in_file: bool,
     /// How many anchors watch each character.
     watchers: HashMap<Lv, usize>,
     /// The sequence's markers, which the rope leaves out: where the
@@ -547,6 +550,15 @@ impl Text {
         Text::open_with_measure(writer, bytes)
     }
 
+    /// Opens a file to keep appending to ([`append`](Self::append)): the
+    /// text, and how many of the file's bytes are good. A save cut off
+    /// partway leaves bytes after the good ones that loading stops at, so
+    /// whatever's appended after them would never be read: cut the file to
+    /// `good` before appending.
+    pub fn open_to_append(writer: &str, bytes: &[u8]) -> Result<(Text, usize), OpenError> {
+        Text::open_to_append_with_measure(writer, bytes)
+    }
+
     /// The text a file holds, read from its last snapshot without reading
     /// its history: what [`open`](Self::open) would give, at the cost of
     /// the text's size, not the history's. `None` when that can't be
@@ -596,6 +608,7 @@ impl<M: Measure> Text<M> {
             books: Accountant::new(),
             me,
             saved: 0,
+            in_file: false,
             watchers: HashMap::new(),
             markers: isolates::Markers::default(),
             texts: HashMap::new(),
@@ -1645,16 +1658,46 @@ impl<M: Measure> Text<M> {
         }
         let doc = self.markers.pieces(self.rope.chars());
         self.saved = file::save(file, &self.log, self.saved, doc, &self.books);
+        self.in_file = true;
+    }
+
+    /// What to append to the file this text was opened from
+    /// ([`open_to_append`](Text::open_to_append)), or last saved or
+    /// appended to: the history since, and with `snapshot`, the text as it
+    /// is now. Without one, a save costs only what changed; opening then
+    /// reads the history since the last snapshot again, so take one now
+    /// and then (when the text is closed, say). A text with no file yet
+    /// starts one: its first append is a whole file.
+    pub fn append(&mut self, snapshot: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        if !self.in_file {
+            out = file::create();
+            self.saved = 0;
+            self.in_file = true;
+        }
+        if snapshot {
+            let doc = self.markers.pieces(self.rope.chars());
+            self.saved = file::save(&mut out, &self.log, self.saved, doc, &self.books);
+        } else {
+            self.saved = file::save_events(&mut out, &self.log, self.saved);
+        }
+        out
     }
 
     /// Opens a file `save` wrote, counting what `M` counts: as
     /// [`Text::open`]. The measure isn't in the file: open it however the
     /// document wants it counted.
     pub fn open_with_measure(writer: &str, bytes: &[u8]) -> Result<Self, OpenError> {
+        Self::open_to_append_with_measure(writer, bytes).map(|(t, _)| t)
+    }
+
+    /// [`Text::open_to_append`], counting what `M` counts.
+    pub fn open_to_append_with_measure(writer: &str, bytes: &[u8]) -> Result<(Self, usize), OpenError> {
         let loaded = file::load::<Piece>(bytes).map_err(|e| match e {
             file::LoadError::NotAFile => OpenError::NotAFile,
             file::LoadError::Version(v) => OpenError::Version(v),
         })?;
+        let loaded_good = loaded.good;
         let mut log = loaded.log;
         let me = log.agent(writer);
         let mut text = Text {
@@ -1663,6 +1706,7 @@ impl<M: Measure> Text<M> {
             books: Accountant::new(),
             me,
             saved: 0,
+            in_file: false,
             watchers: HashMap::new(),
             markers: isolates::Markers::default(),
             texts: HashMap::new(),
@@ -1685,8 +1729,9 @@ impl<M: Measure> Text<M> {
         text.catch_up(&to);
         let _ = text.elsewhere(0);
         text.saved = text.log.len();
+        text.in_file = true;
         text.books.start_undo(&text.log, me);
-        Ok(text)
+        Ok((text, loaded_good))
     }
 }
 

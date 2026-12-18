@@ -107,6 +107,20 @@ pub fn save<T: Clone + Codec>(
     log.len()
 }
 
+/// Appends the log's events from `saved` on to `file`, with no snapshot:
+/// a cheap save, for between snapshots. Opening a file whose last
+/// snapshot is older than its history reads the events after the snapshot
+/// again ([`Loaded::snapshot`]), so it costs those. Returns how many events
+/// the file now holds.
+pub fn save_events<T: Clone + Codec>(file: &mut Vec<u8>, log: &OpLog<T>, saved: usize) -> usize {
+    if saved < log.len() {
+        let mut body = Vec::new();
+        log.encode_chunk(saved..log.len(), &mut body);
+        record(file, CHUNK, &body);
+    }
+    log.len()
+}
+
 fn record(out: &mut Vec<u8>, kind: u8, body: &[u8]) {
     put_frame(out, kind, body);
 }
