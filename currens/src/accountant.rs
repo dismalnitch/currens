@@ -40,7 +40,7 @@ pub struct Accountant {
     pub(crate) recent: Recent,
     /// Each local writer's undo and redo stacks (see `undo.rs`): this
     /// replica's, not saved.
-    pub(crate) history: std::collections::HashMap<crate::oplog::AgentId, crate::undo::History>,
+    pub(crate) history: crate::undo::Histories,
     /// The ranges the author defined (#32).
     pub(crate) ranges: crate::ranges::Ranges,
     /// Comments (#33).

@@ -48,6 +48,52 @@ pub(crate) struct History {
     floor: u64,
 }
 
+/// Every local writer's histories: one for all its steps, and one for
+/// each scope its steps were made in (an app's page, say), each undoing
+/// only its own scope's steps. This replica's, never saved or sent.
+#[derive(Clone, Default)]
+pub(crate) struct Histories {
+    /// By writer and scope: `None` is every step's.
+    by: HashMap<(AgentId, Option<String>), History>,
+    /// Each writer's scopes, by the seq each starts at: a step is in the
+    /// scope in force at its first seq. Absent, or `None`: no scope.
+    scopes: HashMap<AgentId, BTreeMap<u64, Option<String>>>,
+    /// Where each writer's undo starts ([`Accountant::start_undo`]), for
+    /// a history made after.
+    floors: HashMap<AgentId, u64>,
+}
+
+impl Histories {
+    fn get(&mut self, agent: AgentId, scope: Option<&str>) -> &mut History {
+        let floor = self.floors.get(&agent).copied().unwrap_or(0);
+        self.by.entry((agent, scope.map(str::to_string))).or_insert_with(|| History {
+            seen: floor,
+            floor,
+            ..Default::default()
+        })
+    }
+
+    /// The scope `agent`'s seq `seq` was made in.
+    fn scope_of(&self, agent: AgentId, seq: u64) -> Option<&str> {
+        self.scopes.get(&agent)?.range(..=seq).next_back()?.1.as_deref()
+    }
+
+    /// Whether a step starting at `start` is one `scope`'s history holds:
+    /// every step is the unscoped history's.
+    fn holds(&self, agent: AgentId, scope: Option<&str>, start: u64) -> bool {
+        scope.is_none() || self.scope_of(agent, start) == scope
+    }
+
+    /// Puts `agent`'s seqs from `from` on in `scope`.
+    fn set(&mut self, agent: AgentId, from: u64, scope: Option<&str>) {
+        let scopes = self.scopes.entry(agent).or_default();
+        let now = scopes.range(..=from).next_back().and_then(|(_, s)| s.as_deref());
+        if now != scope {
+            scopes.insert(from, scope.map(str::to_string));
+        }
+    }
+}
+
 impl Accountant {
     /// Undoes `agent`'s latest step that isn't undone, as a step of its
     /// own, made at [`version`](Self::version) and merged: returns the
@@ -67,20 +113,37 @@ impl Accountant {
     /// without merging it: the version to [`merge`](Self::merge) to next,
     /// before anything else. For looking at its events first.
     pub fn make_undo<T: Clone>(&mut self, log: &mut OpLog<T>, agent: AgentId) -> Option<Vec<Lv>> {
+        self.make_undo_in(log, agent, None)
+    }
+
+    /// Puts `agent`'s steps from its next on in `scope` (`None`: none),
+    /// for [`make_undo_in`](Self::make_undo_in): an app's page, say, so
+    /// undo on one page takes back only that page's steps. A step is in
+    /// the scope in force at its first edit: changing it inside a step
+    /// changes the next. Local, as the stacks are: never saved or sent.
+    pub fn set_scope<T: Clone>(&mut self, log: &OpLog<T>, agent: AgentId, scope: Option<&str>) {
+        let next = log.next_seq[agent.index()];
+        self.history.set(agent, next, scope);
+    }
+
+    /// As [`make_undo`](Self::make_undo), but only among `agent`'s steps
+    /// in `scope` (see [`set_scope`](Self::set_scope)), whatever it did
+    /// since in other scopes: to this scope's history, those are someone
+    /// else's, and what they did stays, as another writer's would. The
+    /// undo's own step is in `scope`. `None` is every step's history, as
+    /// `make_undo`'s: use one or the other for a writer, not both.
+    pub fn make_undo_in<T: Clone>(
+        &mut self,
+        log: &mut OpLog<T>,
+        agent: AgentId,
+        scope: Option<&str>,
+    ) -> Option<Vec<Lv>> {
         assert!(!log.in_group(agent), "an undo inside a group");
         log.end_step(agent);
-        self.note_new_edits(log, agent);
-        let step = {
-            let h = self.history.entry(agent).or_default();
-            log.steps(agent).into_iter().rev().find(|s| {
-                s.start >= h.floor
-                    && !h.undone.contains_key(&s.start)
-                    && !h.undos.contains(&s.start)
-                    && !h.retired.contains(&s.start)
-            })?
-        };
-        let (made, version) = self.reverse(log, agent, step.clone());
-        let h = self.history.entry(agent).or_default();
+        self.note_new_edits(log, agent, scope);
+        let step = self.next_undo_in(log, agent, scope)?;
+        let (made, version) = self.reverse_in(log, agent, scope, step.clone());
+        let h = self.history.get(agent, scope);
         h.undone.insert(step.start, made.clone());
         // An undo that made nothing (everything it would put back was
         // written over since) is no step: its start is where this agent's
@@ -91,6 +154,28 @@ impl Accountant {
         h.redo.push(step.start);
         h.seen = made.end;
         Some(version)
+    }
+
+    /// [`reverse`](Self::reverse), its step in `scope`, and what follows it
+    /// in the scope that was in force.
+    fn reverse_in<T: Clone>(
+        &mut self,
+        log: &mut OpLog<T>,
+        agent: AgentId,
+        scope: Option<&str>,
+        seqs: Range<u64>,
+    ) -> (Range<u64>, Vec<Lv>) {
+        let next = log.next_seq[agent.index()];
+        let was = self.history.scope_of(agent, next).map(str::to_string);
+        if scope.is_some() {
+            self.history.set(agent, next, scope);
+        }
+        let made = self.reverse(log, agent, seqs);
+        if scope.is_some() {
+            let after = log.next_seq[agent.index()];
+            self.history.set(agent, after, was.as_deref());
+        }
+        made
     }
 
     /// Redoes the step `agent` last undid, if nothing new came since: the
@@ -109,11 +194,23 @@ impl Accountant {
     /// Makes the step [`redo_group`](Self::redo_group) makes, without
     /// merging it, as [`make_undo`](Self::make_undo).
     pub fn make_redo<T: Clone>(&mut self, log: &mut OpLog<T>, agent: AgentId) -> Option<Vec<Lv>> {
+        self.make_redo_in(log, agent, None)
+    }
+
+    /// As [`make_redo`](Self::make_redo), in `scope`'s history: nothing
+    /// to redo once `agent` made a new step in `scope`, whatever it did
+    /// in others.
+    pub fn make_redo_in<T: Clone>(
+        &mut self,
+        log: &mut OpLog<T>,
+        agent: AgentId,
+        scope: Option<&str>,
+    ) -> Option<Vec<Lv>> {
         assert!(!log.in_group(agent), "a redo inside a group");
         log.end_step(agent);
-        self.note_new_edits(log, agent);
+        self.note_new_edits(log, agent, scope);
         let (step, undo) = {
-            let h = self.history.entry(agent).or_default();
+            let h = self.history.get(agent, scope);
             let step = h.redo.pop()?;
             (
                 step,
@@ -122,8 +219,8 @@ impl Accountant {
                     .expect("a step on the redo stack is undone"),
             )
         };
-        let (made, version) = self.reverse(log, agent, undo);
-        let h = self.history.entry(agent).or_default();
+        let (made, version) = self.reverse_in(log, agent, scope, undo);
+        let h = self.history.get(agent, scope);
         h.retired.insert(step);
         h.seen = made.end;
         Some(version)
@@ -134,10 +231,22 @@ impl Accountant {
     /// menu's "Undo Add highlight" (#84). Its open step, if any, isn't one
     /// yet.
     pub fn next_undo<T: Clone>(&self, log: &OpLog<T>, agent: AgentId) -> Option<Range<u64>> {
-        let empty = History::default();
-        let h = self.history.get(&agent).unwrap_or(&empty);
+        self.next_undo_in(log, agent, None)
+    }
+
+    /// As [`next_undo`](Self::next_undo), in `scope`'s history.
+    pub fn next_undo_in<T: Clone>(&self, log: &OpLog<T>, agent: AgentId, scope: Option<&str>) -> Option<Range<u64>> {
+        let hs = &self.history;
+        let floor = hs.floors.get(&agent).copied().unwrap_or(0);
+        let fresh = History {
+            seen: floor,
+            floor,
+            ..Default::default()
+        };
+        let h = hs.by.get(&(agent, scope.map(str::to_string))).unwrap_or(&fresh);
         log.steps(agent).into_iter().rev().find(|s| {
             s.start >= h.floor
+                && hs.holds(agent, scope, s.start)
                 && !h.undone.contains_key(&s.start)
                 && !h.undos.contains(&s.start)
                 && !h.retired.contains(&s.start)
@@ -148,31 +257,58 @@ impl Accountant {
     /// `agent`, as a range of its seqs: the step an undo undid, not the
     /// undo. `None` if there's nothing to redo, as after a new edit.
     pub fn next_redo<T: Clone>(&self, log: &OpLog<T>, agent: AgentId) -> Option<Range<u64>> {
-        let h = self.history.get(&agent)?;
+        self.next_redo_in(log, agent, None)
+    }
+
+    /// As [`next_redo`](Self::next_redo), in `scope`'s history.
+    pub fn next_redo_in<T: Clone>(&self, log: &OpLog<T>, agent: AgentId, scope: Option<&str>) -> Option<Range<u64>> {
+        let hs = &self.history;
+        let h = hs.by.get(&(agent, scope.map(str::to_string)))?;
         let steps = log.steps(agent);
-        if steps.iter().any(|s| s.start >= h.seen) {
+        if steps.iter().any(|s| s.start >= h.seen && hs.holds(agent, scope, s.start)) {
             return None;
         }
         let start = *h.redo.last()?;
         steps.into_iter().find(|s| s.start == start)
     }
 
-    /// Starts `agent`'s undo here: none of its steps so far is undone.
-    /// For a log opened from a file: the stacks weren't saved, so which
-    /// of its steps were undos, or are undone, isn't known, and undoing
-    /// one might undo an undo.
+    /// Starts `agent`'s undo here: none of its steps so far is undone, in
+    /// any scope. For a log opened from a file: the stacks weren't saved,
+    /// so which of its steps were undos, or are undone, isn't known, and
+    /// undoing one might undo an undo.
     pub fn start_undo<T: Clone>(&mut self, log: &OpLog<T>, agent: AgentId) {
-        let h = self.history.entry(agent).or_default();
-        h.floor = log.next_seq[agent.index()];
-        h.seen = h.floor;
+        let floor = log.next_seq[agent.index()];
+        self.history.floors.insert(agent, floor);
+        for ((a, _), h) in self.history.by.iter_mut() {
+            if *a == agent {
+                h.floor = floor;
+                h.seen = floor;
+                h.redo.clear();
+            }
+        }
+    }
+
+    /// Starts `scope`'s history for `agent` here: none of its steps so far
+    /// is undone in it. For a history that holds only what's done after
+    /// it starts (an app's page, from when it's shown).
+    pub fn start_undo_in<T: Clone>(&mut self, log: &OpLog<T>, agent: AgentId, scope: Option<&str>) {
+        let floor = log.next_seq[agent.index()];
+        let h = self.history.get(agent, scope);
+        h.floor = floor;
+        h.seen = floor;
         h.redo.clear();
     }
 
-    /// Clears `agent`'s redo stack if it made a step of its own since the
-    /// last undo or redo.
-    fn note_new_edits<T: Clone>(&mut self, log: &OpLog<T>, agent: AgentId) {
-        let h = self.history.entry(agent).or_default();
-        if log.steps(agent).iter().any(|s| s.start >= h.seen) {
+    /// Clears `scope`'s redo stack for `agent` if it made a step of its
+    /// own in `scope` since the last undo or redo there.
+    fn note_new_edits<T: Clone>(&mut self, log: &OpLog<T>, agent: AgentId, scope: Option<&str>) {
+        let fresh = {
+            let hs = &mut self.history;
+            let seen = hs.get(agent, scope).seen;
+            log.steps(agent).iter().any(|s| s.start >= seen && hs.holds(agent, scope, s.start))
+        };
+        if fresh {
+            let h = self.history.get(agent, scope);
             h.redo.clear();
             h.seen = log.next_seq[agent.index()];
         }

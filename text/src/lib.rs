@@ -928,6 +928,75 @@ impl<M: Measure> Text<M> {
         Some(self.changes(fresh, edits, true))
     }
 
+    /// Puts this writer's steps from its next on in `scope` (`None`:
+    /// none): an app's page, say, so [`undo_in`](Self::undo_in) on one
+    /// page takes back only that page's steps. A step is in the scope in
+    /// force at its first edit. Local, as the stacks are: never saved or
+    /// sent.
+    pub fn set_scope(&mut self, scope: Option<&str>) {
+        self.books.set_scope(&self.log, self.me, scope);
+    }
+
+    /// Undoes this writer's latest step in `scope` that isn't undone, as
+    /// [`undo`](Self::undo) does, whatever it did since in other scopes:
+    /// to this scope's history, those are someone else's, and stay. The
+    /// undo is a step in `scope`. Use scoped undo or [`undo`](Self::undo)
+    /// for a writer, not both: `undo` is every step's history.
+    ///
+    /// # Panics
+    ///
+    /// Inside a group.
+    pub fn undo_in(&mut self, scope: &str) -> Option<Changes> {
+        let fresh = self.log.len();
+        let v = self.books.make_undo_in(&mut self.log, self.me, Some(scope))?;
+        let edits = self.catch_up_hinting(fresh, &v);
+        Some(self.changes(fresh, edits, true))
+    }
+
+    /// Redoes the step [`undo_in`](Self::undo_in) last undid in `scope`, if
+    /// this writer has made no step in `scope` since.
+    ///
+    /// # Panics
+    ///
+    /// Inside a group.
+    pub fn redo_in(&mut self, scope: &str) -> Option<Changes> {
+        let fresh = self.log.len();
+        let v = self.books.make_redo_in(&mut self.log, self.me, Some(scope))?;
+        let edits = self.catch_up_hinting(fresh, &v);
+        Some(self.changes(fresh, edits, true))
+    }
+
+    /// Whether [`undo_in`](Self::undo_in) has a step to undo in `scope`.
+    pub fn can_undo_in(&self, scope: &str) -> bool {
+        self.books.next_undo_in(&self.log, self.me, Some(scope)).is_some()
+    }
+
+    /// Whether [`redo_in`](Self::redo_in) has a step to redo in `scope`.
+    pub fn can_redo_in(&self, scope: &str) -> bool {
+        self.books.next_redo_in(&self.log, self.me, Some(scope)).is_some()
+    }
+
+    /// The action of the step [`undo_in`](Self::undo_in) would undo next in
+    /// `scope`, if it has one.
+    pub fn undo_action_in(&self, scope: &str) -> Option<Action> {
+        let seqs = self.books.next_undo_in(&self.log, self.me, Some(scope))?;
+        self.log.step_name(self.me, seqs.end - 1).cloned()
+    }
+
+    /// The action of the step [`redo_in`](Self::redo_in) would redo next in
+    /// `scope`, if it has one.
+    pub fn redo_action_in(&self, scope: &str) -> Option<Action> {
+        let seqs = self.books.next_redo_in(&self.log, self.me, Some(scope))?;
+        self.log.step_name(self.me, seqs.end - 1).cloned()
+    }
+
+    /// Starts `scope`'s history here: nothing this writer did in it so far
+    /// is undone by [`undo_in`](Self::undo_in). For a history that holds
+    /// only what's done after it starts (a page's, from when it's shown).
+    pub fn start_undo_in(&mut self, scope: &str) {
+        self.books.start_undo_in(&self.log, self.me, Some(scope));
+    }
+
     /// Puts `text` in at byte `at`. Where an isolate starts or ends
     /// there, the text goes outside it: [`insert_in`](Self::insert_in)
     /// puts it inside.
