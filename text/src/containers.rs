@@ -192,11 +192,20 @@ impl<M: Measure> Text<M> {
         let mut dirty: BTreeSet<Lv> = BTreeSet::new();
         let mut lists: BTreeSet<Lv> = BTreeSet::new();
         let mut maps: BTreeMap<Option<Lv>, BTreeSet<String>> = BTreeMap::new();
+        // Lists to work out again: the ones that changed, and new ones.
+        let mut made_lists: BTreeSet<Lv> = BTreeSet::new();
         for lv in fresh..self.log.len() {
             if let Some((map, key, value)) = self.log.write(lv) {
                 maps.entry(map).or_default().insert(key.to_string());
-                if let Some(Value::New(ContainerKind::Text)) = value {
-                    self.texts.entry(lv).or_insert_with(Inner::new);
+                self.keys.write(&self.log, map, key, lv);
+                match value {
+                    Some(Value::New(ContainerKind::Text)) => {
+                        self.texts.entry(lv).or_insert_with(Inner::new);
+                    }
+                    Some(Value::New(ContainerKind::List)) => {
+                        made_lists.insert(lv);
+                    }
+                    _ => {}
                 }
             } else if let Some(t) = self.log.target(lv) {
                 if self.log.container_kind(t) == Some(ContainerKind::List) {
@@ -227,6 +236,11 @@ impl<M: Measure> Text<M> {
                 }
             }
             self.placed = placed;
+        }
+        let version = self.books.version().to_vec();
+        for &l in lists.iter().chain(&made_lists) {
+            let items = self.log.list(l, &version);
+            self.lists_now.insert(l, items);
         }
         let mut texts = Vec::new();
         for t in dirty {
@@ -354,7 +368,10 @@ impl<M: Measure> Text<M> {
         if self.log.container_kind(list.0) != Some(ContainerKind::List) {
             return Err(TextError::NoSuchList(list));
         }
-        Ok(self.log.list(list.0, self.books.version()))
+        Ok(match self.lists_now.get(&list.0) {
+            Some(items) => items.clone(),
+            None => self.log.list(list.0, self.books.version()),
+        })
     }
 
     /// List `list`'s items, in order, each once: its id (the same through
@@ -488,29 +505,31 @@ impl<M: Measure> Text<M> {
 
     /// What `key` in `map` holds, if anything.
     pub fn get(&self, map: MapId, key: &str) -> Option<Held> {
-        let w = self
-            .log
-            .map_writes(map.0, self.books.version())
-            .remove(key)?;
-        Some(self.held(w.value?, w.by))
+        let by = self.keys.get(map.0, key)?.by;
+        Some(self.held(self.value_of(by)?, by))
+    }
+
+    /// What write `lv` set, or `None` if it removed its key.
+    fn value_of(&self, lv: Lv) -> Option<Value> {
+        self.log.write(lv).and_then(|(_, _, v)| v.cloned())
     }
 
     /// `key`'s latest write in `map`, with who made it and the writes made
     /// at the same time that it beat: `None` if the key was never written.
     /// Every replica that has seen the same writes says the same.
     pub fn written(&self, map: MapId, key: &str) -> Option<Written> {
-        let w = self.log.map_writes(map.0, self.books.version()).remove(key)?;
+        let e = self.keys.get(map.0, key)?;
         let one = |lv: Lv| {
             let writer = self.log.agent_name(self.log.event(lv).agent).to_string();
-            let value = self.log.write(lv).and_then(|(_, _, v)| v.cloned());
-            (writer, value.map(|v| self.held(v, lv)))
+            (writer, self.value_of(lv).map(|v| self.held(v, lv)))
         };
-        let (writer, _) = one(w.by);
+        let (writer, value) = one(e.by);
         Some(Written {
-            value: w.value.map(|v| self.held(v, w.by)),
+            value,
             writer,
-            also: w
-                .also
+            also: self
+                .log
+                .unseen_by(e.by, &e.writes)
                 .into_iter()
                 .map(|lv| {
                     let (writer, value) = one(lv);
@@ -522,10 +541,10 @@ impl<M: Measure> Text<M> {
 
     /// Every key `map` holds something under, in order, with what.
     pub fn entries(&self, map: MapId) -> Vec<(String, Held)> {
-        self.log
-            .map_writes(map.0, self.books.version())
+        self.keys
+            .of(map.0)
             .into_iter()
-            .filter_map(|(k, w)| Some((k, self.held(w.value?, w.by))))
+            .filter_map(|e| Some((e.key.1.clone(), self.held(self.value_of(e.by)?, e.by))))
             .collect()
     }
 

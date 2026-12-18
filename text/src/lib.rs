@@ -52,6 +52,7 @@ pub use mamre_rope::{Plain, Rope, Unit, Units};
 
 mod containers;
 mod isolates;
+mod keyed;
 mod paragraphs;
 mod piece;
 mod pins;
@@ -97,6 +98,11 @@ pub struct Text<M: Measure = Plain> {
     /// Whether the document has made a node yet: until it has, there's no
     /// tree to work out.
     trees: bool,
+    /// Every map's keys as they are now, kept as events land (mamre#103).
+    keys: keyed::Keys,
+    /// Each list's items as they are now, worked out again only when an
+    /// event changes the list (mamre#103).
+    lists_now: HashMap<Lv, Vec<(Lv, mamre_egg_walker::Value)>>,
 }
 
 /// What an edit did to the text, in byte offsets, in order: each as the
@@ -602,6 +608,8 @@ impl<M: Measure> Text<M> {
             group_from: 0,
             placed: HashMap::new(),
             trees: false,
+            keys: keyed::Keys::default(),
+            lists_now: HashMap::new(),
         }
     }
 
@@ -1600,6 +1608,8 @@ impl<M: Measure> Text<M> {
             group_from: 0,
             placed: HashMap::new(),
             trees: false,
+            keys: keyed::Keys::default(),
+            lists_now: HashMap::new(),
         };
         if let Some(snapshot) = loaded.snapshot {
             let mut doc = String::new();

@@ -71,6 +71,26 @@ impl<T: Clone> OpLog<T> {
             .collect()
     }
 
+    /// Whether write `a` beats write `b` to the same key: the later in
+    /// Lamport time, then by the order concurrent inserts use, as
+    /// [`map_writes`](Self::map_writes) decides. Both are fixed when an
+    /// event is added, so a replica keeping each key's winner as writes
+    /// arrive decides alike.
+    pub fn write_beats(&self, a: Lv, b: Lv) -> bool {
+        (self.lamport(a), self.order_key(a)) > (self.lamport(b), self.order_key(b))
+    }
+
+    /// Of `writes` to one key, the ones its winner `by` hadn't seen, latest
+    /// first: what [`map_writes`](Self::map_writes) reports as
+    /// [`Written::also`].
+    pub fn unseen_by(&self, by: Lv, writes: &[Lv]) -> Vec<Lv> {
+        let past = self.closure(&[by]);
+        let mut also: Vec<Lv> = writes.iter().copied().filter(|&w| !past[w]).collect();
+        let order = |w: &Lv| (self.lamport(*w), self.order_key(*w));
+        also.sort_by(|a, b| order(b).cmp(&order(a)));
+        also
+    }
+
     /// Map `map`'s keys and values at `version` (`None`: the root map).
     pub fn map(&self, map: Option<Lv>, version: &[Lv]) -> BTreeMap<String, Value> {
         self.map_writes(map, version)
