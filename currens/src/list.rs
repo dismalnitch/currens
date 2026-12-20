@@ -374,6 +374,7 @@ impl<T: Clone> OpLog<T> {
         mut v: Vec<Lv>,
         before: &[Lv],
         items: &[Lv],
+        step: Lv,
         mut lists: Option<&mut crate::ListState>,
     ) -> Vec<Lv> {
         let mut done = std::collections::HashSet::new();
@@ -385,24 +386,76 @@ impl<T: Clone> OpLog<T> {
                 ls.catch_up_quietly(self);
             }
             let ls = lists.as_deref();
+            // Where the step found it, if that was noted as it was made.
+            if let Some(anchor) = ls.and_then(|ls| ls.anchor(step, item)) {
+                let pos = match anchor {
+                    crate::lists::Anchor::Absent => {
+                        debug_assert_eq!(self.showing(item, before), None, "an anchor differs from the history");
+                        continue;
+                    }
+                    crate::lists::Anchor::Showed { list, place, .. } => {
+                        debug_assert_eq!(self.showing(item, before), Some((*list, *place)), "an anchor differs from the history");
+                        if self.showing_kept(item, &v, ls) == Some((*list, *place)) {
+                            continue;
+                        }
+                        let now = self.list_places_kept(*list, &v, ls);
+                        let pos = self.anchored_pos(anchor, &now).unwrap_or_else(|| self.put_back_pos(*list, *place, before, &now));
+                        debug_assert_eq!(pos, self.put_back_pos(*list, *place, before, &now), "an anchor differs from the history");
+                        (*list, *place, pos)
+                    }
+                };
+                v = self.add_list_paste(pos.0, agent, &v, pos.2, &[pos.1]);
+                continue;
+            }
             let Some((list, place)) = self.showing_kept(item, before, ls) else {
                 continue;
             };
             if self.showing_kept(item, &v, ls) == Some((list, place)) {
                 continue;
             }
-            // Where it was: before the first place after it then that's
-            // still here, or after the last one before it, or at the end.
-            let then = self.list_places_kept(list, before, ls);
             let now = self.list_places_kept(list, &v, ls);
-            let at = |lv: Lv| now.iter().find(|p| p.place == lv).map(|p| p.pos);
-            let i = then.iter().position(|p| p.place == place).expect("it showed there");
-            let pos = at(place)
-                .or_else(|| then[i + 1..].iter().find_map(|p| at(p.place)))
-                .or_else(|| then[..i].iter().rev().find_map(|p| at(p.place).map(|x| x + 1)))
-                .unwrap_or(now.len());
+            let then = self.list_places_kept(list, before, ls);
+            let pos = put_back_among(place, &then, &now);
             v = self.add_list_paste(list, agent, &v, pos, &[place]);
         }
         v
     }
+
+    /// Where [`put_back`](Self::put_back) puts `place` back in `list`,
+    /// among the places `now`, with the list at `before` worked out from
+    /// the history.
+    fn put_back_pos(&self, list: Lv, place: Lv, before: &[Lv], now: &[Place]) -> usize {
+        put_back_among(place, &self.list_places(list, before), now)
+    }
+
+    /// [`put_back_among`] from an anchor's neighbours alone: `None` if none
+    /// of them is here and there were more than it kept on that side.
+    fn anchored_pos(&self, anchor: &crate::lists::Anchor, now: &[Place]) -> Option<usize> {
+        let crate::lists::Anchor::Showed { place, before, after, all_before, all_after, .. } = anchor else {
+            return None;
+        };
+        let at = |lv: Lv| now.iter().find(|p| p.place == lv).map(|p| p.pos);
+        if let Some(pos) = at(*place).or_else(|| after.iter().find_map(|&p| at(p))) {
+            return Some(pos);
+        }
+        if !all_after {
+            return None;
+        }
+        if let Some(pos) = before.iter().find_map(|&p| at(p).map(|x| x + 1)) {
+            return Some(pos);
+        }
+        all_before.then_some(now.len())
+    }
+}
+
+/// Where `place` goes back among the places `now`, from the places `then`
+/// it was among: where it is, or before the first place after it then
+/// that's still here, or after the last one before it, or at the end.
+fn put_back_among(place: Lv, then: &[Place], now: &[Place]) -> usize {
+    let at = |lv: Lv| now.iter().find(|p| p.place == lv).map(|p| p.pos);
+    let i = then.iter().position(|p| p.place == place).expect("it showed there");
+    at(place)
+        .or_else(|| then[i + 1..].iter().find_map(|p| at(p.place)))
+        .or_else(|| then[..i].iter().rev().find_map(|p| at(p.place).map(|x| x + 1)))
+        .unwrap_or(now.len())
 }

@@ -12,9 +12,13 @@
 //!
 //! It reads the log's latest version only, so the writes here are for
 //! a replica writing at its latest, as an editor does. An undo or redo
-//! (mamre#113) reads the lists now from here, and the lists before the
-//! step it reverses from the recent versions kept here, in memory: a step
-//! older than those is still worked out from the history.
+//! (mamre#113) reads the lists now from here. For the lists before the
+//! step it reverses, each step notes an [`Anchor`] for every list item it
+//! touches as it's made: where the item was, and its neighbours, taken
+//! from the version the step began at, which the recent versions kept
+//! here still have. Anchors are memory only, as the undo stacks are, until
+//! undo is saved with the file (mamre#110). A step with no anchors (made
+//! without a `ListState`) is worked out from the history, as before.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
@@ -47,9 +51,37 @@ struct Past {
     placed: Arc<HashMap<Lv, Placed>>,
 }
 
-/// How many earlier versions are kept for undo and redo: one is kept each
-/// time the lists take in events, so this is about how many recent edits
-/// an undo or redo can reverse without working out the history again.
+/// Where a step found a list item when it began (mamre#113): what its undo
+/// or redo needs to put the item back there, without the history. Noted
+/// as the step is made, from the version it began at, and kept for as
+/// long as the replica runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Anchor {
+    /// The item didn't show anywhere then: there's nothing to put back.
+    Absent,
+    /// It showed at `place` in `list`, between these places: up to
+    /// [`NEIGHBOURS`] each side, nearest first.
+    Showed {
+        list: Lv,
+        place: Lv,
+        before: Vec<Lv>,
+        after: Vec<Lv>,
+        /// Whether `before` (or `after`) is every place on that side, so
+        /// finding none of them means the list's start (or end).
+        all_before: bool,
+        all_after: bool,
+    },
+}
+
+/// How many neighbours each side an [`Anchor`] keeps: if every one of them
+/// is gone, the undo works the list out from the history.
+const NEIGHBOURS: usize = 8;
+
+/// How many earlier versions are kept: one each time the lists take in
+/// events. A step's anchors are taken from the version it began at, so
+/// this is how many writes one step can span and still be noted; an undo
+/// also reads the version just before its step from here when it's this
+/// recent.
 const KEPT_VERSIONS: usize = 256;
 
 /// Every list of a document, and the tree, at the log's latest version.
@@ -70,6 +102,9 @@ pub struct ListState {
     /// Lists changed by events taken in for an undo or redo, which the
     /// next [`catch_up`](Self::catch_up) reports too.
     pending: BTreeSet<Lv>,
+    /// Where each step found the list items it touched, by the step's first
+    /// event and the item: memory only, as the undo stacks are.
+    anchors: HashMap<(Lv, Lv), Anchor>,
 }
 
 impl ListState {
@@ -228,6 +263,74 @@ impl ListState {
         self.seen == log.len()
     }
 
+    /// Where the step whose first event is `step` found `item`, if that
+    /// was noted.
+    pub(crate) fn anchor(&self, step: Lv, item: Lv) -> Option<&Anchor> {
+        self.anchors.get(&(step, item))
+    }
+
+    /// The step `agent`'s next write belongs to: its first event and the
+    /// version it began at. A write that `groups` (begins a group of its
+    /// own) starts a new step unless it's inside a group already.
+    fn step_of<T: Clone>(log: &OpLog<T>, agent: AgentId, groups: bool) -> (Lv, Vec<Lv>) {
+        let a = agent.index();
+        let start = log.step_ends[a].last().map_or(0, |e| e + 1);
+        let open = log.next_seq[a] > start && (log.in_group(agent) || !groups);
+        match open.then(|| log.find(agent, start)).flatten() {
+            Some(first) => (first, log.event(first).parents),
+            None => (log.len(), log.version().to_vec()),
+        }
+    }
+
+    /// Notes where the step `agent`'s next write belongs to found each of
+    /// `items`, for its undo: an item already noted for the step keeps
+    /// what was noted, as it's from the same version.
+    fn note<T: Clone>(&mut self, log: &OpLog<T>, agent: AgentId, groups: bool, items: &[Lv]) {
+        let (step, version) = Self::step_of(log, agent, groups);
+        self.note_at(log, step, &version, items);
+    }
+
+    /// Notes where `items` were at `version`, for the step whose first
+    /// event is `step`, where this has `version` ([`at`](Self::at)).
+    pub(crate) fn note_at<T: Clone>(&mut self, log: &OpLog<T>, step: Lv, version: &[Lv], items: &[Lv]) {
+        for &item in items {
+            if self.anchors.contains_key(&(step, item)) {
+                continue;
+            }
+            if let Some(anchor) = self.anchor_at(log, item, version) {
+                self.anchors.insert((step, item), anchor);
+            }
+        }
+    }
+
+    /// Where `item` was at `version`, if this has `version`.
+    fn anchor_at<T: Clone>(&self, log: &OpLog<T>, item: Lv, version: &[Lv]) -> Option<Anchor> {
+        let (lists, placed) = self.at(version)?;
+        let showing = if log.is_node(item) {
+            placed.get(&item).map(|at| (at.list, at.place))
+        } else {
+            log.target(item).filter(|l| lists.contains_key(l)).and_then(|list| {
+                shown_places(lists[&list], placed)
+                    .into_iter()
+                    .find(|p| p.shown && p.item == item)
+                    .map(|p| (list, p.place))
+            })
+        };
+        let Some((list, place)) = showing else {
+            return Some(Anchor::Absent);
+        };
+        let then = shown_places(lists[&list], placed);
+        let i = then.iter().position(|p| p.place == place).expect("it shows there");
+        Some(Anchor::Showed {
+            list,
+            place,
+            before: then[..i].iter().rev().take(NEIGHBOURS).map(|p| p.place).collect(),
+            after: then[i + 1..].iter().take(NEIGHBOURS).map(|p| p.place).collect(),
+            all_before: i <= NEIGHBOURS,
+            all_after: then.len() - i - 1 <= NEIGHBOURS,
+        })
+    }
+
     /// List `list`'s live places, as [`OpLog::list_places`] says: `None`
     /// if it isn't a list. A tree's node shows in the one list the tree
     /// puts it in, at the place it puts it.
@@ -264,7 +367,7 @@ impl ListState {
 
     /// As [`OpLog::list_insert`].
     pub fn insert<T: Clone>(
-        &self,
+        &mut self,
         log: &mut OpLog<T>,
         list: Lv,
         agent: AgentId,
@@ -273,6 +376,23 @@ impl ListState {
         values: Vec<Value>,
     ) -> Vec<Lv> {
         self.check(log, parents);
+        // The items it touches: each new one, which didn't show before
+        // the step, or the node a reference to it puts here.
+        let first = log.len();
+        let nodes: Vec<Lv> = values
+            .iter()
+            .filter_map(|v| match v {
+                Value::Ref(node) if log.is_node(*node) => Some(*node),
+                _ => None,
+            })
+            .collect();
+        self.note(log, agent, false, &nodes);
+        let (step, _) = Self::step_of(log, agent, false);
+        for (k, v) in values.iter().enumerate() {
+            if !matches!(v, Value::Ref(node) if log.is_node(*node)) {
+                self.anchors.entry((step, first + k)).or_insert(Anchor::Absent);
+            }
+        }
         let pos = self.pos(list, index, None);
         log.add_list_insert(list, agent, parents, pos, values)
     }
@@ -291,9 +411,10 @@ impl ListState {
     }
 
     /// As [`OpLog::list_remove`].
-    pub fn remove<T: Clone>(&self, log: &mut OpLog<T>, list: Lv, agent: AgentId, parents: &[Lv], index: usize) -> Vec<Lv> {
+    pub fn remove<T: Clone>(&mut self, log: &mut OpLog<T>, list: Lv, agent: AgentId, parents: &[Lv], index: usize) -> Vec<Lv> {
         self.check(log, parents);
         let item = self.shown(list).get(index).expect("an item at the index").item;
+        self.note(log, agent, log.is_node(item), &[item]);
         if !log.is_node(item) {
             return log.delete_places(agent, parents, &self.places_in(list, item));
         }
@@ -325,7 +446,7 @@ impl ListState {
     /// leaves every other item showing as it did, so where it goes is read
     /// from the places before.
     pub fn move_item<T: Clone>(
-        &self,
+        &mut self,
         log: &mut OpLog<T>,
         list: Lv,
         agent: AgentId,
@@ -335,6 +456,7 @@ impl ListState {
     ) -> Vec<Lv> {
         self.check(log, parents);
         let shown = self.shown(list).get(from).expect("an item at the index").clone();
+        self.note(log, agent, true, &[shown.item]);
         let pos = self.pos(list, to, Some(shown.item));
         log.begin_group(agent);
         let v = log.delete_places(agent, parents, &self.places_in(list, shown.item));
@@ -350,7 +472,7 @@ impl ListState {
 
     /// As [`OpLog::tree_move`].
     pub fn move_node<T: Clone>(
-        &self,
+        &mut self,
         log: &mut OpLog<T>,
         node: Lv,
         agent: AgentId,

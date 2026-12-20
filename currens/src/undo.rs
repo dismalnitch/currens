@@ -352,7 +352,11 @@ impl Accountant {
         lists: Option<&mut crate::ListState>,
     ) -> (Range<u64>, Vec<Lv>) {
         // Kept lists help only if they're at the log's latest now.
-        let lists = lists.filter(|ls| ls.caught_up(log));
+        let mut lists = lists.filter(|ls| ls.caught_up(log));
+        // This undo's own step: its first event, and the version it begins
+        // at, where its redo finds what it touched (mamre#113).
+        let undo_first = log.len();
+        let undo_from = log.version().to_vec();
         let events = log.events_of(agent, seqs);
         let in_step: HashSet<Lv> = events.iter().copied().collect();
         // What the step undid itself, inside it: left alone, and so is
@@ -584,8 +588,11 @@ impl Accountant {
             };
         }
         if !items.is_empty() {
+            if let Some(ls) = lists.as_deref_mut() {
+                ls.note_at(log, undo_first, &undo_from, &items);
+            }
             let before = log.event(events[0]).parents;
-            v = log.put_back(agent, v, &before, &items, lists);
+            v = log.put_back(agent, v, &before, &items, events[0], lists);
         }
         if !writes.is_empty() {
             let before = log.event(events[0]).parents;
