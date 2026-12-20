@@ -11,22 +11,16 @@ env:
 
 jobs:
   build:
-
-    runs-on:  [self-hosted, macOS, ARM64, ios]
+    # GitHub's own runner. lillet is registered to the Ganderworks
+    # organization, so it never picks up jobs from this repository.
+    runs-on: ubuntu-latest
     concurrency:
       group: ci-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: true
-    env:
-      # The runner is a LaunchDaemon with no login session, so no locale is set.
-      LANG: en_US.UTF-8
-      LC_ALL: en_US.UTF-8
-      CORE_PROFILE: ${{ github.event_name == 'pull_request' && 'debug' || 'release' }}
     steps:
     - uses: actions/checkout@v4
+    - uses: Swatinem/rust-cache@v2
     - name: Build
-      run: cargo build --verbose
+      run: cargo build --workspace --verbose
     - name: Run tests
-      run: cargo test --verbose
-    - name: Cap cargo cache
-      run: |
-        rm -rf "$T"; $
+      run: cargo test --workspace
