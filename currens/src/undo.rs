@@ -138,11 +138,26 @@ impl Accountant {
         agent: AgentId,
         scope: Option<&str>,
     ) -> Option<Vec<Lv>> {
+        self.make_undo_kept(log, agent, scope, None)
+    }
+
+    /// As [`make_undo_in`](Self::make_undo_in), reading the lists from
+    /// `lists` (caught up with `log`) where it can, not working them out
+    /// from the history (mamre#113). `lists` takes in the undo's events;
+    /// its next [`catch_up`](crate::ListState::catch_up) reports what they
+    /// changed.
+    pub fn make_undo_kept<T: Clone>(
+        &mut self,
+        log: &mut OpLog<T>,
+        agent: AgentId,
+        scope: Option<&str>,
+        lists: Option<&mut crate::ListState>,
+    ) -> Option<Vec<Lv>> {
         assert!(!log.in_group(agent), "an undo inside a group");
         log.end_step(agent);
         self.note_new_edits(log, agent, scope);
         let step = self.next_undo_in(log, agent, scope)?;
-        let (made, version) = self.reverse_in(log, agent, scope, step.clone());
+        let (made, version) = self.reverse_in(log, agent, scope, step.clone(), lists);
         let h = self.history.get(agent, scope);
         h.undone.insert(step.start, made.clone());
         // An undo that made nothing (everything it would put back was
@@ -164,13 +179,14 @@ impl Accountant {
         agent: AgentId,
         scope: Option<&str>,
         seqs: Range<u64>,
+        lists: Option<&mut crate::ListState>,
     ) -> (Range<u64>, Vec<Lv>) {
         let next = log.next_seq[agent.index()];
         let was = self.history.scope_of(agent, next).map(str::to_string);
         if scope.is_some() {
             self.history.set(agent, next, scope);
         }
-        let made = self.reverse(log, agent, seqs);
+        let made = self.reverse(log, agent, seqs, lists);
         if scope.is_some() {
             let after = log.next_seq[agent.index()];
             self.history.set(agent, after, was.as_deref());
@@ -206,6 +222,18 @@ impl Accountant {
         agent: AgentId,
         scope: Option<&str>,
     ) -> Option<Vec<Lv>> {
+        self.make_redo_kept(log, agent, scope, None)
+    }
+
+    /// As [`make_redo_in`](Self::make_redo_in), with `lists` as
+    /// [`make_undo_kept`](Self::make_undo_kept) takes it.
+    pub fn make_redo_kept<T: Clone>(
+        &mut self,
+        log: &mut OpLog<T>,
+        agent: AgentId,
+        scope: Option<&str>,
+        lists: Option<&mut crate::ListState>,
+    ) -> Option<Vec<Lv>> {
         assert!(!log.in_group(agent), "a redo inside a group");
         log.end_step(agent);
         self.note_new_edits(log, agent, scope);
@@ -219,7 +247,7 @@ impl Accountant {
                     .expect("a step on the redo stack is undone"),
             )
         };
-        let (made, version) = self.reverse_in(log, agent, scope, undo);
+        let (made, version) = self.reverse_in(log, agent, scope, undo, lists);
         let h = self.history.get(agent, scope);
         h.retired.insert(step);
         h.seen = made.end;
@@ -321,7 +349,14 @@ impl Accountant {
         log: &mut OpLog<T>,
         agent: AgentId,
         seqs: Range<u64>,
+        lists: Option<&mut crate::ListState>,
     ) -> (Range<u64>, Vec<Lv>) {
+        // Kept lists help only if they're at the log's latest now.
+        let mut lists = lists.filter(|ls| ls.caught_up(log));
+        // This undo's own step: its first event, and the version it begins
+        // at, where its redo finds what it touched (mamre#113).
+        let undo_first = log.len();
+        let undo_from = log.version().to_vec();
         let events = log.events_of(agent, seqs);
         let in_step: HashSet<Lv> = events.iter().copied().collect();
         // What the step undid itself, inside it: left alone, and so is
@@ -553,8 +588,11 @@ impl Accountant {
             };
         }
         if !items.is_empty() {
+            if let Some(ls) = lists.as_deref_mut() {
+                ls.note_at(log, undo_first, &undo_from, &items);
+            }
             let before = log.event(events[0]).parents;
-            v = log.put_back(agent, v, &before, &items);
+            v = log.put_back(agent, v, &before, &items, events[0], lists);
         }
         if !writes.is_empty() {
             let before = log.event(events[0]).parents;

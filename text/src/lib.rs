@@ -923,7 +923,7 @@ impl<M: Measure> Text<M> {
     /// Inside a group.
     pub fn undo(&mut self) -> Option<Changes> {
         let fresh = self.log.len();
-        let v = self.books.make_undo(&mut self.log, self.me)?;
+        let v = self.books.make_undo_kept(&mut self.log, self.me, None, Some(&mut self.lists))?;
         let edits = self.catch_up_hinting(fresh, &v);
         Some(self.changes(fresh, edits, true))
     }
@@ -936,7 +936,7 @@ impl<M: Measure> Text<M> {
     /// Inside a group.
     pub fn redo(&mut self) -> Option<Changes> {
         let fresh = self.log.len();
-        let v = self.books.make_redo(&mut self.log, self.me)?;
+        let v = self.books.make_redo_kept(&mut self.log, self.me, None, Some(&mut self.lists))?;
         let edits = self.catch_up_hinting(fresh, &v);
         Some(self.changes(fresh, edits, true))
     }
@@ -961,7 +961,7 @@ impl<M: Measure> Text<M> {
     /// Inside a group.
     pub fn undo_in(&mut self, scope: &str) -> Option<Changes> {
         let fresh = self.log.len();
-        let v = self.books.make_undo_in(&mut self.log, self.me, Some(scope))?;
+        let v = self.books.make_undo_kept(&mut self.log, self.me, Some(scope), Some(&mut self.lists))?;
         let edits = self.catch_up_hinting(fresh, &v);
         Some(self.changes(fresh, edits, true))
     }
@@ -974,7 +974,7 @@ impl<M: Measure> Text<M> {
     /// Inside a group.
     pub fn redo_in(&mut self, scope: &str) -> Option<Changes> {
         let fresh = self.log.len();
-        let v = self.books.make_redo_in(&mut self.log, self.me, Some(scope))?;
+        let v = self.books.make_redo_kept(&mut self.log, self.me, Some(scope), Some(&mut self.lists))?;
         let edits = self.catch_up_hinting(fresh, &v);
         Some(self.changes(fresh, edits, true))
     }
