@@ -320,6 +320,42 @@ impl<T: Clone> OpLog<T> {
         Some((list, p.place))
     }
 
+    /// Where `item` shows at `version`, asking `lists` first: its kept
+    /// versions answer without the history. Checked against the history
+    /// in debug builds.
+    fn showing_kept(&self, item: Lv, version: &[Lv], lists: Option<&crate::ListState>) -> Option<(Lv, Lv)> {
+        let kept = lists.and_then(|ls| {
+            if self.is_node(item) {
+                let placed = ls.placement_at(version)?;
+                return Some(placed.get(&item).map(|at| (at.list, at.place)));
+            }
+            let Some(list) = self.target(item) else {
+                return Some(None);
+            };
+            let places = ls.places_at(list, version)?;
+            Some(places.and_then(|ps| ps.into_iter().find(|p| p.shown && p.item == item).map(|p| (list, p.place))))
+        });
+        match kept {
+            Some(at) => {
+                debug_assert_eq!(at, self.showing(item, version), "kept lists differ from the history");
+                at
+            }
+            None => self.showing(item, version),
+        }
+    }
+
+    /// [`list_places`](Self::list_places), asking `lists` first, as
+    /// [`showing_kept`](Self::showing_kept) does.
+    fn list_places_kept(&self, list: Lv, version: &[Lv], lists: Option<&crate::ListState>) -> Vec<Place> {
+        match lists.and_then(|ls| ls.places_at(list, version)).flatten() {
+            Some(places) => {
+                debug_assert_eq!(places, self.list_places(list, version), "kept lists differ from the history");
+                places
+            }
+            None => self.list_places(list, version),
+        }
+    }
+
     /// Puts each of `items` back where it showed at `before`, after an undo
     /// or redo made up to `v` (#82, as decided 2026-11-30): undo and redo
     /// put every item their step touched where it showed just before the
@@ -327,22 +363,38 @@ impl<T: Clone> OpLog<T> {
     /// between. Where reviving didn't do it (another writer deleted the
     /// place too, or a later place shows), a copy of the place goes where
     /// it was, and shows, being the latest. Returns the version after.
-    pub(crate) fn put_back(&mut self, agent: crate::AgentId, mut v: Vec<Lv>, before: &[Lv], items: &[Lv]) -> Vec<Lv> {
+    ///
+    /// With `lists` (caught up with the log when the undo began), the
+    /// lists then and now are read from it where it has them, not worked
+    /// out from the history (mamre#113): it takes in the undo's own events
+    /// as they're made, and reports them at its next `catch_up`.
+    pub(crate) fn put_back(
+        &mut self,
+        agent: crate::AgentId,
+        mut v: Vec<Lv>,
+        before: &[Lv],
+        items: &[Lv],
+        mut lists: Option<&mut crate::ListState>,
+    ) -> Vec<Lv> {
         let mut done = std::collections::HashSet::new();
         for &item in items {
             if !done.insert(item) {
                 continue;
             }
-            let Some((list, place)) = self.showing(item, before) else {
+            if let Some(ls) = lists.as_deref_mut() {
+                ls.catch_up_quietly(self);
+            }
+            let ls = lists.as_deref();
+            let Some((list, place)) = self.showing_kept(item, before, ls) else {
                 continue;
             };
-            if self.showing(item, &v) == Some((list, place)) {
+            if self.showing_kept(item, &v, ls) == Some((list, place)) {
                 continue;
             }
             // Where it was: before the first place after it then that's
             // still here, or after the last one before it, or at the end.
-            let then = self.list_places(list, before);
-            let now = self.list_places(list, &v);
+            let then = self.list_places_kept(list, before, ls);
+            let now = self.list_places_kept(list, &v, ls);
             let at = |lv: Lv| now.iter().find(|p| p.place == lv).map(|p| p.pos);
             let i = then.iter().position(|p| p.place == place).expect("it showed there");
             let pos = at(place)
