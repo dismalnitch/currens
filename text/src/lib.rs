@@ -45,13 +45,14 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 
-use mamre_egg_walker::sync::Message;
-use mamre_egg_walker::{Accountant, AgentId, Change, Copied, Follow, Lv, OpLog, Sequence, file};
+use currens::sync::Message;
+use currens::{Accountant, AgentId, Change, Copied, Follow, Lv, OpLog, Sequence, file};
 use mamre_rope::Measure;
 pub use mamre_rope::{Plain, Rope, Unit, Units};
 
 mod containers;
 mod isolates;
+mod keyed;
 mod paragraphs;
 mod piece;
 mod pins;
@@ -59,9 +60,9 @@ mod units;
 
 mod reconcile;
 
-pub use containers::{Also, Changes, Held, ItemId, ListId, MapId, TextId, Written};
+pub use containers::{Also, Changes, Held, ItemId, ListId, MapId, Stamp, TextId, Written};
 pub use isolates::{Direction, Isolate, IsolateId};
-pub use mamre_egg_walker::{Action, ContainerKind, Value, serde_json};
+pub use currens::{Action, ContainerKind, Value, serde_json};
 pub use paragraphs::{Kind, Paragraph};
 pub use pins::Pin;
 use piece::Piece;
@@ -81,6 +82,9 @@ pub struct Text<M: Measure = Plain> {
     me: AgentId,
     /// How many of the history's events the file holds.
     saved: usize,
+    /// Whether the text has a file it appends to ([`Text::append`]): it was
+    /// opened from one, or has started one.
+    in_file: bool,
     /// How many anchors watch each character.
     watchers: HashMap<Lv, usize>,
     /// The sequence's markers, which the rope leaves out: where the
@@ -91,12 +95,11 @@ pub struct Text<M: Measure = Plain> {
     texts: HashMap<Lv, containers::Inner>,
     /// Where the history was when the editor's outermost group began.
     group_from: Lv,
-    /// Where the tree puts each node (#71), as last reported: a list a
-    /// node leaves or joins changed, though nothing was written in it.
-    placed: HashMap<Lv, mamre_egg_walker::Placed>,
-    /// Whether the document has made a node yet: until it has, there's no
-    /// tree to work out.
-    trees: bool,
+    /// Every map's keys as they are now, kept as events land (mamre#103).
+    keys: keyed::Keys,
+    /// Every list's places and the tree's placement (#71) as they are
+    /// now, worked out again only from what's new (mamre#103).
+    lists: currens::ListState,
 }
 
 /// What an edit did to the text, in byte offsets, in order: each as the
@@ -162,7 +165,7 @@ pub struct Section {
     pub at: usize,
     pub level: u8,
     /// Whether its heading shows, and if not, how it's shown (#19).
-    pub start: mamre_egg_walker::Start,
+    pub start: currens::Start,
 }
 
 /// A step in the history (#84): one undo's worth of edits.
@@ -547,6 +550,15 @@ impl Text {
         Text::open_with_measure(writer, bytes)
     }
 
+    /// Opens a file to keep appending to ([`append`](Self::append)): the
+    /// text, and how many of the file's bytes are good. A save cut off
+    /// partway leaves bytes after the good ones that loading stops at, so
+    /// whatever's appended after them would never be read: cut the file to
+    /// `good` before appending.
+    pub fn open_to_append(writer: &str, bytes: &[u8]) -> Result<(Text, usize), OpenError> {
+        Text::open_to_append_with_measure(writer, bytes)
+    }
+
     /// The text a file holds, read from its last snapshot without reading
     /// its history: what [`open`](Self::open) would give, at the cost of
     /// the text's size, not the history's. `None` when that can't be
@@ -596,12 +608,13 @@ impl<M: Measure> Text<M> {
             books: Accountant::new(),
             me,
             saved: 0,
+            in_file: false,
             watchers: HashMap::new(),
             markers: isolates::Markers::default(),
             texts: HashMap::new(),
             group_from: 0,
-            placed: HashMap::new(),
-            trees: false,
+            keys: keyed::Keys::default(),
+            lists: currens::ListState::new(),
         }
     }
 
@@ -696,7 +709,7 @@ impl<M: Measure> Text<M> {
     fn item_bytes(&self, items: Range<Lv>) -> usize {
         items
             .map(|x| match self.log.event(x).op {
-                mamre_egg_walker::Op::Insert {
+                currens::Op::Insert {
                     item: Piece::Char(c),
                     ..
                 } => c.len_utf8(),
@@ -926,6 +939,75 @@ impl<M: Measure> Text<M> {
         let v = self.books.make_redo(&mut self.log, self.me)?;
         let edits = self.catch_up_hinting(fresh, &v);
         Some(self.changes(fresh, edits, true))
+    }
+
+    /// Puts this writer's steps from its next on in `scope` (`None`:
+    /// none): an app's page, say, so [`undo_in`](Self::undo_in) on one
+    /// page takes back only that page's steps. A step is in the scope in
+    /// force at its first edit. Local, as the stacks are: never saved or
+    /// sent.
+    pub fn set_scope(&mut self, scope: Option<&str>) {
+        self.books.set_scope(&self.log, self.me, scope);
+    }
+
+    /// Undoes this writer's latest step in `scope` that isn't undone, as
+    /// [`undo`](Self::undo) does, whatever it did since in other scopes:
+    /// to this scope's history, those are someone else's, and stay. The
+    /// undo is a step in `scope`. Use scoped undo or [`undo`](Self::undo)
+    /// for a writer, not both: `undo` is every step's history.
+    ///
+    /// # Panics
+    ///
+    /// Inside a group.
+    pub fn undo_in(&mut self, scope: &str) -> Option<Changes> {
+        let fresh = self.log.len();
+        let v = self.books.make_undo_in(&mut self.log, self.me, Some(scope))?;
+        let edits = self.catch_up_hinting(fresh, &v);
+        Some(self.changes(fresh, edits, true))
+    }
+
+    /// Redoes the step [`undo_in`](Self::undo_in) last undid in `scope`, if
+    /// this writer has made no step in `scope` since.
+    ///
+    /// # Panics
+    ///
+    /// Inside a group.
+    pub fn redo_in(&mut self, scope: &str) -> Option<Changes> {
+        let fresh = self.log.len();
+        let v = self.books.make_redo_in(&mut self.log, self.me, Some(scope))?;
+        let edits = self.catch_up_hinting(fresh, &v);
+        Some(self.changes(fresh, edits, true))
+    }
+
+    /// Whether [`undo_in`](Self::undo_in) has a step to undo in `scope`.
+    pub fn can_undo_in(&self, scope: &str) -> bool {
+        self.books.next_undo_in(&self.log, self.me, Some(scope)).is_some()
+    }
+
+    /// Whether [`redo_in`](Self::redo_in) has a step to redo in `scope`.
+    pub fn can_redo_in(&self, scope: &str) -> bool {
+        self.books.next_redo_in(&self.log, self.me, Some(scope)).is_some()
+    }
+
+    /// The action of the step [`undo_in`](Self::undo_in) would undo next in
+    /// `scope`, if it has one.
+    pub fn undo_action_in(&self, scope: &str) -> Option<Action> {
+        let seqs = self.books.next_undo_in(&self.log, self.me, Some(scope))?;
+        self.log.step_name(self.me, seqs.end - 1).cloned()
+    }
+
+    /// The action of the step [`redo_in`](Self::redo_in) would redo next in
+    /// `scope`, if it has one.
+    pub fn redo_action_in(&self, scope: &str) -> Option<Action> {
+        let seqs = self.books.next_redo_in(&self.log, self.me, Some(scope))?;
+        self.log.step_name(self.me, seqs.end - 1).cloned()
+    }
+
+    /// Starts `scope`'s history here: nothing this writer did in it so far
+    /// is undone by [`undo_in`](Self::undo_in). For a history that holds
+    /// only what's done after it starts (a page's, from when it's shown).
+    pub fn start_undo_in(&mut self, scope: &str) {
+        self.books.start_undo_in(&self.log, self.me, Some(scope));
     }
 
     /// Puts `text` in at byte `at`. Where an isolate starts or ends
@@ -1328,7 +1410,7 @@ impl<M: Measure> Text<M> {
     /// [`root`]), so a moved section keeps it. Where two show with one
     /// root (two writers moved it at once), the first keeps it and the
     /// rest go by their headings.
-    fn section_items(&self) -> Vec<(SectionId, mamre_egg_walker::Section)> {
+    fn section_items(&self) -> Vec<(SectionId, currens::Section)> {
         let mut seen = std::collections::HashSet::new();
         self.books
             .sections()
@@ -1448,7 +1530,7 @@ impl<M: Measure> Text<M> {
             let headings: Vec<(usize, u8)> = t
                 .sections()
                 .into_iter()
-                .filter(|s| moved.contains(&s.at) && s.start == mamre_egg_walker::Start::Heading)
+                .filter(|s| moved.contains(&s.at) && s.start == currens::Start::Heading)
                 .filter(|s| Kind::of(s.level).is_heading() && shift(s.level) != s.level)
                 .map(|s| (s.at, shift(s.level)))
                 .collect();
@@ -1576,16 +1658,46 @@ impl<M: Measure> Text<M> {
         }
         let doc = self.markers.pieces(self.rope.chars());
         self.saved = file::save(file, &self.log, self.saved, doc, &self.books);
+        self.in_file = true;
+    }
+
+    /// What to append to the file this text was opened from
+    /// ([`open_to_append`](Text::open_to_append)), or last saved or
+    /// appended to: the history since, and with `snapshot`, the text as it
+    /// is now. Without one, a save costs only what changed; opening then
+    /// reads the history since the last snapshot again, so take one now
+    /// and then (when the text is closed, say). A text with no file yet
+    /// starts one: its first append is a whole file.
+    pub fn append(&mut self, snapshot: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        if !self.in_file {
+            out = file::create();
+            self.saved = 0;
+            self.in_file = true;
+        }
+        if snapshot {
+            let doc = self.markers.pieces(self.rope.chars());
+            self.saved = file::save(&mut out, &self.log, self.saved, doc, &self.books);
+        } else {
+            self.saved = file::save_events(&mut out, &self.log, self.saved);
+        }
+        out
     }
 
     /// Opens a file `save` wrote, counting what `M` counts: as
     /// [`Text::open`]. The measure isn't in the file: open it however the
     /// document wants it counted.
     pub fn open_with_measure(writer: &str, bytes: &[u8]) -> Result<Self, OpenError> {
+        Self::open_to_append_with_measure(writer, bytes).map(|(t, _)| t)
+    }
+
+    /// [`Text::open_to_append`], counting what `M` counts.
+    pub fn open_to_append_with_measure(writer: &str, bytes: &[u8]) -> Result<(Self, usize), OpenError> {
         let loaded = file::load::<Piece>(bytes).map_err(|e| match e {
             file::LoadError::NotAFile => OpenError::NotAFile,
             file::LoadError::Version(v) => OpenError::Version(v),
         })?;
+        let loaded_good = loaded.good;
         let mut log = loaded.log;
         let me = log.agent(writer);
         let mut text = Text {
@@ -1594,12 +1706,13 @@ impl<M: Measure> Text<M> {
             books: Accountant::new(),
             me,
             saved: 0,
+            in_file: false,
             watchers: HashMap::new(),
             markers: isolates::Markers::default(),
             texts: HashMap::new(),
             group_from: 0,
-            placed: HashMap::new(),
-            trees: false,
+            keys: keyed::Keys::default(),
+            lists: currens::ListState::new(),
         };
         if let Some(snapshot) = loaded.snapshot {
             let mut doc = String::new();
@@ -1616,8 +1729,9 @@ impl<M: Measure> Text<M> {
         text.catch_up(&to);
         let _ = text.elsewhere(0);
         text.saved = text.log.len();
+        text.in_file = true;
         text.books.start_undo(&text.log, me);
-        Ok(text)
+        Ok((text, loaded_good))
     }
 }
 

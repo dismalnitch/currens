@@ -34,7 +34,7 @@
 
 use std::ops::Range;
 
-use mamre_egg_walker::{ContainerKind, Follow, Lv, Value};
+use currens::{ContainerKind, Follow, Lv, Value};
 use mamre_rope::Measure;
 
 use crate::containers::{Changes, ListId, MapId};
@@ -172,10 +172,12 @@ impl<M: Measure> Text<M> {
         if !self.log.is_node(node) {
             return None;
         }
-        let mut writes = self.log.map_writes(Some(node), self.books.version());
-        let mut end = |key| match writes.remove(key)?.value? {
-            Value::Ref(item) => Some(item),
-            _ => None,
+        let end = |key| {
+            let by = self.keys.get(Some(node), key)?.by;
+            match self.log.write(by)?.2? {
+                Value::Ref(item) => Some(*item),
+                _ => None,
+            }
         };
         Some((end(ENDS[0])?, end(ENDS[1])?))
     }

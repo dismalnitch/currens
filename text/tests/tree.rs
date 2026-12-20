@@ -545,3 +545,42 @@ proptest! {
         prop_assert_eq!(shape(&Text::open("d", &file).unwrap()), shape(&rs[0].t));
     }
 }
+
+/// `made_at` orders nodes by when they were made, the same on every
+/// replica, and an undo and redo of a node's insert keep its stamp, so
+/// it sorts where it did, whatever came after it in the list meanwhile.
+#[test]
+fn made_at_orders_nodes_as_made_through_undo_and_redo() {
+    let mut a = Text::new("a");
+    let (l, _) = a.set_list(MapId::ROOT, "nodes").unwrap();
+    let mut b = Text::new("b");
+    let (x, _) = a.add_node(l, 0).unwrap();
+    let mut to_b = vec![a.hello()];
+    let mut to_a = vec![b.hello()];
+    let talk = |a: &mut Text, b: &mut Text, to_a: &mut Vec<Vec<u8>>, to_b: &mut Vec<Vec<u8>>| {
+        while !to_a.is_empty() || !to_b.is_empty() {
+            for m in std::mem::take(to_b) {
+                to_a.extend(b.receive(&m).unwrap().reply);
+            }
+            for m in std::mem::take(to_a) {
+                to_b.extend(a.receive(&m).unwrap().reply);
+            }
+        }
+        to_b.push(a.hello());
+        to_a.push(b.hello());
+    };
+    talk(&mut a, &mut b, &mut to_a, &mut to_b);
+    let was = a.made_at(x).unwrap();
+    assert_eq!(b.made_at(x), Some(was.clone()));
+    assert!(a.undo().is_some());
+    talk(&mut a, &mut b, &mut to_a, &mut to_b);
+    let len = b.list(l).unwrap().len();
+    let (y, _) = b.add_node(l, len).unwrap();
+    talk(&mut a, &mut b, &mut to_a, &mut to_b);
+    assert!(a.redo().is_some());
+    talk(&mut a, &mut b, &mut to_a, &mut to_b);
+    assert_eq!(a.made_at(x), Some(was.clone()));
+    assert!(a.made_at(x) < a.made_at(y), "x was made first");
+    assert_eq!(b.made_at(y), a.made_at(y));
+    assert_eq!(a.made_at(MapId::ROOT), None);
+}

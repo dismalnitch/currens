@@ -11,8 +11,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use mamre_egg_walker::sync::Message;
-use mamre_egg_walker::{Accountant, ContainerKind, Lv, Value};
+use currens::sync::Message;
+use currens::{Accountant, ContainerKind, Lv, Value};
 use mamre_rope::{Measure, Plain, Rope};
 
 use crate::piece::Piece;
@@ -65,9 +65,10 @@ pub struct Written {
     pub value: Option<Held>,
     /// Who wrote it, by writer name.
     pub writer: String,
-    /// The writes it beat that its writer hadn't seen, latest first. A
-    /// write a writer made after seeing another replaced it, so it isn't
-    /// here.
+    /// Every write it beat that its writer hadn't seen, latest first,
+    /// a writer's earlier ones too: Kat sets a, then b, and Maya's c wins
+    /// without having seen either: `also` is b, then a (#103, ledger #3).
+    /// A write the winner had seen, it replaced, so that isn't here.
     pub also: Vec<Also>,
 }
 
@@ -190,44 +191,23 @@ impl<M: Measure> Text<M> {
         fresh: Lv,
     ) -> (Vec<(TextId, Vec<Edit>)>, Vec<(MapId, Vec<String>)>, Vec<ListId>) {
         let mut dirty: BTreeSet<Lv> = BTreeSet::new();
-        let mut lists: BTreeSet<Lv> = BTreeSet::new();
         let mut maps: BTreeMap<Option<Lv>, BTreeSet<String>> = BTreeMap::new();
         for lv in fresh..self.log.len() {
             if let Some((map, key, value)) = self.log.write(lv) {
                 maps.entry(map).or_default().insert(key.to_string());
+                self.keys.write(&self.log, map, key, lv);
                 if let Some(Value::New(ContainerKind::Text)) = value {
                     self.texts.entry(lv).or_insert_with(Inner::new);
                 }
-            } else if let Some(t) = self.log.target(lv) {
-                if self.log.container_kind(t) == Some(ContainerKind::List) {
-                    lists.insert(t);
-                    if self.log.is_node(lv) {
-                        self.trees = true;
-                    }
-                } else {
-                    dirty.insert(t);
-                }
+            } else if let Some(t) = self.log.target(lv)
+                && self.log.container_kind(t) == Some(ContainerKind::Text)
+            {
+                dirty.insert(t);
             }
         }
-        // A node (#71) that moved, left or joined the tree changed the
-        // lists it left and joined, whichever list the events were in.
-        if self.trees && !lists.is_empty() {
-            let placed = self.log.placement(self.log.version());
-            for (node, at) in &placed {
-                if self.placed.get(node) != Some(at) {
-                    lists.insert(at.list);
-                    if let Some(was) = self.placed.get(node) {
-                        lists.insert(was.list);
-                    }
-                }
-            }
-            for (node, was) in &self.placed {
-                if !placed.contains_key(node) {
-                    lists.insert(was.list);
-                }
-            }
-            self.placed = placed;
-        }
+        // The lists events changed, and those a node (#71) moved out of or
+        // into, whichever list the events were in.
+        let lists = self.lists.catch_up(&self.log);
         let mut texts = Vec::new();
         for t in dirty {
             let log = self.log.container_log(t);
@@ -292,11 +272,19 @@ impl<M: Measure> Text<M> {
     /// of its own, [`set_text`](Self::set_text) or
     /// [`set_map`](Self::set_map). Of writes to a key made at once, the
     /// latest wins everywhere (#70). A step of its own, as any edit is.
+    ///
+    /// Setting the value `key` already holds here writes nothing and
+    /// changes nothing, so it's no step for undo, as with
+    /// [`remove`](Self::remove) (#103, ledger #5). Writes made at once
+    /// that it lost to stay reported in [`written`](Self::written).
     pub fn set(&mut self, map: MapId, key: &str, value: Value) -> Result<Changes, TextError> {
         if matches!(value, Value::Ref(_) | Value::New(_)) {
             return Err(TextError::NotAPlainValue);
         }
         self.check_map(map)?;
+        if self.get(map, key) == Some(Held::Value(value.clone())) {
+            return Ok(Changes::default());
+        }
         self.write(|t| {
             Ok((
                 (),
@@ -354,7 +342,7 @@ impl<M: Measure> Text<M> {
         if self.log.container_kind(list.0) != Some(ContainerKind::List) {
             return Err(TextError::NoSuchList(list));
         }
-        Ok(self.log.list(list.0, self.books.version()))
+        Ok(self.lists.list(list.0).expect("every list is kept"))
     }
 
     /// List `list`'s items, in order, each once: its id (the same through
@@ -383,7 +371,8 @@ impl<M: Measure> Text<M> {
             return Err(TextError::IndexOutOfBounds { index, len });
         }
         self.write(|t| {
-            let v = t.log.list_insert(list.0, t.me, t.books.version(), index, vec![Value::New(ContainerKind::Map)]);
+            let parents = t.books.version().to_vec();
+            let v = t.lists.insert(&mut t.log, list.0, t.me, &parents, index, vec![Value::New(ContainerKind::Map)]);
             Ok((MapId(Some(v[0])), v))
         })
     }
@@ -392,11 +381,10 @@ impl<M: Measure> Text<M> {
     /// `None` if it isn't in the tree.
     pub fn node_place(&self, node: MapId) -> Option<(ListId, usize)> {
         let n = node.0.filter(|&n| self.log.is_node(n))?;
-        let version = self.books.version();
-        let at = *self.log.placement(version).get(&n)?;
+        let at = *self.lists.placement().get(&n)?;
         let index = self
-            .log
-            .list_places(at.list, version)
+            .lists
+            .places(at.list)?
             .iter()
             .filter(|p| p.shown)
             .position(|p| p.place == at.place)?;
@@ -421,14 +409,17 @@ impl<M: Measure> Text<M> {
         let len = self.check_list(list)?.len();
         let (from, _) = self.node_place(node).ok_or(TextError::NotANode(node))?;
         let n = node.0.expect("a node is a map made in a list");
-        if !self.log.can_place(n, list.0, self.books.version()) {
+        if !self.lists.can_place(&self.log, n, list.0) {
             return Err(TextError::UnderItself);
         }
         let len = if from == list { len - 1 } else { len };
         if index > len {
             return Err(TextError::IndexOutOfBounds { index, len });
         }
-        self.write(|t| Ok(((), t.log.tree_move(n, t.me, t.books.version(), list.0, index))))
+        self.write(|t| {
+            let parents = t.books.version().to_vec();
+            Ok(((), t.lists.move_node(&mut t.log, n, t.me, &parents, list.0, index)))
+        })
             .map(|(_, c)| c)
     }
 
@@ -443,7 +434,10 @@ impl<M: Measure> Text<M> {
         if values.iter().any(|v| matches!(v, Value::Ref(_) | Value::New(_))) {
             return Err(TextError::NotAPlainValue);
         }
-        self.write(|t| Ok(((), t.log.list_insert(list.0, t.me, t.books.version(), index, values))))
+        self.write(|t| {
+            let parents = t.books.version().to_vec();
+            Ok(((), t.lists.insert(&mut t.log, list.0, t.me, &parents, index, values)))
+        })
             .map(|(_, c)| c)
     }
 
@@ -454,7 +448,10 @@ impl<M: Measure> Text<M> {
         if index >= len {
             return Err(TextError::IndexOutOfBounds { index, len });
         }
-        self.write(|t| Ok(((), t.log.list_remove(list.0, t.me, t.books.version(), index))))
+        self.write(|t| {
+            let parents = t.books.version().to_vec();
+            Ok(((), t.lists.remove(&mut t.log, list.0, t.me, &parents, index)))
+        })
             .map(|(_, c)| c)
     }
 
@@ -471,7 +468,10 @@ impl<M: Measure> Text<M> {
         if to >= len {
             return Err(TextError::IndexOutOfBounds { index: to, len: len - 1 });
         }
-        self.write(|t| Ok(((), t.log.list_move(list.0, t.me, t.books.version(), from, to))))
+        self.write(|t| {
+            let parents = t.books.version().to_vec();
+            Ok(((), t.lists.move_item(&mut t.log, list.0, t.me, &parents, from, to)))
+        })
             .map(|(_, c)| c)
     }
 
@@ -486,31 +486,51 @@ impl<M: Measure> Text<M> {
             .map(|(_, c)| c)
     }
 
+    /// When map `map` was made (a tree's node, say), comparably on every
+    /// replica: for putting things in the order they were made, the same
+    /// everywhere, whatever their place in a list. It stays the same
+    /// through undo and redo, which keep a thing's identity. `None` for
+    /// the root map, or no map of this document's.
+    pub fn made_at(&self, map: MapId) -> Option<Stamp> {
+        let lv = map.0?;
+        if self.log.container_kind(lv) != Some(ContainerKind::Map) {
+            return None;
+        }
+        let (lamport, (writer, seq)) = self.log.stamp(lv);
+        Some(Stamp {
+            lamport,
+            writer: writer.to_string(),
+            seq,
+        })
+    }
+
     /// What `key` in `map` holds, if anything.
     pub fn get(&self, map: MapId, key: &str) -> Option<Held> {
-        let w = self
-            .log
-            .map_writes(map.0, self.books.version())
-            .remove(key)?;
-        Some(self.held(w.value?, w.by))
+        let by = self.keys.get(map.0, key)?.by;
+        Some(self.held(self.value_of(by)?, by))
+    }
+
+    /// What write `lv` set, or `None` if it removed its key.
+    fn value_of(&self, lv: Lv) -> Option<Value> {
+        self.log.write(lv).and_then(|(_, _, v)| v.cloned())
     }
 
     /// `key`'s latest write in `map`, with who made it and the writes made
     /// at the same time that it beat: `None` if the key was never written.
     /// Every replica that has seen the same writes says the same.
     pub fn written(&self, map: MapId, key: &str) -> Option<Written> {
-        let w = self.log.map_writes(map.0, self.books.version()).remove(key)?;
+        let e = self.keys.get(map.0, key)?;
         let one = |lv: Lv| {
             let writer = self.log.agent_name(self.log.event(lv).agent).to_string();
-            let value = self.log.write(lv).and_then(|(_, _, v)| v.cloned());
-            (writer, value.map(|v| self.held(v, lv)))
+            (writer, self.value_of(lv).map(|v| self.held(v, lv)))
         };
-        let (writer, _) = one(w.by);
+        let (writer, value) = one(e.by);
         Some(Written {
-            value: w.value.map(|v| self.held(v, w.by)),
+            value,
             writer,
-            also: w
-                .also
+            also: self
+                .log
+                .unseen_by(e.by, &e.writes)
                 .into_iter()
                 .map(|lv| {
                     let (writer, value) = one(lv);
@@ -522,10 +542,10 @@ impl<M: Measure> Text<M> {
 
     /// Every key `map` holds something under, in order, with what.
     pub fn entries(&self, map: MapId) -> Vec<(String, Held)> {
-        self.log
-            .map_writes(map.0, self.books.version())
+        self.keys
+            .of(map.0)
             .into_iter()
-            .filter_map(|(k, w)| Some((k, self.held(w.value?, w.by))))
+            .filter_map(|e| Some((e.key.1.clone(), self.held(self.value_of(e.by)?, e.by))))
             .collect()
     }
 
@@ -570,4 +590,13 @@ impl<M: Measure> Text<M> {
         })
         .map(|(_, c)| c)
     }
+}
+
+/// When something was made, comparably on every replica (see
+/// [`Text::made_at`]): ordered by Lamport time, then by writer and seq.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Stamp {
+    pub lamport: u64,
+    pub writer: String,
+    pub seq: u64,
 }

@@ -1,6 +1,6 @@
 # mamre-text
 
-Collaborative text: mamre's rope, kept by its CRDT (`mamre-egg-walker`).
+Collaborative text: mamre's rope, kept by its CRDT (`currens`).
 A `Text` is one writer's replica of a document. Edit it in UTF-8 byte
 offsets; replicas talk in messages; everyone who has seen the same edits
 reads the same text.
@@ -40,7 +40,7 @@ from another replica. What's on the text goes with it: anchors, sections
 came from, so the editor can mark, diff or link moved text. Typing inside
 the range at the same moment stays where the text was, and text two
 writers moved at once shows twice. Range moves that keep identity are
-research in `mamre-egg-walker` (`--features range-moves`).
+research in `currens` (`--features range-moves`).
 
 ## Wiring it into an editor
 
