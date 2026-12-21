@@ -371,8 +371,7 @@ impl<M: Measure> Text<M> {
             return Err(TextError::IndexOutOfBounds { index, len });
         }
         self.write(|t| {
-            let parents = t.books.version().to_vec();
-            let v = t.lists.insert(&mut t.log, list.0, t.me, &parents, index, vec![Value::New(ContainerKind::Map)]);
+            let v = t.lists.insert(&mut t.log, list.0, t.me, index, vec![Value::New(ContainerKind::Map)]);
             Ok((MapId(Some(v[0])), v))
         })
     }
@@ -417,8 +416,7 @@ impl<M: Measure> Text<M> {
             return Err(TextError::IndexOutOfBounds { index, len });
         }
         self.write(|t| {
-            let parents = t.books.version().to_vec();
-            Ok(((), t.lists.move_node(&mut t.log, n, t.me, &parents, list.0, index)))
+            Ok(((), t.lists.move_node(&mut t.log, n, t.me, list.0, index)))
         })
             .map(|(_, c)| c)
     }
@@ -435,8 +433,7 @@ impl<M: Measure> Text<M> {
             return Err(TextError::NotAPlainValue);
         }
         self.write(|t| {
-            let parents = t.books.version().to_vec();
-            Ok(((), t.lists.insert(&mut t.log, list.0, t.me, &parents, index, values)))
+            Ok(((), t.lists.insert(&mut t.log, list.0, t.me, index, values)))
         })
             .map(|(_, c)| c)
     }
@@ -449,8 +446,7 @@ impl<M: Measure> Text<M> {
             return Err(TextError::IndexOutOfBounds { index, len });
         }
         self.write(|t| {
-            let parents = t.books.version().to_vec();
-            Ok(((), t.lists.remove(&mut t.log, list.0, t.me, &parents, index)))
+            Ok(((), t.lists.remove(&mut t.log, list.0, t.me, index)))
         })
             .map(|(_, c)| c)
     }
@@ -469,8 +465,7 @@ impl<M: Measure> Text<M> {
             return Err(TextError::IndexOutOfBounds { index: to, len: len - 1 });
         }
         self.write(|t| {
-            let parents = t.books.version().to_vec();
-            Ok(((), t.lists.move_item(&mut t.log, list.0, t.me, &parents, from, to)))
+            Ok(((), t.lists.move_item(&mut t.log, list.0, t.me, from, to)))
         })
             .map(|(_, c)| c)
     }

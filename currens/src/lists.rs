@@ -24,11 +24,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use crate::accountant::Accountant;
-use crate::oplog::Log;
 use crate::list::Place;
-use crate::oplog::{AgentId, Lv, OpLog, RunOp};
+use crate::live::{Live, NewPlace};
+use crate::oplog::{AgentId, Log, Lv, OpLog, RunOp};
 use crate::tree::Placed;
 use crate::value::{ContainerKind, Value};
+use crate::walk::Change;
 
 /// One list, kept.
 struct Kept {
@@ -38,18 +39,16 @@ struct Kept {
     books: Accountant,
     /// When each place came back: the latest undelete that did.
     alive: HashMap<Lv, Lv>,
-    /// Its places by this list alone, each with the event it came alive
-    /// by, and whether it's a tree's node's. Shared with the versions
-    /// [`ListState`] keeps from before.
-    places: Arc<Vec<(Place, Lv, bool)>>,
+    /// Its live places, kept as its books' merges change them. Shared
+    /// with the versions [`ListState`] keeps from before.
+    live: Live,
 }
 
 /// Every list's places and the tree's placement at one earlier version:
 /// what an undo asks about the version before the step it reverses.
 #[derive(Clone)]
-#[allow(clippy::type_complexity)]
 struct Past {
-    lists: BTreeMap<Lv, Arc<Vec<(Place, Lv, bool)>>>,
+    lists: BTreeMap<Lv, Live>,
     placed: Arc<HashMap<Lv, Placed>>,
 }
 
@@ -136,7 +135,7 @@ impl ListState {
             return BTreeSet::new();
         }
         let past = Past {
-            lists: self.lists.iter().map(|(&l, k)| (l, k.places.clone())).collect(),
+            lists: self.lists.iter().map(|(&l, k)| (l, k.live.clone())).collect(),
             placed: self.placed.clone(),
         };
         self.past.push_back((std::mem::take(&mut self.version), past));
@@ -159,7 +158,7 @@ impl ListState {
                         upto: 0,
                         books: Accountant::new(),
                         alive: HashMap::new(),
-                        places: Arc::new(Vec::new()),
+                        live: Live::default(),
                     },
                 );
             } else if let Some(t) = log.target(lv)
@@ -172,13 +171,15 @@ impl ListState {
             }
         }
         self.seen = log.len();
+        let key = |lv: Lv| (log.lamport(lv), log.order_key(lv));
         for &l in &touched {
             let kept = self.lists.get_mut(&l).expect("a list made before its events");
             let from = kept.upto;
             kept.upto = log.len();
             let own = log.list_view(l);
-            kept.books.merge(own, log.version());
+            let changes = kept.books.merge(own, log.version());
             // The undeletes it hadn't taken in: all seen, at the latest.
+            let mut revived = Vec::new();
             for run in own.own_runs_from(from) {
                 if let RunOp::Undelete { target, len } = *run.op {
                     for k in 0..len {
@@ -186,28 +187,69 @@ impl ListState {
                         if u >= from {
                             let place = kept.books.deleted_by(own, target + k);
                             log.revived(&mut kept.alive, place, u);
+                            revived.push(place);
                         }
                     }
                 }
             }
-            kept.places = Arc::new(
-                log.places_of(&kept.books, &kept.alive)
-                    .into_iter()
-                    .map(|(p, came)| {
-                        let node = log.is_node(p.item);
-                        (p, came, node)
-                    })
-                    .collect(),
-            );
+            let alive = &kept.alive;
+            let came = |place: Lv| alive.get(&place).copied().filter(|&u| key(u) > key(place)).unwrap_or(place);
+            // The items whose places changed: which of them shows may too.
+            let mut changed: BTreeSet<Lv> = BTreeSet::new();
+            for change in &changes {
+                match change {
+                    Change::Insert { pos, items, first } => {
+                        let new = items
+                            .iter()
+                            .enumerate()
+                            .map(|(k, value)| {
+                                let place = first + k;
+                                let item = log.list_item(place);
+                                changed.insert(item);
+                                NewPlace {
+                                    place,
+                                    item,
+                                    came: came(place),
+                                    shown: false,
+                                    node: log.is_node(item),
+                                    value: value.clone(),
+                                }
+                            })
+                            .collect();
+                        kept.live.insert(*pos, new);
+                    }
+                    Change::Delete { range } => {
+                        changed.extend(kept.live.remove(range.clone()).into_iter().map(|s| s.item));
+                    }
+                    _ => unreachable!("a list's merge only inserts and deletes"),
+                }
+            }
+            // A place brought back that was live already (two undeletes
+            // of one delete) may have come alive later.
+            for place in revived {
+                let now = came(place);
+                if let Some((_, slot)) = kept.live.find(place)
+                    && slot.came != now
+                {
+                    let item = slot.item;
+                    kept.live.update(place, |s| s.came = now);
+                    changed.insert(item);
+                }
+            }
+            for item in changed {
+                if !log.is_node(item) {
+                    show_latest(&mut kept.live, item, key);
+                }
+            }
         }
         // A node that moved, left or joined the tree changed the lists it
         // left and joined, whichever list the events were in.
         if self.trees && !touched.is_empty() {
             let mut all = Vec::new();
             for (&l, kept) in &self.lists {
-                for (p, came, node) in kept.places.iter() {
-                    if *node {
-                        all.push(((log.lamport(*came), log.order_key(*came)), l, p.place, p.item));
+                if kept.live.has_nodes() {
+                    for s in kept.live.iter().filter(|s| s.node) {
+                        all.push((key(s.came), l, s.place, s.item));
                     }
                 }
             }
@@ -225,6 +267,25 @@ impl ListState {
                     touched.insert(was.list);
                 }
             }
+            // A node shows in the one list the tree puts it in, at the
+            // place it puts it.
+            for (&l, kept) in self.lists.iter_mut() {
+                if !kept.live.has_nodes() {
+                    continue;
+                }
+                let flips: Vec<(Lv, bool)> = kept
+                    .live
+                    .iter()
+                    .filter(|s| s.node)
+                    .filter_map(|s| {
+                        let want = placed.get(&s.item).is_some_and(|at| at.list == l && at.place == s.place);
+                        (s.shown != want).then_some((s.place, want))
+                    })
+                    .collect();
+                for (place, want) in flips {
+                    kept.live.update(place, |s| s.shown = want);
+                }
+            }
             self.placed = Arc::new(placed);
         }
         touched
@@ -235,29 +296,24 @@ impl ListState {
         &self.placed
     }
 
-    /// The lists and placement at `version`, if it's the latest taken in
-    /// or one kept from before: `None` if it's neither.
-    #[allow(clippy::type_complexity)]
-    fn at(&self, version: &[Lv]) -> Option<(BTreeMap<Lv, &[(Place, Lv, bool)]>, &HashMap<Lv, Placed>)> {
+    /// List `list` at `version`, if that's the latest taken in or one
+    /// kept from before: `Some(None)` if `list` isn't a list then, `None`
+    /// if this hasn't the version.
+    pub(crate) fn live_at(&self, list: Lv, version: &[Lv]) -> Option<Option<&Live>> {
         if same_version(version, &self.version) {
-            let lists = self.lists.iter().map(|(&l, k)| (l, k.places.as_slice())).collect();
-            return Some((lists, &self.placed));
+            return Some(self.lists.get(&list).map(|k| &k.live));
         }
         let (_, past) = self.past.iter().rev().find(|(v, _)| same_version(v, version))?;
-        let lists = past.lists.iter().map(|(&l, p)| (l, p.as_slice())).collect();
-        Some((lists, &past.placed))
+        Some(past.lists.get(&list))
     }
 
-    /// As [`OpLog::list_places`] at `version`, if [`at`](Self::at) has it:
-    /// `Some(None)` if `list` isn't a list then.
-    pub(crate) fn places_at(&self, list: Lv, version: &[Lv]) -> Option<Option<Vec<Place>>> {
-        let (lists, placed) = self.at(version)?;
-        Some(lists.get(&list).map(|kept| shown_places(kept, placed)))
-    }
-
-    /// As [`OpLog::placement`] at `version`, if [`at`](Self::at) has it.
+    /// As [`OpLog::placement`] at `version`, if this has the version.
     pub(crate) fn placement_at(&self, version: &[Lv]) -> Option<&HashMap<Lv, Placed>> {
-        self.at(version).map(|(_, placed)| placed)
+        if same_version(version, &self.version) {
+            return Some(&self.placed);
+        }
+        let (_, past) = self.past.iter().rev().find(|(v, _)| same_version(v, version))?;
+        Some(&past.placed)
     }
 
     /// Whether the latest events taken in are all of `log`'s.
@@ -307,29 +363,34 @@ impl ListState {
 
     /// Where `item` was at `version`, if this has `version`.
     fn anchor_at<T: Clone>(&self, log: Log<'_, T>, item: Lv, version: &[Lv]) -> Option<Anchor> {
-        let (lists, placed) = self.at(version)?;
+        let placed = self.placement_at(version)?;
         let showing = if log.is_node(item) {
             placed.get(&item).map(|at| (at.list, at.place))
         } else {
-            log.target(item).filter(|l| lists.contains_key(l)).and_then(|list| {
-                shown_places(lists[&list], placed)
-                    .into_iter()
-                    .find(|p| p.shown && p.item == item)
-                    .map(|p| (list, p.place))
-            })
+            match log.target(item) {
+                Some(list) => self
+                    .live_at(list, version)?
+                    .and_then(|live| live.shown_place_of(item))
+                    .map(|(_, slot)| (list, slot.place)),
+                None => None,
+            }
         };
         let Some((list, place)) = showing else {
             return Some(Anchor::Absent);
         };
-        let then = shown_places(lists[&list], placed);
-        let i = then.iter().position(|p| p.place == place).expect("it shows there");
+        let live = self.live_at(list, version)?.expect("it shows in the list");
+        let (spot, _) = live.find(place).expect("it shows there");
+        // Its neighbours are the places either side, shown or not.
+        let i = spot.pos;
+        let at = |j: usize| live.at(j).expect("in the list").place;
+        let all = live.len();
         Some(Anchor::Showed {
             list,
             place,
-            before: then[..i].iter().rev().take(NEIGHBOURS).map(|p| p.place).collect(),
-            after: then[i + 1..].iter().take(NEIGHBOURS).map(|p| p.place).collect(),
+            before: (0..i).rev().take(NEIGHBOURS).map(at).collect(),
+            after: (i + 1..all).take(NEIGHBOURS).map(at).collect(),
             all_before: i <= NEIGHBOURS,
-            all_after: then.len() - i - 1 <= NEIGHBOURS,
+            all_after: all - i - 1 <= NEIGHBOURS,
         })
     }
 
@@ -337,47 +398,41 @@ impl ListState {
     /// if it isn't a list. A tree's node shows in the one list the tree
     /// puts it in, at the place it puts it.
     pub fn places(&self, list: Lv) -> Option<Vec<Place>> {
-        let kept = self.lists.get(&list)?;
-        Some(shown_places(&kept.places, &self.placed))
-    }
-
-    /// The places of list `list` that show, in order.
-    fn shown(&self, list: Lv) -> Vec<Place> {
-        self.places(list).expect("a list").into_iter().filter(|p| p.shown).collect()
+        Some(self.lists.get(&list)?.live.places())
     }
 
     /// List `list`'s items, as [`OpLog::list`] says.
     pub fn list(&self, list: Lv) -> Option<Vec<(Lv, Value)>> {
         Some(
-            self.places(list)?
-                .into_iter()
-                .filter(|p| p.shown)
-                .map(|p| (p.item, p.value))
+            self.lists
+                .get(&list)?
+                .live
+                .iter()
+                .filter(|s| s.shown)
+                .map(|s| (s.item, s.value.clone()))
                 .collect(),
         )
     }
+
+    /// List `list`, kept.
+    fn live(&self, list: Lv) -> &Live {
+        &self.lists.get(&list).expect("a list").live
+    }
 }
 
-/// Writes at the latest version, as [`OpLog`]'s list writes make them,
-/// reading the kept places instead of the history: `parents` must be the
-/// log's version, with every event taken in.
+/// Writes at the latest version (#106), as [`OpLog`]'s list writes make
+/// them, reading the kept places instead of the history: they always
+/// write at the log's version, with every event taken in.
 impl ListState {
-    fn check<T>(&self, log: Log<'_, T>, parents: &[Lv]) {
+    /// The log's version, which the lists are caught up with.
+    fn latest<T>(&self, log: Log<'_, T>) -> Vec<Lv> {
         assert_eq!(self.seen, log.len(), "the lists are caught up with the log");
-        debug_assert_eq!(parents, log.version(), "a write at the latest version");
+        log.version().to_vec()
     }
 
     /// As [`OpLog::list_insert`].
-    pub fn insert<T: Clone>(
-        &mut self,
-        log: &mut OpLog<T>,
-        list: Lv,
-        agent: AgentId,
-        parents: &[Lv],
-        index: usize,
-        values: Vec<Value>,
-    ) -> Vec<Lv> {
-        self.check(log.view(), parents);
+    pub fn insert<T: Clone>(&mut self, log: &mut OpLog<T>, list: Lv, agent: AgentId, index: usize, values: Vec<Value>) -> Vec<Lv> {
+        let parents = self.latest(log.view());
         // The items it touches: each new one, which didn't show before
         // the step, or the node a reference to it puts here.
         let first = log.len();
@@ -396,29 +451,44 @@ impl ListState {
             }
         }
         let pos = self.pos(list, index, None);
-        log.add_list_insert(list, agent, parents, pos, values)
+        log.add_list_insert(list, agent, &parents, pos, values)
     }
 
     /// Where an insert at index `index` of the items `list` shows goes in
     /// its sequence, with `item`'s places in it deleted first if given.
     fn pos(&self, list: Lv, index: usize, without: Option<Lv>) -> usize {
-        let places = self.places(list).expect("a list");
-        let gone: Vec<usize> = places.iter().filter(|p| Some(p.item) == without).map(|p| p.pos).collect();
-        let shown: Vec<&Place> = places.iter().filter(|p| p.shown && Some(p.item) != without).collect();
-        assert!(index <= shown.len(), "index {index} is past the list's {} items", shown.len());
-        match shown.get(index) {
-            Some(p) => p.pos - gone.iter().filter(|&&g| g < p.pos).count(),
-            None => places.len() - gone.len(),
+        let live = self.live(list);
+        let mut gone: Vec<usize> = without
+            .map(|item| live.places_of(item).iter().map(|&p| live.find(p).expect("live").0.pos).collect())
+            .unwrap_or_default();
+        gone.sort_unstable();
+        let skipped = without.and_then(|item| live.shown_place_of(item)).map(|(spot, _)| spot.shown_before);
+        let shown = live.shown_len() - usize::from(skipped.is_some());
+        assert!(index <= shown, "index {index} is past the list's {shown} items");
+        if index == shown {
+            return live.len() - gone.len();
         }
+        let n = match skipped {
+            Some(s) if s <= index => index + 1,
+            _ => index,
+        };
+        let (pos, _) = live.nth_shown(n).expect("shown");
+        pos - gone.partition_point(|&g| g < pos)
+    }
+
+    /// The item shown at index `index` of `list`, as a place.
+    fn shown_at(&self, list: Lv, index: usize) -> Place {
+        let (pos, slot) = self.live(list).nth_shown(index).expect("an item at the index");
+        slot.as_place(pos)
     }
 
     /// As [`OpLog::list_remove`].
-    pub fn remove<T: Clone>(&mut self, log: &mut OpLog<T>, list: Lv, agent: AgentId, parents: &[Lv], index: usize) -> Vec<Lv> {
-        self.check(log.view(), parents);
-        let item = self.shown(list).get(index).expect("an item at the index").item;
+    pub fn remove<T: Clone>(&mut self, log: &mut OpLog<T>, list: Lv, agent: AgentId, index: usize) -> Vec<Lv> {
+        let parents = self.latest(log.view());
+        let item = self.shown_at(list, index).item;
         self.note(log.view(), agent, log.view().is_node(item), &[item]);
         if !log.view().is_node(item) {
-            return log.delete_places(agent, parents, &self.places_in(list, item));
+            return log.delete_places(agent, &parents, &self.places_in(list, item));
         }
         let mut places: Vec<(Lv, Place)> = Vec::new();
         for &l in self.lists.keys() {
@@ -426,42 +496,36 @@ impl ListState {
         }
         places.sort_by_key(|(_, p)| p.shown);
         log.begin_group(agent);
-        let v = log.delete_places(agent, parents, &places);
+        let v = log.delete_places(agent, &parents, &places);
         log.end_group(agent);
         v
     }
 
     /// `item`'s live places in `list` alone, the one shown last.
     fn places_in(&self, list: Lv, item: Lv) -> Vec<(Lv, Place)> {
-        let mut places: Vec<(Lv, Place)> = self
-            .places(list)
-            .expect("a list")
-            .into_iter()
-            .filter(|p| p.item == item)
-            .map(|p| (list, p))
+        let live = self.live(list);
+        let mut places: Vec<(Lv, Place)> = live
+            .places_of(item)
+            .iter()
+            .map(|&p| {
+                let (spot, slot) = live.find(p).expect("live");
+                (list, slot.as_place(spot.pos))
+            })
             .collect();
-        places.sort_by_key(|(_, p)| p.shown);
+        places.sort_by_key(|(_, p)| (p.shown, p.pos));
         places
     }
 
     /// As [`OpLog::list_move`]: taking the item's places out of the list
     /// leaves every other item showing as it did, so where it goes is read
     /// from the places before.
-    pub fn move_item<T: Clone>(
-        &mut self,
-        log: &mut OpLog<T>,
-        list: Lv,
-        agent: AgentId,
-        parents: &[Lv],
-        from: usize,
-        to: usize,
-    ) -> Vec<Lv> {
-        self.check(log.view(), parents);
-        let shown = self.shown(list).get(from).expect("an item at the index").clone();
+    pub fn move_item<T: Clone>(&mut self, log: &mut OpLog<T>, list: Lv, agent: AgentId, from: usize, to: usize) -> Vec<Lv> {
+        let parents = self.latest(log.view());
+        let shown = self.shown_at(list, from);
         self.note(log.view(), agent, true, &[shown.item]);
         let pos = self.pos(list, to, Some(shown.item));
         log.begin_group(agent);
-        let v = log.delete_places(agent, parents, &self.places_in(list, shown.item));
+        let v = log.delete_places(agent, &parents, &self.places_in(list, shown.item));
         let v = log.add_list_paste(list, agent, &v, pos, &[shown.place]);
         log.end_group(agent);
         v
@@ -473,41 +537,40 @@ impl ListState {
     }
 
     /// As [`OpLog::tree_move`].
-    pub fn move_node<T: Clone>(
-        &mut self,
-        log: &mut OpLog<T>,
-        node: Lv,
-        agent: AgentId,
-        parents: &[Lv],
-        list: Lv,
-        index: usize,
-    ) -> Vec<Lv> {
-        self.check(log.view(), parents);
+    pub fn move_node<T: Clone>(&mut self, log: &mut OpLog<T>, node: Lv, agent: AgentId, list: Lv, index: usize) -> Vec<Lv> {
+        self.latest(log.view());
         let at = *self.placed.get(&node).expect("a node in the tree");
         assert!(self.can_place(log.view(), node, list), "a node under itself");
         if at.list == list {
-            let from = self
-                .shown(list)
-                .iter()
-                .position(|p| p.place == at.place)
-                .expect("a node shows where it's placed");
-            return self.move_item(log, list, agent, parents, from, index);
+            let (spot, _) = self.live(list).find(at.place).expect("a node shows where it's placed");
+            return self.move_item(log, list, agent, spot.shown_before, index);
         }
-        self.insert(log, list, agent, parents, index, vec![Value::Ref(node)])
+        self.insert(log, list, agent, index, vec![Value::Ref(node)])
     }
 }
 
-/// A list's places, kept, with a node showing where the tree puts it.
-fn shown_places(kept: &[(Place, Lv, bool)], placed: &HashMap<Lv, Placed>) -> Vec<Place> {
-    kept.iter()
-        .map(|(p, _, node)| {
-            let mut p = p.clone();
-            if *node {
-                p.shown = placed.get(&p.item).is_some_and(|at| at.place == p.place);
-            }
-            p
+/// Shows the one of `item`'s live places that came alive latest (by
+/// `key`; the first in the list, of two that came alive at once), and
+/// hides the rest: a moved item shows once (#82).
+fn show_latest<K: Ord>(live: &mut Live, item: Lv, key: impl Fn(Lv) -> K) {
+    let places: Vec<(Lv, usize, bool, Lv)> = live
+        .places_of(item)
+        .iter()
+        .map(|&p| {
+            let (spot, slot) = live.find(p).expect("live");
+            (p, spot.pos, slot.shown, slot.came)
         })
-        .collect()
+        .collect();
+    let best = places
+        .iter()
+        .max_by(|a, b| key(a.3).cmp(&key(b.3)).then(b.1.cmp(&a.1)))
+        .map(|p| p.0);
+    for (place, _, shown, _) in places {
+        let want = Some(place) == best;
+        if shown != want {
+            live.update(place, |s| s.shown = want);
+        }
+    }
 }
 
 /// Whether two versions name the same events, whatever their order.

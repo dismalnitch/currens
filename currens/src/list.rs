@@ -21,6 +21,7 @@
 use std::collections::HashMap;
 
 use crate::accountant::Accountant;
+use crate::live::Live;
 use crate::oplog::Log;
 use crate::oplog::{Lv, OpLog, RunOp};
 use crate::value::Value;
@@ -199,7 +200,7 @@ impl<T: Clone> OpLog<T> {
                         if self.view().showing_kept(item, &v, ls) == Some((*list, *place)) {
                             continue;
                         }
-                        let now = self.view().list_places_kept(*list, &v, ls);
+                        let now = self.view().list_live(*list, &v, ls);
                         let pos = self.view().anchored_pos(anchor, &now).unwrap_or_else(|| self.view().put_back_pos(*list, *place, before, &now));
                         debug_assert_eq!(pos, self.view().put_back_pos(*list, *place, before, &now), "an anchor differs from the history");
                         (*list, *place, pos)
@@ -214,8 +215,8 @@ impl<T: Clone> OpLog<T> {
             if self.view().showing_kept(item, &v, ls) == Some((list, place)) {
                 continue;
             }
-            let now = self.view().list_places_kept(list, &v, ls);
-            let then = self.view().list_places_kept(list, before, ls);
+            let now = self.view().list_live(list, &v, ls);
+            let then = self.view().list_live(list, before, ls);
             let pos = put_back_among(place, &then, &now);
             v = self.add_list_paste(list, agent, &v, pos, &[place]);
         }
@@ -414,8 +415,8 @@ impl<'a, T: Clone> Log<'a, T> {
             let Some(list) = self.target(item) else {
                 return Some(None);
             };
-            let places = ls.places_at(list, version)?;
-            Some(places.and_then(|ps| ps.into_iter().find(|p| p.shown && p.item == item).map(|p| (list, p.place))))
+            let live = ls.live_at(list, version)?;
+            Some(live.and_then(|live| live.shown_place_of(item)).map(|(_, slot)| (list, slot.place)))
         });
         match kept {
             Some(at) => {
@@ -426,32 +427,33 @@ impl<'a, T: Clone> Log<'a, T> {
         }
     }
 
-    /// [`list_places`](Self::list_places), asking `lists` first, as
-    /// [`showing_kept`](Self::showing_kept) does.
-    fn list_places_kept(&self, list: Lv, version: &[Lv], lists: Option<&crate::ListState>) -> Vec<Place> {
-        match lists.and_then(|ls| ls.places_at(list, version)).flatten() {
-            Some(places) => {
-                debug_assert_eq!(places, self.list_places(list, version), "kept lists differ from the history");
-                places
+    /// List `list`'s live places at `version`, from `lists` where it has
+    /// them, as [`showing_kept`](Self::showing_kept) does: otherwise worked
+    /// out from the history.
+    fn list_live(&self, list: Lv, version: &[Lv], lists: Option<&crate::ListState>) -> Live {
+        match lists.and_then(|ls| ls.live_at(list, version)).flatten() {
+            Some(live) => {
+                debug_assert_eq!(live.places(), self.list_places(list, version), "kept lists differ from the history");
+                live.clone()
             }
-            None => self.list_places(list, version),
+            None => Live::from_places(&self.list_places(list, version)),
         }
     }
 
     /// Where [`put_back`](Self::put_back) puts `place` back in `list`,
     /// among the places `now`, with the list at `before` worked out from
     /// the history.
-    fn put_back_pos(&self, list: Lv, place: Lv, before: &[Lv], now: &[Place]) -> usize {
-        put_back_among(place, &self.list_places(list, before), now)
+    fn put_back_pos(&self, list: Lv, place: Lv, before: &[Lv], now: &Live) -> usize {
+        put_back_among(place, &Live::from_places(&self.list_places(list, before)), now)
     }
 
     /// [`put_back_among`] from an anchor's neighbours alone: `None` if none
     /// of them is here and there were more than it kept on that side.
-    fn anchored_pos(&self, anchor: &crate::lists::Anchor, now: &[Place]) -> Option<usize> {
+    fn anchored_pos(&self, anchor: &crate::lists::Anchor, now: &Live) -> Option<usize> {
         let crate::lists::Anchor::Showed { place, before, after, all_before, all_after, .. } = anchor else {
             return None;
         };
-        let at = |lv: Lv| now.iter().find(|p| p.place == lv).map(|p| p.pos);
+        let at = |lv: Lv| now.find(lv).map(|(spot, _)| spot.pos);
         if let Some(pos) = at(*place).or_else(|| after.iter().find_map(|&p| at(p))) {
             return Some(pos);
         }
@@ -468,11 +470,12 @@ impl<'a, T: Clone> Log<'a, T> {
 /// Where `place` goes back among the places `now`, from the places `then`
 /// it was among: where it is, or before the first place after it then
 /// that's still here, or after the last one before it, or at the end.
-fn put_back_among(place: Lv, then: &[Place], now: &[Place]) -> usize {
-    let at = |lv: Lv| now.iter().find(|p| p.place == lv).map(|p| p.pos);
-    let i = then.iter().position(|p| p.place == place).expect("it showed there");
+fn put_back_among(place: Lv, then: &Live, now: &Live) -> usize {
+    let at = |lv: Lv| now.find(lv).map(|(spot, _)| spot.pos);
+    let (spot, _) = then.find(place).expect("it showed there");
+    let i = spot.pos;
     at(place)
-        .or_else(|| then[i + 1..].iter().find_map(|p| at(p.place)))
-        .or_else(|| then[..i].iter().rev().find_map(|p| at(p.place).map(|x| x + 1)))
+        .or_else(|| (i + 1..then.len()).find_map(|j| at(then.at(j).expect("in the list").place)))
+        .or_else(|| (0..i).rev().find_map(|j| at(then.at(j).expect("in the list").place).map(|x| x + 1)))
         .unwrap_or(now.len())
 }
