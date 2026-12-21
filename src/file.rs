@@ -2,7 +2,9 @@
 //! state to open it without replaying any.
 //!
 //! ```text
-//! file     = "MAMRE" 0x00, format version (byte, 1), records
+//! file     = "MAMRE" 0x00, format version (byte, 2), records. Version 1
+//!            reads too: its texts take only some of the ops version 2's
+//!            do (currens#115), so a version 1 reader refuses version 2.
 //! record   = kind (byte), body length, body, CRC-32C of all before it (4 bytes, LE)
 //! kind     = 1 chunk:    events since the last save (see `encode.rs`)
 //!            2 snapshot: the state at a version, to open without replaying
@@ -35,7 +37,10 @@ use crate::ext::{self, SnapshotExt};
 use crate::oplog::OpLog;
 
 const MAGIC: &[u8; 6] = b"MAMRE\0";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
+/// The version before every text took every text op (currens#115): it
+/// reads unchanged.
+const OLDER: u8 = 1;
 const CHUNK: u8 = 1;
 const SNAPSHOT: u8 = 2;
 
@@ -193,7 +198,7 @@ fn header(bytes: &[u8]) -> Result<u8, LoadError> {
         return Err(LoadError::NotAFile);
     }
     match bytes[MAGIC.len()] {
-        VERSION => Ok(VERSION),
+        v @ (OLDER | VERSION) => Ok(v),
         version => Err(LoadError::Version(version)),
     }
 }
@@ -340,7 +345,7 @@ mod tests {
         let mut file = create();
         save(&mut file, log.view(), 0, "hllo".chars(), &books);
         let shown = dump::<char>(&file).unwrap();
-        assert_eq!(shown["version"], 1);
+        assert_eq!(shown["version"], 2);
         let records = shown["records"].as_array().unwrap();
         assert_eq!(records.len(), 2);
         assert_eq!(records[0]["record"], "chunk");

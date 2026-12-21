@@ -412,7 +412,8 @@ impl<T: Clone + Codec> OpLog<T> {
                 }
                 PlannedOp::Copy { pos, sources } => {
                     // The sources are earlier, so here by now.
-                    let first = if let Some(list) = target {
+                    let list = target.filter(|&c| self.view().container_kind(c) == Some(ContainerKind::List));
+                    let first = if let Some(list) = list {
                         let items = sources
                             .iter()
                             .map(|&s| self.view().list_value(s).expect("a list's insert").clone())
@@ -1131,9 +1132,17 @@ impl<'a, T: Clone> Planner<'a, T> {
                 let first_parents = if known == 0 { parents.clone() } else { vec![self.lvs[first]] };
                 let (c, kind) = self.container(i, first, &first_parents)?;
                 let suits = match kind {
-                    ContainerKind::Text => {
-                        matches!(run.op, RawOp::Insert { .. } | RawOp::Delete { .. } | RawOp::Undo { .. })
-                    }
+                    // Every text takes every text op (currens#115).
+                    ContainerKind::Text => matches!(
+                        run.op,
+                        RawOp::Insert { .. }
+                            | RawOp::Delete { .. }
+                            | RawOp::Undo { .. }
+                            | RawOp::Move { .. }
+                            | RawOp::Mark { .. }
+                            | RawOp::Copy { .. }
+                            | RawOp::Aside(_)
+                    ),
                     ContainerKind::Map => matches!(run.op, RawOp::Set { .. } | RawOp::Remove { .. }),
                     ContainerKind::Tree => matches!(run.op, RawOp::Tree { .. }),
                     ContainerKind::List => matches!(
@@ -1299,6 +1308,8 @@ impl<'a, T: Clone> Planner<'a, T> {
             }
             RawOp::Copy { pos, sources, .. } => {
                 let pos = pos.checked_add(known).ok_or(DecodeError::Overflow)?;
+                let list = target.is_some_and(|c| self.container_kind(c) == Some(ContainerKind::List));
+                let kind = if list { Kind::Values } else { Kind::Insert };
                 // The run's first event, which every source is before.
                 let before = self.lvs[first];
                 let mut each = Vec::with_capacity(n);
@@ -1314,9 +1325,8 @@ impl<'a, T: Clone> Planner<'a, T> {
                     for j in 0..len as u64 {
                         let seq = seq.checked_add(j).ok_or(DecodeError::Overflow)?;
                         let at = self.lv_of(agent, seq)?;
-                        // A list copies its own items (#82); everything
-                        // else copies the root text's.
-                        let kind = if target.is_some() { Kind::Values } else { Kind::Insert };
+                        // A list copies its own items (#82), a text its
+                        // own inserts.
                         if at >= before || self.kind(at) != Some(kind) || self.target_of(at) != target {
                             return Err(DecodeError::Invalid(
                                 "a copy of something not an earlier insert",
@@ -1325,7 +1335,6 @@ impl<'a, T: Clone> Planner<'a, T> {
                         each.push(at);
                     }
                 }
-                let kind = if target.is_some() { Kind::Values } else { Kind::Insert };
                 self.new_kinds.extend(std::iter::repeat_n(kind, n));
                 PlannedOp::Copy {
                     pos,
@@ -1334,7 +1343,7 @@ impl<'a, T: Clone> Planner<'a, T> {
             }
             RawOp::Aside(json) => {
                 let lv = self.next - 1;
-                let aside = self.aside(json, lv)?;
+                let aside = self.aside(json, lv, target)?;
                 match aside {
                     Aside::RangeAdd { .. } => {
                         self.new_ranges.insert(lv);
@@ -1500,15 +1509,15 @@ impl<'a, T: Clone> Planner<'a, T> {
             .ok_or(unknown)
     }
 
-    /// An aside as event `lv`, from its JSON: what it names must be
-    /// earlier, a range's ends inserts, a range set's range a range.
-    /// Mirrors [`Writer::aside_json`].
-    fn aside(&self, json: AsideJson, lv: Lv) -> Result<Aside, DecodeError> {
+    /// An aside as event `lv` in text `text`, from its JSON: what it names
+    /// must be earlier and in the same text, a range's ends inserts, a
+    /// range set's range a range. Mirrors [`Writer::aside_json`].
+    fn aside(&self, json: AsideJson, lv: Lv, text: Option<Lv>) -> Result<Aside, DecodeError> {
         let earlier = |named: &Named, ok: &dyn Fn(Lv) -> bool, what| {
             let at = self.named(named)?;
-            if at < lv && ok(at) { Ok(at) } else { Err(DecodeError::Invalid(what)) }
+            if at < lv && ok(at) && self.target_of(at) == text { Ok(at) } else { Err(DecodeError::Invalid(what)) }
         };
-        let insert = |at: Lv| self.kind(at) == Some(Kind::Insert) && self.target_of(at).is_none();
+        let insert = |at: Lv| self.kind(at) == Some(Kind::Insert);
         let range = |at: Lv| {
             if at < self.log.len() {
                 matches!(self.log.run_of(at).op, RunOp::Aside(Aside::RangeAdd { .. }))
