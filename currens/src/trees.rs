@@ -64,13 +64,35 @@ struct At {
     by: Lv,
 }
 
-/// A move taken in: `Some` with where its node was before (`None` if
-/// nowhere: it made the node), or `None` if it was skipped.
-#[derive(Clone, Debug)]
+/// A move taken in, in 16 bytes: the move, and what it did. Its node, and
+/// where the node was before, are read back from the log when it's undone,
+/// and putting moves in order reads only the log: so none is ever
+/// decompressed to be sorted.
+#[derive(Clone, Copy, Debug)]
 struct Applied {
     lv: Lv,
-    node: Lv,
-    was: Option<Option<At>>,
+    was: Was,
+}
+
+/// What a move did, packed in one word: skipped it (it would have put its
+/// node under itself), made its node, or moved it from where the move `lv`
+/// had put it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Was(Lv);
+
+impl Was {
+    const SKIPPED: Was = Was(Lv::MAX);
+    const MADE: Was = Was(Lv::MAX - 1);
+
+    fn moved(by: Lv) -> Was {
+        debug_assert!(by < Lv::MAX - 1, "no event's local version is that high");
+        Was(by)
+    }
+
+    /// The move that had put the node where it was, if any.
+    fn by(self) -> Option<Lv> {
+        (self.0 < Lv::MAX - 1).then_some(self.0)
+    }
 }
 
 /// One tree, as its moves so far make it.
@@ -79,7 +101,7 @@ pub(crate) struct Tree {
     nodes: HashMap<Lv, At>,
     children: HashMap<TreeParent, BTreeMap<Spot, Lv>>,
     /// Every move, in the order they take effect: what a late one undoes
-    /// and redoes.
+    /// and redoes. Compressed ([`Applied`]).
     applied: Vec<Applied>,
 }
 
@@ -89,46 +111,56 @@ impl Tree {
         let order = |x: Lv| (log.lamport(x), log.order_key(x));
         let at = self.applied.partition_point(|a| order(a.lv) < order(lv));
         for k in (at..self.applied.len()).rev() {
-            let a = self.applied[k].clone();
-            self.unapply(&a);
+            let a = self.applied[k];
+            self.unapply(log, a);
         }
-        let (node, was) = self.apply(log, lv);
-        self.applied.insert(at, Applied { lv, node, was });
+        let was = self.apply(log, lv);
+        self.applied.insert(at, Applied { lv, was });
         for k in at + 1..self.applied.len() {
-            let (_, was) = self.apply(log, self.applied[k].lv);
-            self.applied[k].was = was;
+            self.applied[k].was = self.apply(log, self.applied[k].lv);
         }
     }
 
     /// Moves a node as move `lv` says, unless that would put it under
-    /// itself: the node, and where it was if it moved.
-    fn apply<T: Clone>(&mut self, log: Log<'_, T>, lv: Lv) -> (Lv, Option<Option<At>>) {
-        let (node, parent, key) = log.tree_move(lv).expect("a tree's move");
+    /// itself: what it did.
+    fn apply<T: Clone>(&mut self, log: Log<'_, T>, lv: Lv) -> Was {
+        let (node, parent, _) = log.tree_move(lv).expect("a tree's move");
         if let TreeParent::Node(p) = parent
             && self.is_under(p, node)
         {
-            return (node, None);
+            return Was::SKIPPED;
         }
-        let was = self.nodes.remove(&node);
-        if let Some(w) = &was {
-            self.unlink(w.parent, &w.spot);
-        }
+        let was = match self.nodes.remove(&node) {
+            Some(w) => {
+                self.unlink(w.parent, &w.spot);
+                Was::moved(w.by)
+            }
+            None => Was::MADE,
+        };
+        self.put(log, lv);
+        was
+    }
+
+    /// Puts a node where move `by` says.
+    fn put<T: Clone>(&mut self, log: Log<'_, T>, by: Lv) {
+        let (node, parent, key) = log.tree_move(by).expect("a tree's move");
         let (agent, seq) = log.order_key(node);
         let spot = Spot { key: key.clone(), agent: agent.into(), seq };
         self.children.entry(parent).or_default().insert(spot.clone(), node);
-        self.nodes.insert(node, At { parent, spot, by: lv });
-        (node, Some(was))
+        self.nodes.insert(node, At { parent, spot, by });
     }
 
     /// Undoes applied move `a`, the latest still in effect.
-    fn unapply(&mut self, a: &Applied) {
-        let Some(was) = &a.was else { return };
-        let now = self.nodes.remove(&a.node).expect("a moved node is somewhere");
+    fn unapply<T: Clone>(&mut self, log: Log<'_, T>, a: Applied) {
+        if a.was == Was::SKIPPED {
+            return;
+        }
+        let (node, _, _) = log.tree_move(a.lv).expect("a tree's move");
+        let now = self.nodes.remove(&node).expect("a moved node is somewhere");
         debug_assert_eq!(now.by, a.lv, "moves are undone latest first");
         self.unlink(now.parent, &now.spot);
-        if let Some(w) = was {
-            self.children.entry(w.parent).or_default().insert(w.spot.clone(), a.node);
-            self.nodes.insert(a.node, w.clone());
+        if let Some(by) = a.was.by() {
+            self.put(log, by);
         }
     }
 
@@ -431,6 +463,11 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_move_taken_in_is_kept_in_sixteen_bytes() {
+        assert_eq!(std::mem::size_of::<Applied>(), 16);
+    }
 
     fn kids(ts: &TreeState, tree: Lv, parent: TreeParent) -> Vec<Lv> {
         ts.children(tree, parent)
