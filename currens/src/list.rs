@@ -257,12 +257,12 @@ impl<'a, T: Clone> Log<'a, T> {
     /// when it came alive: a node shows here as any item does.
     #[allow(clippy::type_complexity)]
     pub(crate) fn places_by_list(&self, list: Lv, version: &[Lv]) -> Vec<(Place, (u64, (&str, u64)))> {
-        let own = self.list_log(list);
+        let own = self.list_view(list);
         let mut books = Accountant::new();
-        books.merge(own.view(), version);
+        books.merge(own, version);
         let seen = self.closure(version);
         let mut alive: HashMap<Lv, Lv> = HashMap::new();
-        for run in own.view().runs_iter().filter(|r| r.target.is_none()) {
+        for run in own.own_runs_from(0) {
             if let RunOp::Undelete { target, len } = *run.op {
                 for k in 0..len {
                     let u = run.start + k;
@@ -364,9 +364,9 @@ impl<'a, T: Clone> Log<'a, T> {
     /// they put in, took out or brought back. Read at `now`, the version
     /// before the undo or redo reversing them.
     pub(crate) fn items_touched(&self, list: Lv, evs: &[Lv], now: &[Lv]) -> Vec<Lv> {
-        let own = self.list_log(list);
+        let own = self.list_view(list);
         let mut books = Accountant::new();
-        books.merge(own.view(), now);
+        books.merge(own, now);
         // The items each delete or undelete names, read all at once.
         let deletes: Vec<Lv> = evs
             .iter()

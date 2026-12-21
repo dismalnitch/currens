@@ -385,6 +385,10 @@ impl<T: Clone + Codec> OpLog<T> {
                 PlannedOp::Run(op) => {
                     self.push_run(target, ids[agent], seq, normalize(parents), op);
                 }
+                PlannedOp::Values { pos, values } => {
+                    let list = target.expect("values are a list's");
+                    self.push_list_run(list, ids[agent], seq, normalize(parents), RunOp::Insert { pos, items: values });
+                }
                 PlannedOp::Undos(ops) => {
                     let mut parents = parents;
                     for (k, op) in ops.into_iter().enumerate() {
@@ -394,19 +398,16 @@ impl<T: Clone + Codec> OpLog<T> {
                 }
                 PlannedOp::Copy { pos, sources } => {
                     // The sources are earlier, so here by now.
-                    let op = if target.is_some() {
-                        let values = sources
+                    let first = if let Some(list) = target {
+                        let items = sources
                             .iter()
                             .map(|&s| self.view().list_value(s).expect("a list's insert").clone())
                             .collect();
-                        RunOp::Values { pos, values }
+                        self.push_list_run(list, ids[agent], seq, normalize(parents), RunOp::Insert { pos, items })
                     } else {
-                        RunOp::Insert {
-                            pos,
-                            items: sources.iter().map(|&s| self.view().item(s)).collect(),
-                        }
+                        let items = sources.iter().map(|&s| self.view().item(s)).collect();
+                        self.push_run(target, ids[agent], seq, normalize(parents), RunOp::Insert { pos, items })
                     };
-                    let first = self.push_run(target, ids[agent], seq, normalize(parents), op);
                     for (k, s) in sources.into_iter().enumerate() {
                         self.note_source(first + k, s);
                     }
@@ -518,7 +519,7 @@ impl<'a, T: Clone + Codec> Log<'a, T> {
                 && run.start < span.end
             {
                 let range = run.start.max(span.start)..run.end().min(span.end);
-                if matches!(run.op, RunOp::Insert { .. } | RunOp::Values { .. }) {
+                if matches!(run.op, RunOp::Insert { .. }) || matches!(run.list, Some(RunOp::Insert { .. })) {
                     pieces.extend(self.split_pasted(range).into_iter().map(|p| (r, p)));
                 } else {
                     pieces.push((r, range));
@@ -608,16 +609,25 @@ impl<'a, T: Clone + Codec> Log<'a, T> {
                         outside(source);
                     }
                 }
-                RunOp::Values { ref values, .. } => {
-                    for (source, _) in self.copy_sources(range.clone()) {
-                        outside(source);
-                    }
-                    for v in &values[range.start - run.start..range.end - run.start] {
-                        if let Value::Ref(lv) = v {
-                            outside(*lv);
+                RunOp::List => match *run.list.expect("a list's run") {
+                    RunOp::Insert { ref items, .. } => {
+                        for (source, _) in self.copy_sources(range.clone()) {
+                            outside(source);
+                        }
+                        for v in &items[range.start - run.start..range.end - run.start] {
+                            if let Value::Ref(lv) = v {
+                                outside(*lv);
+                            }
                         }
                     }
-                }
+                    RunOp::Undelete { target, .. } => {
+                        for t in target + (range.start - run.start)..target + (range.end - run.start) {
+                            outside(t);
+                        }
+                    }
+                    RunOp::Undo { target } => outside(target),
+                    _ => {}
+                },
                 RunOp::Set { value: Value::Ref(lv), .. } => outside(lv),
                 _ => {}
             }
@@ -675,7 +685,13 @@ impl<T: Clone + Codec> Writer<'_, T> {
         }
         let target = run.target.map(|c| self.containers.index[&c]);
         if self.log.source(range.start).is_some() {
-            self.put_copy(out, run.op, k, range.clone(), first, target);
+            let pos = match (run.list, run.op) {
+                (Some(RunOp::Insert { pos, .. }), _) | (None, RunOp::Insert { pos, .. }) => *pos,
+                _ => unreachable!("only inserts are pasted"),
+            };
+            self.put_copy(out, pos, k, range.clone(), first, target);
+        } else if let Some(op) = run.list {
+            self.put_list_op(out, op, k..k + range.len(), first, target);
         } else {
             self.put_op(out, run.op, k..k + range.len(), first, target);
         }
@@ -751,21 +767,34 @@ impl<T: Clone + Codec> Writer<'_, T> {
     fn put_copy(
         &self,
         out: &mut Vec<u8>,
-        op: &RunOp<T>,
+        pos: usize,
         k: usize,
         range: Range<Lv>,
         first: usize,
         target: Option<usize>,
     ) {
-        let (RunOp::Insert { pos, .. } | RunOp::Values { pos, .. }) = op else {
-            unreachable!("only inserts are pasted")
-        };
         self.put_tag(out, COPY, target);
         put_usize(out, pos + k);
         put_usize(out, range.len());
         for (source, len) in self.log.copy_sources(range) {
             self.put_ref(out, source, first);
             put_usize(out, len);
+        }
+    }
+
+    /// Writes events `ks` of a list's run (#82): its value inserts, or as
+    /// [`put_op`](Self::put_op) does, its deletes, undeletes and undos.
+    fn put_list_op(&self, out: &mut Vec<u8>, op: &RunOp<Value>, ks: Range<usize>, first: usize, target: Option<usize>) {
+        match op {
+            RunOp::Insert { pos, items } => {
+                self.put_tag(out, VALUES, target);
+                put_usize(out, pos + ks.start);
+                put_usize(out, ks.len());
+                for v in &items[ks] {
+                    self.put_value(out, v, first);
+                }
+            }
+            op => self.put_op(out, &op.clone().retype(), ks, first, target),
         }
     }
 
@@ -809,15 +838,7 @@ impl<T: Clone + Codec> Writer<'_, T> {
                 self.put_tag(out, REMOVE, target);
                 put_str(out, key);
             }
-            RunOp::Values { pos, values } => {
-                self.put_tag(out, VALUES, target);
-                put_usize(out, pos + ks.start);
-                put_usize(out, ks.len());
-                for v in &values[ks] {
-                    self.put_value(out, v, first);
-                }
-            }
-            RunOp::Foreign { .. } => unreachable!("a container's own log is never written"),
+            RunOp::List | RunOp::Foreign => unreachable!("a placeholder is never written"),
             RunOp::Move { pos, len, to } => {
                 self.put_tag(out, MOVE, target);
                 put_usize(out, *pos);
@@ -901,6 +922,8 @@ impl<T: Clone + Codec> Writer<'_, T> {
 /// undeletes and undos of moves.
 enum PlannedOp<T> {
     Run(RunOp<T>),
+    /// A list's value inserts (#82), at `pos`.
+    Values { pos: usize, values: Vec<Value> },
     Undos(Vec<Op<T>>),
     /// A paste: inserts at `pos`, each copying its source.
     Copy { pos: usize, sources: Vec<Lv> },
@@ -1314,7 +1337,7 @@ impl<'a, T: Clone> Planner<'a, T> {
                     });
                 }
                 self.new_kinds.extend(std::iter::repeat_n(Kind::Values, n));
-                PlannedOp::Run(RunOp::Values { pos, values: out })
+                PlannedOp::Values { pos, values: out }
             }
             RawOp::Undo { targets } => {
                 let mut ops = Vec::with_capacity(n);

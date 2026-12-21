@@ -32,8 +32,9 @@ use crate::value::{ContainerKind, Value};
 
 /// One list, kept.
 struct Kept {
-    /// The list's own log, up to [`ListState::seen`] when last touched.
-    log: OpLog<Value>,
+    /// How many of the log's events its books have taken in: up to
+    /// [`ListState::seen`] when last touched.
+    upto: Lv,
     books: Accountant,
     /// When each place came back: the latest undelete that did.
     alive: HashMap<Lv, Lv>,
@@ -155,7 +156,7 @@ impl ListState {
                 self.lists.insert(
                     lv,
                     Kept {
-                        log: OpLog::new(),
+                        upto: 0,
                         books: Accountant::new(),
                         alive: HashMap::new(),
                         places: Arc::new(Vec::new()),
@@ -173,17 +174,17 @@ impl ListState {
         self.seen = log.len();
         for &l in &touched {
             let kept = self.lists.get_mut(&l).expect("a list made before its events");
-            let from = kept.log.len();
-            log.project_list(l, &mut kept.log);
-            kept.books.merge(kept.log.view(), log.version());
+            let from = kept.upto;
+            kept.upto = log.len();
+            let own = log.list_view(l);
+            kept.books.merge(own, log.version());
             // The undeletes it hadn't taken in: all seen, at the latest.
-            let first = kept.log.graph.entries.partition_point(|e| e.end() <= from);
-            for run in (first..kept.log.ops.len()).map(|i| kept.log.view().run(i)).filter(|r| r.target.is_none()) {
+            for run in own.own_runs_from(from) {
                 if let RunOp::Undelete { target, len } = *run.op {
                     for k in 0..len {
                         let u = run.start + k;
                         if u >= from {
-                            let place = kept.books.deleted_by(kept.log.view(), target + k);
+                            let place = kept.books.deleted_by(own, target + k);
                             log.revived(&mut kept.alive, place, u);
                         }
                     }

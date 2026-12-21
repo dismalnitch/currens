@@ -24,13 +24,32 @@ pub(crate) struct Entry {
     pub(crate) parents: Vec<Lv>,
     /// The first event's Lamport time; each after it is one more.
     pub(crate) lamport: u64,
+    /// The container the run edits (#69): the event that made it. `None`
+    /// is the root that suits the op: the root text, or the root map.
+    pub(crate) target: Option<Lv>,
+    /// Where the run's op is kept (#115).
+    pub(crate) slot: Slot,
+}
+
+/// Where a run's op is kept (#115): in the root's store, beside the root
+/// text's, the maps' and the text containers' runs, or in its list's own
+/// (#82), typed by the list's values. Each is the index in that store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Slot {
+    Root(usize),
+    List(usize),
+}
+
+impl Slot {
+    /// The index in its store.
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Slot::Root(k) | Slot::List(k) => k,
+        }
+    }
 }
 
 impl Entry {
-    pub(crate) fn len(&self) -> usize {
-        self.len
-    }
-
     pub(crate) fn end(&self) -> Lv {
         self.start + self.len
     }
@@ -73,40 +92,6 @@ impl Graph {
         Self::default()
     }
 
-    /// Brings this graph, a copy of `other` up to its entry `from` (as a
-    /// container's projected log keeps one), up to `other`: the entries
-    /// from `from` on, again, as the last may have grown since. What a
-    /// merge reads is kept whole; the steps (#14, #84), which it doesn't,
-    /// aren't copied.
-    pub(crate) fn catch_up(&mut self, other: &Graph, from: usize) {
-        self.entries.truncate(from);
-        self.entries.extend_from_slice(&other.entries[from..]);
-        let start = other.entries.get(from).map_or(other.len(), |e| e.start);
-        self.spans.resize_with(other.spans.len(), Default::default);
-        for (a, spans) in other.spans.iter().enumerate() {
-            // The stretch each agent had going at `start`, and every after:
-            // an agent's events are numbered in the order of its seqs, so
-            // this looks back only over what's new.
-            let first = spans
-                .iter()
-                .rev()
-                .find(|(_, (lv, _))| *lv < start)
-                .map_or(0, |(&seq, _)| seq);
-            for (&seq, &span) in spans.range(first..) {
-                self.spans[a].insert(seq, span);
-            }
-        }
-        self.agents.clone_from(&other.agents);
-        self.by_name.clone_from(&other.by_name);
-        self.next_seq.clone_from(&other.next_seq);
-        self.frontier.clone_from(&other.frontier);
-        self.naming.clone_from(&other.naming);
-        self.users.clone_from(&other.users);
-        self.depth.clone_from(&other.depth);
-        self.step_ends.resize_with(other.step_ends.len(), Default::default);
-        self.step_names.resize_with(other.step_names.len(), Default::default);
-    }
-
     pub(crate) fn entry_of(&self, lv: Lv) -> &Entry {
         &self.entries[self.entry_index(lv)]
     }
@@ -145,7 +130,8 @@ impl Graph {
             span.1 += len;
         } else {
             let lamport = self.lamport_after(&parents);
-            self.entries.push(Entry { agent, seq, start: lv, len, parents, lamport });
+            // Its container and slot are its op's, which the log sets.
+            self.entries.push(Entry { agent, seq, start: lv, len, parents, lamport, target: None, slot: Slot::Root(0) });
             self.spans[agent.index()].insert(seq, (lv, len));
         }
         lv

@@ -579,8 +579,7 @@ impl Accountant {
         for (c, evs) in texts {
             v = match log.view().container_kind(c) {
                 Some(ContainerKind::List) => {
-                    let own = log.view().list_log(c);
-                    let (at, to_undo) = self.text_reversal(own.view(), &now, &evs);
+                    let (at, to_undo) = self.text_reversal(log.view().list_view(c), &now, &evs);
                     reverse_text(log, agent, v, c, at, to_undo)
                 }
                 _ => {

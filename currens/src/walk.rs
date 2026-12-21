@@ -905,24 +905,22 @@ impl<'a, T: Clone> Log<'a, T> {
 
     /// Whether any event is a mark.
     fn has_marks(&self) -> bool {
-        self.runs_iter()
-            .any(|run| matches!(run.op, crate::oplog::RunOp::Mark { .. }))
+        self.ops_seen().any(|(_, op)| matches!(op, crate::oplog::RunOp::Mark { .. }))
     }
 
     /// Whether any event is a move: if not, the walk needn't know about
     /// blocks at all.
     fn has_moves(&self) -> bool {
-        self.runs_iter()
-            .any(|run| matches!(run.op, crate::oplog::RunOp::Move { .. }))
+        self.ops_seen().any(|(_, op)| matches!(op, crate::oplog::RunOp::Move { .. }))
     }
 
     /// Whether `from` or `to` holds a range move: then a merge replays
     /// from nothing (#61, see `walk_moves`).
     fn range_moves_in(&self, from: &[Lv], to: &[Lv]) -> bool {
         let moves: Vec<Lv> = self
-            .runs_iter()
-            .filter(|run| matches!(run.op, crate::oplog::RunOp::Move { .. }))
-            .map(|run| run.start)
+            .ops_seen()
+            .filter(|(_, op)| matches!(op, crate::oplog::RunOp::Move { .. }))
+            .map(|(i, _)| self.graph.entries[i].start)
             .collect();
         if moves.is_empty() {
             return false;
