@@ -11,7 +11,7 @@
 //! `NVIM_TEXTS` sets how many texts (default 40), `NVIM_SEED` the first
 //! seed. Every disagreement is printed with its text, cursor and both
 //! answers; the test fails if there's any vim's documented rules don't
-//! explain (see `excused`).
+//! explain (see `vim_lands`).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -52,22 +52,79 @@ fn text(rng: &mut Rng) -> String {
 
 const MOTIONS: [&str; 10] = ["w", "W", "b", "B", "e", "E", ")", "(", "}", "{"];
 
-/// Where the rope says `motion` lands from byte `at`, as vim's cursor
-/// would sit: on a character, so an end is its last character's start.
-fn rope_says(rope: &Rope<Plain, 8>, text: &str, at: usize, motion: &str) -> Option<usize> {
-    let last_char_before = |end: usize| text[..end].char_indices().next_back().map(|(i, _)| i);
+/// Whether byte `i` is an empty line's own position: a line start that's a
+/// newline.
+fn empty_line_at(text: &str, i: usize) -> bool {
+    (i == 0 || text.as_bytes()[i - 1] == b'\n') && text[i..].starts_with('\n')
+}
+
+/// The next empty line after `at`, or the last before it.
+fn next_empty(text: &str, at: usize) -> Option<usize> {
+    (at + 1..text.len()).find(|&i| text.is_char_boundary(i) && empty_line_at(text, i))
+}
+fn prev_empty(text: &str, at: usize) -> Option<usize> {
+    (0..at).rev().find(|&i| text.is_char_boundary(i) && empty_line_at(text, i))
+}
+
+/// Vim's last cursor spot: its last line's last character, or the line's
+/// own position if it's empty. A final newline ends the last line; it
+/// doesn't start another.
+fn last_cell(text: &str) -> usize {
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    let line = body.rfind('\n').map_or(0, |i| i + 1);
+    body[line..].char_indices().next_back().map_or(line, |(i, _)| line + i)
+}
+
+fn earliest(a: Option<usize>, b: Option<usize>) -> Option<usize> {
+    a.into_iter().chain(b).min()
+}
+fn latest(a: Option<usize>, b: Option<usize>) -> Option<usize> {
+    a.into_iter().chain(b).max()
+}
+
+/// The motion layer: vim's motions from the rope's unit boundaries plus
+/// vim's own rules, each as `:help` states it. The rope answers in gaps
+/// between characters; vim's cursor sits on a character, never on a line's
+/// newline (but an empty line's) and never past the last character.
+///
+/// - `w b W B` (`:help word`): "An empty line is also considered to be a
+///   word." `e E` move to the end of a word and don't stop at empty lines.
+/// - `( )` (`:help sentence`): "A paragraph and section boundary is also a
+///   sentence boundary": an empty line is a stop.
+/// - `{ }` (`:help paragraph`): to the empty line just before or after a
+///   paragraph; "a blank line (only containing white space) is NOT a
+///   paragraph boundary". `{` lands on the empty line just above the
+///   paragraph's first line, `}` on the first one after its last.
+/// - With nowhere further to go, forward motions stop on the last spot and
+///   backward ones on the first.
+fn vim_lands(rope: &Rope<Plain, 8>, text: &str, at: usize, motion: &str) -> usize {
     let char_len = |i: usize| text[i..].chars().next().map_or(0, |c| c.len_utf8());
+    let last_char_before = |end: usize| text[..end].char_indices().next_back().map(|(i, _)| i);
+    let last = last_cell(text);
+    // A gap past the last spot is the last spot.
+    let cell = |gap: Option<usize>| gap.map_or(last, |g| g.min(last));
+    let first = |gap: Option<usize>| gap.unwrap_or(0);
+    let next = |unit, edge| rope.next_boundary(at, unit, edge);
+    let prev = |unit, edge| rope.prev_boundary(at, unit, edge);
     match motion {
-        "w" => rope.next_boundary(at, Unit::VimWord, Edge::Start),
-        "W" => rope.next_boundary(at, Unit::Word, Edge::Start),
-        "b" => rope.prev_boundary(at, Unit::VimWord, Edge::Start),
-        "B" => rope.prev_boundary(at, Unit::Word, Edge::Start),
-        "e" => rope.next_boundary(at + char_len(at), Unit::VimWord, Edge::End).and_then(last_char_before),
-        "E" => rope.next_boundary(at + char_len(at), Unit::Word, Edge::End).and_then(last_char_before),
-        ")" => rope.next_boundary(at, Unit::Sentence, Edge::Start),
-        "(" => rope.prev_boundary(at, Unit::Sentence, Edge::Start),
-        "}" => rope.next_boundary(at, Unit::VimParagraph, Edge::End),
-        "{" => rope.prev_boundary(at, Unit::VimParagraph, Edge::End),
+        "w" => cell(earliest(next(Unit::VimWord, Edge::Start), next_empty(text, at))),
+        "W" => cell(earliest(next(Unit::Word, Edge::Start), next_empty(text, at))),
+        "b" => first(latest(prev(Unit::VimWord, Edge::Start), prev_empty(text, at))),
+        "B" => first(latest(prev(Unit::Word, Edge::Start), prev_empty(text, at))),
+        "e" => cell(rope.next_boundary(at + char_len(at), Unit::VimWord, Edge::End).and_then(last_char_before)),
+        "E" => cell(rope.next_boundary(at + char_len(at), Unit::Word, Edge::End).and_then(last_char_before)),
+        ")" => cell(earliest(next(Unit::Sentence, Edge::Start), next_empty(text, at))),
+        "(" => first(latest(prev(Unit::Sentence, Edge::Start), prev_empty(text, at))),
+        "}" => cell(next(Unit::VimParagraph, Edge::End)),
+        "{" => {
+            // The paragraph this line is in, or on an empty line, the one
+            // before; then the empty line above its first line.
+            let from = if empty_line_at(text, at) { at } else { at + char_len(at) };
+            match rope.prev_boundary(from, Unit::VimParagraph, Edge::Start) {
+                Some(start) if start > 0 => start - 1,
+                _ => 0,
+            }
+        }
         _ => unreachable!(),
     }
 }
@@ -148,26 +205,6 @@ fn nvim_says(dir: &std::path::Path, text: &str, queries: &[(usize, &str)]) -> Ve
         .collect()
 }
 
-/// Whether a disagreement is one of vim's documented motion rules, which
-/// the rope leaves to a motion layer above it (see `Unit::VimWord`):
-/// - vim counts an empty line as a word, for `w b e` and `W B E`;
-/// - with nowhere to go, vim stays put or stops at the text's first or
-///   last character, where the rope says `None`;
-/// - `{` and `}` with no blank line that way go to the first or last line.
-fn excused(text: &str, at: usize, motion: &str, rope: Option<usize>, vim: usize) -> Option<&'static str> {
-    let empty_line_at = |i: usize| (i == 0 || text.as_bytes()[i - 1] == b'\n') && text[i..].starts_with('\n');
-    if matches!(motion, "w" | "W" | "b" | "B" | "e" | "E") && empty_line_at(vim) {
-        return Some("vim: an empty line is a word");
-    }
-    if rope.is_none() {
-        let last = text.trim_end_matches('\n').char_indices().next_back().map_or(0, |(i, _)| i);
-        if vim == at || vim == 0 || vim == last || vim == to_offset(text, text.matches('\n').count() + usize::from(!text.ends_with('\n')), 0).min(text.len()) {
-            return Some("vim: nowhere to go, so the first or last spot");
-        }
-    }
-    None
-}
-
 #[test]
 #[ignore = "needs nvim"]
 fn vim_motions_agree_with_neovim() {
@@ -176,7 +213,6 @@ fn vim_motions_agree_with_neovim() {
     let dir = std::env::temp_dir().join(format!("rope-nvim-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut unexplained: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    let mut excuses: BTreeMap<&str, usize> = BTreeMap::new();
     let mut checked = 0;
     for t in 0..texts as u64 {
         let mut rng = Rng(seed.wrapping_add(t).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
@@ -187,24 +223,17 @@ fn vim_motions_agree_with_neovim() {
         let vim = nvim_says(&dir, &text, &queries);
         for (&(at, m), &v) in queries.iter().zip(&vim) {
             checked += 1;
-            let ours = rope_says(&rope, &text, at, m);
-            if ours == Some(v) {
-                continue;
-            }
-            match excused(&text, at, m, ours, v) {
-                Some(why) => *excuses.entry(why).or_default() += 1,
-                None => unexplained
+            let ours = vim_lands(&rope, &text, at, m);
+            if ours != v {
+                unexplained
                     .entry(m)
                     .or_default()
-                    .push(format!("seed {} text {:?} from {at}: rope {ours:?}, vim {v}", seed + t, text)),
+                    .push(format!("seed {} text {:?} from {at}: rope {ours}, vim {v}", seed + t, text));
             }
         }
     }
     std::fs::remove_dir_all(&dir).ok();
     println!("{checked} motions checked over {texts} texts");
-    for (why, n) in &excuses {
-        println!("  excused {n}: {why}");
-    }
     for (m, cases) in &unexplained {
         println!("`{m}`: {} disagreements", cases.len());
         let mut shortest = cases.clone();
