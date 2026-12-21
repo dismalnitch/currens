@@ -113,7 +113,7 @@ fn bad_pins_are_refused() {
         a.pin(set, 0..3, vec![("x", Value::Ref(0))]),
         Err(TextError::NotAPlainValue)
     );
-    let (node, _) = a.add_node(set, 0).unwrap();
+    let (node, _) = a.add_map(set, 0).unwrap();
     assert_eq!(a.unpin(node), Err(TextError::NotAPin(node)));
     assert_eq!(a.unpin(MapId::ROOT), Err(TextError::NotAPin(MapId::ROOT)));
     assert!(

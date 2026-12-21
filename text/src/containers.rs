@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use currens::sync::Message;
-use currens::{Accountant, ContainerKind, Lv, Value};
+use currens::{Accountant, ContainerKind, Lv, TreeParent, Value};
 use mamre_rope::{Measure, Plain, Rope};
 
 use crate::piece::Piece;
@@ -41,16 +41,30 @@ pub enum Held {
     Value(Value),
     /// A text of its own.
     Text(TextId),
-    /// A map of its own: in a list, a tree's node (#71).
+    /// A map of its own.
     Map(MapId),
     /// A list of its own (#82).
     List(ListId),
+    /// A tree of its own (#71).
+    Tree(TreeId),
 }
 
 /// A list in the document (#82): values in order, each item shown once
 /// however it's moved. One a map key made ([`Text::set_list`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ListId(pub(crate) Lv);
+
+/// A tree in the document (#71, mamre#115): nodes, each a map of fields,
+/// moved under one another. One a map key made ([`Text::set_tree`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TreeId(pub(crate) Lv);
+
+/// Where a tree's node is: at the top of its tree, or under another node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Parent {
+    Root,
+    Node(MapId),
+}
 
 /// An item in a list (#82): the same through every move, so a selection
 /// or a reference to it can follow it.
@@ -98,6 +112,9 @@ pub struct Changes {
     pub maps: Vec<(MapId, Vec<String>)>,
     /// The lists that changed, in order: reread them ([`Text::list`]).
     pub lists: Vec<ListId>,
+    /// The trees that changed, in order: reread them
+    /// ([`Text::children`]).
+    pub trees: Vec<TreeId>,
     /// For an edit made here: its new events, as a message for every other
     /// replica (as [`Text::receive`] reads). Any replica that has
     /// everything else this one has is level with it once it reads this.
@@ -112,6 +129,7 @@ impl Changes {
             && self.texts.is_empty()
             && self.maps.is_empty()
             && self.lists.is_empty()
+            && self.trees.is_empty()
             && self.send.is_none()
     }
 }
@@ -164,7 +182,7 @@ impl<M: Measure> Text<M> {
     /// What changed from event `fresh` on (all new since), with the text's
     /// `edits`, and for a `local` edit, the message to send.
     pub(crate) fn changes(&mut self, fresh: Lv, edits: Vec<Edit>, local: bool) -> Changes {
-        let (texts, maps, lists) = self.elsewhere(fresh);
+        let (texts, maps, lists, trees) = self.elsewhere(fresh);
         let len = self.log.len();
         let send = (local && len > fresh).then(|| self.message(fresh..len));
         Changes {
@@ -172,6 +190,7 @@ impl<M: Measure> Text<M> {
             texts,
             maps,
             lists,
+            trees,
             send,
         }
     }
@@ -189,7 +208,7 @@ impl<M: Measure> Text<M> {
     pub(crate) fn elsewhere(
         &mut self,
         fresh: Lv,
-    ) -> (Vec<(TextId, Vec<Edit>)>, Vec<(MapId, Vec<String>)>, Vec<ListId>) {
+    ) -> (Vec<(TextId, Vec<Edit>)>, Vec<(MapId, Vec<String>)>, Vec<ListId>, Vec<TreeId>) {
         let mut dirty: BTreeSet<Lv> = BTreeSet::new();
         let mut maps: BTreeMap<Option<Lv>, BTreeSet<String>> = BTreeMap::new();
         for lv in fresh..self.log.len() {
@@ -208,6 +227,18 @@ impl<M: Measure> Text<M> {
         // The lists events changed, and those a node (#71) moved out of or
         // into, whichever list the events were in.
         let lists = self.lists.catch_up(self.log.view());
+        // The trees the new events moved in, or made: the writes here took
+        // in their own already, so read them from the events.
+        self.trees.catch_up(self.log.view());
+        let mut trees: BTreeSet<Lv> = BTreeSet::new();
+        for lv in fresh..self.log.len() {
+            let log = self.log.view();
+            if let Some(tree) = log.moved_in(lv) {
+                trees.insert(tree);
+            } else if let Some((_, _, Some(Value::New(ContainerKind::Tree)))) = log.write(lv) {
+                trees.insert(lv);
+            }
+        }
         let mut texts = Vec::new();
         for t in dirty {
             let log = self.log.view().view_of(t);
@@ -222,7 +253,7 @@ impl<M: Measure> Text<M> {
             .into_iter()
             .map(|(m, keys)| (MapId(m), keys.into_iter().collect()))
             .collect();
-        (texts, maps, lists.into_iter().map(ListId).collect())
+        (texts, maps, lists.into_iter().map(ListId).collect(), trees.into_iter().map(TreeId).collect())
     }
 
     /// Runs `f`, which makes events in the log, as a step (see
@@ -256,13 +287,15 @@ impl<M: Measure> Text<M> {
             Value::New(ContainerKind::Text) => Held::Text(TextId(by)),
             Value::New(ContainerKind::Map) => Held::Map(MapId(Some(by))),
             Value::New(ContainerKind::List) => Held::List(ListId(by)),
+            Value::New(ContainerKind::Tree) => Held::Tree(TreeId(by)),
             Value::Ref(r) => match self.log.view().container_kind(r) {
                 Some(ContainerKind::Text) => Held::Text(TextId(r)),
                 Some(ContainerKind::Map) => Held::Map(MapId(Some(r))),
                 Some(ContainerKind::List) => Held::List(ListId(r)),
+                Some(ContainerKind::Tree) => Held::Tree(TreeId(r)),
                 // Nothing here writes one, and a peer that does names an
                 // event: show it as the reference it is.
-                None => Held::Value(Value::Ref(r)),
+                _ => Held::Value(Value::Ref(r)),
             },
             v => Held::Value(v),
         }
@@ -346,26 +379,26 @@ impl<M: Measure> Text<M> {
     }
 
     /// List `list`'s items, in order, each once: its id (the same through
-    /// every move) and what it holds: a plain value, or a tree's node
-    /// (#71), [`Held::Map`], whose item id is the same in every list.
-    /// `None` if it isn't one of this document's.
+    /// every move) and what it holds: a plain value, or a map made in it
+    /// ([`add_map`](Self::add_map)). `None` if it isn't one of this
+    /// document's.
     pub fn list(&self, list: ListId) -> Option<Vec<(ItemId, Held)>> {
         let items = self.check_list(list).ok()?;
         Some(
             items
                 .into_iter()
                 .map(|(i, v)| match v {
-                    Value::New(_) | Value::Ref(_) if self.log.view().is_node(i) => (ItemId(i), Held::Map(MapId(Some(i)))),
+                    Value::New(ContainerKind::Map) => (ItemId(i), Held::Map(MapId(Some(i)))),
                     v => (ItemId(i), Held::Value(v)),
                 })
                 .collect(),
         )
     }
 
-    /// Puts a new tree node (#71) in list `list` at index `index`: an
-    /// empty map, its id. Its fields are its keys; its children are the
-    /// nodes in a list among them. A step of its own, as any edit is.
-    pub fn add_node(&mut self, list: ListId, index: usize) -> Result<(MapId, Changes), TextError> {
+    /// Puts a new, empty map in list `list` at index `index`: its id, which
+    /// is its item's. Its fields are its keys. A step of its own, as any
+    /// edit is.
+    pub fn add_map(&mut self, list: ListId, index: usize) -> Result<(MapId, Changes), TextError> {
         let len = self.check_list(list)?.len();
         if index > len {
             return Err(TextError::IndexOutOfBounds { index, len });
@@ -376,49 +409,119 @@ impl<M: Measure> Text<M> {
         })
     }
 
-    /// Where tree node `node` is (#71): its list and its index there.
-    /// `None` if it isn't in the tree.
-    pub fn node_place(&self, node: MapId) -> Option<(ListId, usize)> {
-        let n = node.0.filter(|&n| self.log.view().is_node(n))?;
-        let at = *self.lists.placement().get(&n)?;
-        let index = self
-            .lists
-            .places(at.list)?
-            .iter()
-            .filter(|p| p.shown)
-            .position(|p| p.place == at.place)?;
-        Some((ListId(at.list), index))
-    }
-
-    /// The node over list `list`'s nodes (#71): the node whose fields
-    /// hold it. `None` for a list of roots, or no list.
-    pub fn list_parent(&self, list: ListId) -> Option<MapId> {
-        self.check_list(list).ok()?;
-        self.log.view().list_owner(list.0).map(|n| MapId(Some(n)))
-    }
-
-    /// Moves tree node `node` to index `index` of list `list` (#71): to
-    /// another parent, or within its own list as
-    /// [`list_move`](Self::list_move) does (`index` counting the list
-    /// without it). Never under itself. Of moves of one node made at once,
-    /// the latest wins; one that would put a node under itself, made at
-    /// once with others, is skipped everywhere, and the node stays where
-    /// it was.
-    pub fn move_node(&mut self, node: MapId, list: ListId, index: usize) -> Result<Changes, TextError> {
-        let len = self.check_list(list)?.len();
-        let (from, _) = self.node_place(node).ok_or(TextError::NotANode(node))?;
-        let n = node.0.expect("a node is a map made in a list");
-        if !self.lists.can_place(self.log.view(), n, list.0) {
-            return Err(TextError::UnderItself);
+    /// Where map `map`, made in a list ([`add_map`](Self::add_map)), is:
+    /// its list and its index there. `None` if it isn't one, or isn't in
+    /// its list now.
+    pub fn map_place(&self, map: MapId) -> Option<(ListId, usize)> {
+        let m = map.0?;
+        let list = self.log.view().target(m)?;
+        if self.log.view().container_kind(list) != Some(ContainerKind::List) {
+            return None;
         }
-        let len = if from == list { len - 1 } else { len };
+        Some((ListId(list), self.lists.index_of(list, m)?))
+    }
+
+    /// Sets `key` in `map` to a new, empty tree of its own (#71): its id.
+    /// As [`set_text`](Self::set_text).
+    pub fn set_tree(&mut self, map: MapId, key: &str) -> Result<(TreeId, Changes), TextError> {
+        self.check_map(map)?;
+        self.write(|t| {
+            let v = t.maps.set(&mut t.log, map.0, t.me, key, Value::New(ContainerKind::Tree));
+            Ok((TreeId(v[0]), v))
+        })
+    }
+
+    fn check_tree(&self, tree: TreeId) -> Result<(), TextError> {
+        if self.log.view().container_kind(tree.0) != Some(ContainerKind::Tree) {
+            return Err(TextError::NoSuchTree(tree));
+        }
+        Ok(())
+    }
+
+    /// Node `node`, if it's in its tree now: its id, and its tree's.
+    fn live_node(&self, node: MapId) -> Result<(Lv, Lv), TextError> {
+        let n = node.0.filter(|&n| self.trees.is_live(self.log.view(), n)).ok_or(TextError::NotANode(node))?;
+        Ok((n, self.log.view().node_tree(n).expect("a node is in a tree")))
+    }
+
+    /// `parent` as the tree keeps it: the top, or a node in `tree` now.
+    fn tree_parent(&self, tree: Lv, parent: Parent) -> Result<TreeParent, TextError> {
+        match parent {
+            Parent::Root => Ok(TreeParent::Root),
+            Parent::Node(p) => {
+                let (n, t) = self.live_node(p)?;
+                if t != tree {
+                    return Err(TextError::NotANode(p));
+                }
+                Ok(TreeParent::Node(n))
+            }
+        }
+    }
+
+    /// Makes a node in tree `tree` at index `index` of `parent`'s
+    /// children: its id. Its fields are a map: [`set`](Self::set) and
+    /// [`get`](Self::get) them. A step of its own.
+    pub fn create_node(&mut self, tree: TreeId, parent: Parent, index: usize) -> Result<(MapId, Changes), TextError> {
+        self.check_tree(tree)?;
+        let p = self.tree_parent(tree.0, parent)?;
+        let len = self.trees.children(tree.0, p).len();
         if index > len {
             return Err(TextError::IndexOutOfBounds { index, len });
         }
         self.write(|t| {
-            Ok(((), t.lists.move_node(&mut t.log, n, t.me, list.0, index)))
+            let v = t.trees.create(&mut t.log, tree.0, t.me, p, index);
+            Ok((MapId(Some(v[0])), v))
         })
-            .map(|(_, c)| c)
+    }
+
+    /// Moves node `node` to index `index` of `parent`'s children, counting
+    /// them without it: in its own tree, never under itself. Of moves of
+    /// one node made at once, the latest wins; one that would put a node
+    /// under itself, made at once with others, is skipped everywhere.
+    pub fn move_node(&mut self, node: MapId, parent: Parent, index: usize) -> Result<Changes, TextError> {
+        let (n, tree) = self.live_node(node)?;
+        let p = self.tree_parent(tree, parent)?;
+        if self.trees.would_cycle(self.log.view(), n, p) {
+            return Err(TextError::UnderItself);
+        }
+        let len = self.trees.children(tree, p).into_iter().filter(|&c| c != n).count();
+        if index > len {
+            return Err(TextError::IndexOutOfBounds { index, len });
+        }
+        self.write(|t| Ok(((), t.trees.move_node(&mut t.log, n, t.me, p, index)))).map(|(_, c)| c)
+    }
+
+    /// Deletes node `node`, with what's under it: an undo puts it back,
+    /// itself, where it was. Of a delete and a move made at once, the
+    /// later wins.
+    pub fn delete_node(&mut self, node: MapId) -> Result<Changes, TextError> {
+        let (n, _) = self.live_node(node)?;
+        self.write(|t| Ok(((), t.trees.delete(&mut t.log, n, t.me)))).map(|(_, c)| c)
+    }
+
+    /// `parent`'s children in tree `tree`, in order. `None` if there's no
+    /// such tree, or `parent` isn't in it now.
+    pub fn children(&self, tree: TreeId, parent: Parent) -> Option<Vec<MapId>> {
+        self.check_tree(tree).ok()?;
+        let p = self.tree_parent(tree.0, parent).ok()?;
+        Some(self.trees.children(tree.0, p).into_iter().map(|n| MapId(Some(n))).collect())
+    }
+
+    /// Where node `node` is: its parent, and its index among the parent's
+    /// children. `None` if it isn't in its tree now.
+    pub fn node_parent(&self, node: MapId) -> Option<(Parent, usize)> {
+        let (n, _) = self.live_node(node).ok()?;
+        let parent = match self.trees.parent(self.log.view(), n)? {
+            TreeParent::Node(p) => Parent::Node(MapId(Some(p))),
+            _ => Parent::Root,
+        };
+        Some((parent, self.trees.index(self.log.view(), n)?))
+    }
+
+    /// The tree node `node` is in, deleted or not. `None` if it isn't a
+    /// node.
+    pub fn node_tree(&self, node: MapId) -> Option<TreeId> {
+        self.log.view().node_tree(node.0?).map(TreeId)
     }
 
     /// Puts `values` in list `list` at index `index`, before the item

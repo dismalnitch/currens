@@ -108,7 +108,7 @@ impl<M: Measure> Text<M> {
     /// Removes `pin` from its set. An undo brings it back as itself.
     pub fn unpin(&mut self, pin: MapId) -> Result<Changes, TextError> {
         self.pin_node(pin)?;
-        let (set, index) = self.node_place(pin).ok_or(TextError::NotAPin(pin))?;
+        let (set, index) = self.map_place(pin).ok_or(TextError::NotAPin(pin))?;
         self.list_remove(set, index)
     }
 
@@ -135,7 +135,7 @@ impl<M: Measure> Text<M> {
     /// if it isn't a pinned thing, or isn't in a set now.
     pub fn pin_span(&self, pin: MapId) -> Option<Range<usize>> {
         let (first, last) = self.ends_of(pin.0?)?;
-        self.node_place(pin)?;
+        self.map_place(pin)?;
         self.span_of(first, last)
     }
 
@@ -161,7 +161,10 @@ impl<M: Measure> Text<M> {
 
     /// Node `node`'s first and last characters, if it's a pinned thing.
     fn ends_of(&self, node: Lv) -> Option<(Lv, Lv)> {
-        if !self.log.view().is_node(node) {
+        // A map made in a list: a set's item.
+        let log = self.log.view();
+        let in_list = log.target(node).is_some_and(|l| log.container_kind(l) == Some(ContainerKind::List));
+        if !in_list || log.container_kind(node) != Some(ContainerKind::Map) {
             return None;
         }
         let end = |key| {

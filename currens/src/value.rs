@@ -20,6 +20,7 @@
 
 /// What kind of structure a container is (#69).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ContainerKind {
     /// A sequence of items edited as the root text is: inserts, deletes,
     /// undos and pastes.
@@ -29,6 +30,9 @@ pub enum ContainerKind {
     /// A sequence of values (#82): inserts, deletes, undos and copies, as
     /// a text's, with an item moved by a delete and a copy shown once.
     List,
+    /// A tree (#71, #115): nodes moved by Kleppmann's rule, each with
+    /// its fields in a map.
+    Tree,
 }
 
 impl ContainerKind {
@@ -37,6 +41,7 @@ impl ContainerKind {
             ContainerKind::Text => 0,
             ContainerKind::Map => 1,
             ContainerKind::List => 2,
+            ContainerKind::Tree => 3,
         }
     }
 
@@ -45,6 +50,7 @@ impl ContainerKind {
             0 => Some(ContainerKind::Text),
             1 => Some(ContainerKind::Map),
             2 => Some(ContainerKind::List),
+            3 => Some(ContainerKind::Tree),
             _ => None,
         }
     }

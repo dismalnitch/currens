@@ -44,6 +44,8 @@ pub(crate) enum Kind {
     Remove,
     /// A list's insert of a value (#82).
     Values,
+    /// A tree's move (#115).
+    Tree,
     /// Not the root text's (#69): an event in another container, or in the
     /// root map. The root text's walk passes over it, as over an aside.
     Elsewhere,
@@ -279,6 +281,9 @@ pub(crate) enum RunOp<T> {
     Set { key: String, value: Value },
     /// One write to a map: `key` removed.
     Remove { key: String },
+    /// One move in a tree (#115): `node` (`None`: a new one, this event)
+    /// put under `parent` at `key`.
+    Tree { node: Option<Lv>, parent: crate::trees::TreeParent, key: crate::key::Key },
     /// A list's run (#82, #115), as the root keeps it: its op, typed by
     /// the list's values, is in the list's own store.
     List,
@@ -298,7 +303,8 @@ impl<T> RunOp<T> {
             | RunOp::Undo { .. }
             | RunOp::Aside(_)
             | RunOp::Set { .. }
-            | RunOp::Remove { .. } => 1,
+            | RunOp::Remove { .. }
+            | RunOp::Tree { .. } => 1,
             RunOp::List | RunOp::Foreign => unreachable!("a placeholder's length is its entry's"),
         }
     }
@@ -1150,6 +1156,17 @@ impl<T: Clone> OpLog<T> {
                     }),
                 }),
                 RunOp::Remove { key } => Some(RunOp::Remove { key: key.clone() }),
+                RunOp::Tree { node, parent, key } => {
+                    let local = |r: Lv| self.view().local(other, r).expect("a move's node arrives before it");
+                    Some(RunOp::Tree {
+                        node: node.map(local),
+                        parent: match *parent {
+                            crate::trees::TreeParent::Node(p) => crate::trees::TreeParent::Node(local(p)),
+                            p => p,
+                        },
+                        key: key.clone(),
+                    })
+                }
                 _ => None,
             };
             if let Some(op) = write {
@@ -1367,7 +1384,7 @@ impl<'a, T: Clone> Log<'a, T> {
                 RunOp::Insert { .. } => Op::Elsewhere,
                 op => op_of(op, k),
             },
-            RunOp::Set { .. } | RunOp::Remove { .. } | RunOp::Foreign => Op::Elsewhere,
+            RunOp::Set { .. } | RunOp::Remove { .. } | RunOp::Tree { .. } | RunOp::Foreign => Op::Elsewhere,
         }
     }
 
@@ -1385,12 +1402,6 @@ impl<'a, T: Clone> Log<'a, T> {
             RunOp::Remove { key } => Some((run.target, key, None)),
             _ => None,
         }
-    }
-
-    /// Whether `lv` made a tree's node (#71): a map, made by a list's
-    /// insert.
-    pub fn is_node(&self, lv: Lv) -> bool {
-        self.container_kind(lv) == Some(ContainerKind::Map) && self.raw_kind(lv) == Kind::Values
     }
 
     /// The item insert `lv` put in, in whichever text.
@@ -1574,6 +1585,8 @@ impl<'a, T> Log<'a, T> {
         let run = self.run_of(lv);
         match run.op {
             RunOp::Set { value: Value::New(kind), .. } => Some(*kind),
+            // A tree's node: its fields are a map, whose id is the node.
+            RunOp::Tree { node: None, .. } => Some(ContainerKind::Map),
             RunOp::List if self.source(lv).is_none() => match self.list_value(lv) {
                 Some(Value::New(kind)) => Some(*kind),
                 _ => None,
@@ -1704,6 +1717,7 @@ fn kind_of<T>(op: &RunOp<T>) -> Kind {
         RunOp::Aside(_) => Kind::Aside,
         RunOp::Set { .. } => Kind::Set,
         RunOp::Remove { .. } => Kind::Remove,
+        RunOp::Tree { .. } => Kind::Tree,
         RunOp::List | RunOp::Foreign => Kind::Elsewhere,
     }
 }

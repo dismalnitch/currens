@@ -415,7 +415,7 @@ fn decoding_refuses_an_op_that_doesnt_suit_its_container() {
 #[test]
 fn decoding_refuses_a_container_kind_it_doesnt_know() {
     let (_, mut bytes) = noted();
-    bytes[12] = 3; // a tree: reserved for #71
+    bytes[12] = 4; // the first kind reserved for forms to come (#115)
     assert_eq!(refused(&bytes), "a container kind this version doesn't know");
 }
 
@@ -559,8 +559,8 @@ impl Replica {
                     Some((c, ContainerKind::Text)) => {
                         out.push(format!("text {:?} = {:?}", self.stable(c), self.text(c)))
                     }
-                    // This test makes no lists (see lists.rs).
-                    Some((_, ContainerKind::List)) | None => {}
+                    // This test makes no lists (see lists.rs) or trees.
+                    _ => {}
                 }
             }
         }

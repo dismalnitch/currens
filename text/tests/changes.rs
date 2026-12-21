@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use mamre_text::{
-    Changes, ContainerKind, Edit, Held, ItemId, ListId, MapId, Text, TextError, TextId, Value,
+    Changes, ContainerKind, Edit, Held, ItemId, ListId, MapId, Parent, Text, TextError, TextId, TreeId, Value,
 };
 use proptest::prelude::*;
 
@@ -50,6 +50,16 @@ fn text_id(t: &Text, map: MapId, key: &str) -> TextId {
 /// The whole document, by key paths: comparable across replicas, whose
 /// ids differ.
 fn render(t: &Text) -> String {
+    // A tree's nodes, each with its fields, in order.
+    fn tree(t: &Text, tr: TreeId, p: Parent, out: &mut String) {
+        out.push('<');
+        for n in t.children(tr, p).unwrap() {
+            map(t, n, out);
+            tree(t, tr, Parent::Node(n), out);
+            out.push(',');
+        }
+        out.push('>');
+    }
     fn map(t: &Text, m: MapId, out: &mut String) {
         out.push('{');
         for (k, h) in t.entries(m) {
@@ -64,8 +74,7 @@ fn render(t: &Text) -> String {
                     out.push('[');
                     for (_, v) in t.list(l).unwrap() {
                         match v {
-                            // A tree's node (#71): its fields, and so what's
-                            // under it.
+                            // A map made in it.
                             Held::Map(m) => map(t, m, out),
                             v => out.push_str(&format!("{v:?}")),
                         }
@@ -73,6 +82,7 @@ fn render(t: &Text) -> String {
                     }
                     out.push(']');
                 }
+                Held::Tree(tr) => tree(t, tr, Parent::Root, out),
             }
             out.push(',');
         }
@@ -416,7 +426,7 @@ fn act() -> impl Strategy<Value = Act> {
         1 => (w.clone(), any::<usize>(), 0..3u8).prop_map(|(w, m, k)| Act::Remove(w, m, k)),
         3 => (w.clone(), any::<usize>(), 0..3u8, any::<usize>(), any::<usize>())
             .prop_map(|(w, k, op, a, b)| Act::List(w, k, op, a, b)),
-        3 => (w.clone(), any::<usize>(), 0..2u8, any::<usize>(), any::<usize>())
+        3 => (w.clone(), any::<usize>(), 0..3u8, any::<usize>(), any::<usize>())
             .prop_map(|(w, k, op, a, b)| Act::Tree(w, k, op, a, b)),
         1 => w.clone().prop_map(Act::Group),
         1 => w.clone().prop_map(Act::Undo),
@@ -435,6 +445,34 @@ struct Replica {
     texts: HashMap<TextId, String>,
     maps: HashMap<MapId, BTreeMap<String, Held>>,
     lists: HashMap<ListId, Vec<(ItemId, Held)>>,
+    trees: HashMap<TreeId, String>,
+}
+
+/// Tree `tree`'s shape: each node and what's under it, in order.
+fn shape(t: &Text, tree: TreeId) -> String {
+    fn under(t: &Text, tree: TreeId, p: Parent, out: &mut String) {
+        for n in t.children(tree, p).unwrap() {
+            out.push_str(&format!("{n:?}("));
+            under(t, tree, Parent::Node(n), out);
+            out.push(')');
+        }
+    }
+    let mut out = String::new();
+    under(t, tree, Parent::Root, &mut out);
+    out
+}
+
+/// Every node in tree `tree` now.
+fn nodes(t: &Text, tree: TreeId) -> Vec<MapId> {
+    let mut out = Vec::new();
+    let mut todo = vec![Parent::Root];
+    while let Some(p) = todo.pop() {
+        for n in t.children(tree, p).unwrap() {
+            out.push(n);
+            todo.push(Parent::Node(n));
+        }
+    }
+    out
 }
 
 impl Replica {
@@ -455,6 +493,9 @@ impl Replica {
         for l in &c.lists {
             self.lists.insert(*l, self.t.list(*l).unwrap());
         }
+        for tr in &c.trees {
+            self.trees.insert(*tr, shape(&self.t, *tr));
+        }
         for (m, keys) in &c.maps {
             let copy = self.maps.entry(*m).or_default();
             for k in keys {
@@ -468,16 +509,31 @@ impl Replica {
 
     /// Every text, map and list the document reaches, from the root map.
     fn reached(&self) -> (Vec<TextId>, Vec<MapId>, Vec<ListId>) {
-        let (mut texts, mut maps, mut lists) = (Vec::new(), vec![MapId::ROOT], Vec::new());
+        let (texts, maps, lists, _) = self.reached_all();
+        (texts, maps, lists)
+    }
+
+    /// [`reached`](Self::reached), and the trees, whose nodes' maps are
+    /// among the maps.
+    fn reached_all(&self) -> (Vec<TextId>, Vec<MapId>, Vec<ListId>, Vec<TreeId>) {
+        let (mut texts, mut maps, mut lists, mut trees) = (Vec::new(), vec![MapId::ROOT], Vec::new(), Vec::new());
         let mut i = 0;
         while i < maps.len() {
             for (_, h) in self.t.entries(maps[i]) {
                 match h {
                     Held::Text(id) => texts.push(id),
                     Held::Map(m) if !maps.contains(&m) => maps.push(m),
+                    Held::Tree(tr) if !trees.contains(&tr) => {
+                        trees.push(tr);
+                        for n in nodes(&self.t, tr) {
+                            if !maps.contains(&n) {
+                                maps.push(n);
+                            }
+                        }
+                    }
                     Held::List(l) => {
                         lists.push(l);
-                        // A tree's nodes (#71).
+                        // Maps made in it.
                         for (_, h) in self.t.list(l).unwrap() {
                             if let Held::Map(m) = h
                                 && !maps.contains(&m)
@@ -491,28 +547,24 @@ impl Replica {
             }
             i += 1;
         }
-        (texts, maps, lists)
+        (texts, maps, lists, trees)
     }
 
-    /// A tree's nodes (#71) in the lists the document reaches: each in one
-    /// place, never under itself, and where it says it is.
+    /// Each tree the document reaches (#71): each node in one place,
+    /// never under itself, and where it says it is.
     fn check_tree(&self) -> Result<(), TestCaseError> {
-        let (_, _, lists) = self.reached();
-        let mut seen: HashMap<MapId, (ListId, usize)> = HashMap::new();
-        for &l in &lists {
-            for (i, (_, h)) in self.t.list(l).unwrap().into_iter().enumerate() {
-                if let Held::Map(m) = h {
-                    prop_assert!(seen.insert(m, (l, i)).is_none(), "{m:?} shows twice");
-                    prop_assert_eq!(self.t.node_place(m), Some((l, i)));
-                    // Up from it, it's never reached again.
-                    let mut up = self.t.list_parent(l);
-                    let mut hops = 0;
-                    while let Some(p) = up {
-                        prop_assert!(p != m, "{m:?} is under itself");
-                        hops += 1;
-                        prop_assert!(hops < 1000);
-                        up = self.t.node_place(p).and_then(|(pl, _)| self.t.list_parent(pl));
-                    }
+        let (_, _, _, trees) = self.reached_all();
+        for &tr in trees.iter().chain(self.trees.keys()) {
+            let copy = self.trees.get(&tr).cloned().unwrap_or_default();
+            prop_assert_eq!(copy, shape(&self.t, tr));
+            let mut seen = std::collections::HashSet::new();
+            let mut todo = vec![Parent::Root];
+            while let Some(p) = todo.pop() {
+                for (i, n) in self.t.children(tr, p).unwrap().into_iter().enumerate() {
+                    prop_assert!(seen.insert(n), "{n:?} shows twice");
+                    prop_assert_eq!(self.t.node_parent(n), Some((p, i)));
+                    prop_assert_eq!(self.t.node_tree(n), Some(tr));
+                    todo.push(Parent::Node(n));
                 }
             }
         }
@@ -554,7 +606,7 @@ proptest! {
     fn what_each_call_returns_is_the_document(acts in prop::collection::vec(act(), 1..80)) {
         let mut rs: Vec<Replica> = ["a", "b", "c"]
             .iter()
-            .map(|w| Replica { t: Text::new_for(w, &format!("user {w}")), text: String::new(), texts: HashMap::new(), maps: HashMap::new(), lists: HashMap::new() })
+            .map(|w| Replica { t: Text::new_for(w, &format!("user {w}")), text: String::new(), texts: HashMap::new(), maps: HashMap::new(), lists: HashMap::new(), trees: HashMap::new() })
             .collect();
         // Messages in flight: to whom, from whom, what.
         let mut wire: Vec<(usize, usize, Vec<u8>)> = Vec::new();
@@ -609,10 +661,11 @@ proptest! {
                     let (_, maps, _) = r.reached();
                     let map = maps[m % maps.len()];
                     let key = keys[k as usize];
-                    let c = match v % 6 {
+                    let c = match v % 7 {
                         0 => r.t.set_text(map, key).unwrap().1,
                         1 => r.t.set_list(map, key).unwrap().1,
                         2 => r.t.set_map(map, key).unwrap().1,
+                        3 => r.t.set_tree(map, key).unwrap().1,
                         n => r.t.set(map, key, Value::Int(n as i64)).unwrap(),
                     };
                     r.take(&c);
@@ -635,26 +688,28 @@ proptest! {
                 }
                 Act::Tree(w, k, op, a, b) => {
                     let r = &mut rs[w];
-                    let (_, maps, lists) = r.reached();
-                    if lists.is_empty() { continue; }
-                    let l = lists[k % lists.len()];
-                    let len = r.t.list(l).unwrap().len();
+                    let (_, _, _, trees) = r.reached_all();
+                    if trees.is_empty() { continue; }
+                    let tr = trees[k % trees.len()];
+                    let ns = nodes(&r.t, tr);
+                    let parents: Vec<Parent> = std::iter::once(Parent::Root).chain(ns.iter().map(|&n| Parent::Node(n))).collect();
+                    let p = parents[b % parents.len()];
+                    let room = |r: &Replica, without: Option<MapId>| {
+                        r.t.children(tr, p).unwrap().into_iter().filter(|&c| Some(c) != without).count()
+                    };
                     let c = match op {
-                        0 => r.t.add_node(l, a % (len + 1)).unwrap().1,
-                        _ => {
-                            // A node, anywhere, to anywhere: refused under
-                            // itself.
-                            let nodes: Vec<MapId> = maps.into_iter().filter(|&m| r.t.node_place(m).is_some()).collect();
-                            if nodes.is_empty() { continue; }
-                            let n = nodes[a % nodes.len()];
-                            let (from, _) = r.t.node_place(n).unwrap();
-                            let room = if from == l { len - 1 } else { len };
-                            match r.t.move_node(n, l, b % (room + 1)) {
+                        0 => r.t.create_node(tr, p, a % (room(r, None) + 1)).unwrap().1,
+                        _ if ns.is_empty() => continue,
+                        1 => {
+                            // A node to anywhere: refused under itself.
+                            let n = ns[a % ns.len()];
+                            match r.t.move_node(n, p, b % (room(r, Some(n)) + 1)) {
                                 Ok(c) => c,
                                 Err(TextError::UnderItself) => continue,
                                 Err(e) => panic!("{e}"),
                             }
                         }
+                        _ => r.t.delete_node(ns[a % ns.len()]).unwrap(),
                     };
                     r.take(&c);
                     made(&mut wire, w, &c);

@@ -185,6 +185,7 @@ fn render(t: &Text) -> String {
             }
             Some(Held::Map(m)) => map(t, *m, depth + 1, out),
             Some(Held::List(l)) => out.push_str(&format!("{:?}", t.list(*l).unwrap().len())),
+            Some(Held::Tree(tr)) => out.push_str(&format!("tree {:?}", t.children(*tr, mamre_text::Parent::Root).unwrap().len())),
         }
     }
     fn map(t: &Text, m: MapId, depth: usize, out: &mut String) {

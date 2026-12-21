@@ -89,7 +89,7 @@ impl Workspace {
         let at = self.t.list(tree).unwrap().len();
         let now = self.now();
         self.t.begin_group_named(Action::new("notepad.add"));
-        let (node, _) = self.t.add_node(tree, at).unwrap();
+        let (node, _) = self.t.add_map(tree, at).unwrap();
         let _ = self
             .t
             .set(node, "kind", Value::Str("notepad".into()))
@@ -140,7 +140,7 @@ impl Workspace {
         let columns = self.list(notepad, "columns");
         let at = self.t.list(columns).unwrap().len();
         let now = self.now();
-        let (node, _) = self.t.add_node(columns, at).unwrap();
+        let (node, _) = self.t.add_map(columns, at).unwrap();
         let _ = self
             .t
             .set(node, "kind", Value::Str("column".into()))

@@ -139,7 +139,7 @@ impl Accountant {
         agent: AgentId,
         scope: Option<&str>,
     ) -> Option<Vec<Lv>> {
-        self.make_undo_kept(log, agent, scope, None, None)
+        self.make_undo_kept(log, agent, scope, None)
     }
 
     /// As [`make_undo_in`](Self::make_undo_in), reading the lists from
@@ -152,14 +152,13 @@ impl Accountant {
         log: &mut OpLog<T>,
         agent: AgentId,
         scope: Option<&str>,
-        lists: Option<&mut crate::ListState>,
-        maps: Option<&mut crate::MapState>,
+        kept: Option<Kept<'_>>,
     ) -> Option<Vec<Lv>> {
         assert!(!log.in_group(agent), "an undo inside a group");
         log.end_step(agent);
         self.note_new_edits(log.view(), agent, scope);
         let step = self.next_undo_in(log.view(), agent, scope)?;
-        let (made, version) = self.reverse_in(log, agent, scope, step.clone(), lists, maps);
+        let (made, version) = self.reverse_in(log, agent, scope, step.clone(), kept);
         let h = self.history.get(agent, scope);
         h.undone.insert(step.start, made.clone());
         // An undo that made nothing (everything it would put back was
@@ -181,15 +180,14 @@ impl Accountant {
         agent: AgentId,
         scope: Option<&str>,
         seqs: Range<u64>,
-        lists: Option<&mut crate::ListState>,
-        maps: Option<&mut crate::MapState>,
+        kept: Option<Kept<'_>>,
     ) -> (Range<u64>, Vec<Lv>) {
         let next = log.next_seq[agent.index()];
         let was = self.history.scope_of(agent, next).map(str::to_string);
         if scope.is_some() {
             self.history.set(agent, next, scope);
         }
-        let made = self.reverse(log, agent, seqs, lists, maps);
+        let made = self.reverse(log, agent, seqs, kept);
         if scope.is_some() {
             let after = log.next_seq[agent.index()];
             self.history.set(agent, after, was.as_deref());
@@ -225,7 +223,7 @@ impl Accountant {
         agent: AgentId,
         scope: Option<&str>,
     ) -> Option<Vec<Lv>> {
-        self.make_redo_kept(log, agent, scope, None, None)
+        self.make_redo_kept(log, agent, scope, None)
     }
 
     /// As [`make_redo_in`](Self::make_redo_in), with `lists` as
@@ -235,8 +233,7 @@ impl Accountant {
         log: &mut OpLog<T>,
         agent: AgentId,
         scope: Option<&str>,
-        lists: Option<&mut crate::ListState>,
-        maps: Option<&mut crate::MapState>,
+        kept: Option<Kept<'_>>,
     ) -> Option<Vec<Lv>> {
         assert!(!log.in_group(agent), "a redo inside a group");
         log.end_step(agent);
@@ -251,7 +248,7 @@ impl Accountant {
                     .expect("a step on the redo stack is undone"),
             )
         };
-        let (made, version) = self.reverse_in(log, agent, scope, undo, lists, maps);
+        let (made, version) = self.reverse_in(log, agent, scope, undo, kept);
         let h = self.history.get(agent, scope);
         h.retired.insert(step);
         h.seen = made.end;
@@ -353,14 +350,18 @@ impl Accountant {
         log: &mut OpLog<T>,
         agent: AgentId,
         seqs: Range<u64>,
-        lists: Option<&mut crate::ListState>,
-        maps: Option<&mut crate::MapState>,
+        kept: Option<Kept<'_>>,
     ) -> (Range<u64>, Vec<Lv>) {
         // Kept lists help only if they're at the log's latest now.
+        let (lists, maps, trees) = match kept {
+            Some(k) => (Some(k.lists), Some(k.maps), Some(k.trees)),
+            None => (None, None, None),
+        };
         let mut lists = lists.filter(|ls| ls.caught_up(log.view()));
         // Kept maps, likewise: the undo's own events below aren't writes
         // until its map writes, which come last.
         let maps = maps.filter(|ms| ms.caught_up(log.view()));
+        let trees = trees.filter(|ts| ts.caught_up(log.view()));
         // This undo's own step: its first event, and the version it begins
         // at, where its redo finds what it touched (mamre#113).
         let undo_first = log.len();
@@ -406,6 +407,8 @@ impl Accountant {
         // Events elsewhere (#69): each text container's, and map writes.
         let mut texts: BTreeMap<Lv, Vec<Lv>> = BTreeMap::new();
         let mut writes: Vec<Lv> = Vec::new();
+        // And tree moves (#115).
+        let mut moves: Vec<Lv> = Vec::new();
         let commented: HashSet<Lv> = events
             .iter()
             .copied()
@@ -490,6 +493,7 @@ impl Accountant {
                 }
                 Op::Elsewhere => match log.view().target(e) {
                     _ if log.view().write(e).is_some() => writes.push(e),
+                    _ if log.view().tree_move(e).is_some() => moves.push(e),
                     Some(c) => texts.entry(c).or_default().push(e),
                     None => unreachable!("only a map's writes are elsewhere without a target"),
                 },
@@ -601,6 +605,10 @@ impl Accountant {
             }
             let before = log.view().event(events[0]).parents;
             v = log.put_back(agent, v, &before, &items, events[0], lists);
+        }
+        if !moves.is_empty() {
+            let before = log.view().event(events[0]).parents;
+            v = reverse_moves(log, agent, &before, v, &moves, &in_step, Steps { step: events[0], undo: undo_first }, trees);
         }
         if !writes.is_empty() {
             let before = log.view().event(events[0]).parents;
@@ -814,6 +822,84 @@ impl Accountant {
             .filter(|&(item, old)| old != last[&item])
             .collect()
     }
+}
+
+/// The kept states an undo or redo reads instead of the history
+/// (mamre#113), each caught up with the log; each takes in the undo's
+/// events.
+pub struct Kept<'a> {
+    pub lists: &'a mut crate::ListState,
+    pub maps: &'a mut crate::MapState,
+    pub trees: &'a mut crate::TreeState,
+}
+
+/// Puts back where a step's tree moves `moves` took their nodes (#115):
+/// each node whose latest move is still the step's (or this agent's own
+/// undo or redo putting it where the step did) goes back where it was at
+/// `before`, the step's start, and a node the step made goes to the
+/// trash. With `trees` (caught up), where it is now and where it was are
+/// read from it, not the history, and the undo's own step notes where each
+/// node it moves was, for its redo. Returns the version after, from `v`.
+#[allow(clippy::too_many_arguments)]
+fn reverse_moves<T: Clone>(
+    log: &mut OpLog<T>,
+    agent: AgentId,
+    before: &[Lv],
+    mut v: Vec<Lv>,
+    moves: &[Lv],
+    in_step: &HashSet<Lv>,
+    steps: Steps,
+    mut trees: Option<&mut crate::TreeState>,
+) -> Vec<Lv> {
+    use crate::trees::TreeParent;
+    // The step's last move of each node, in order.
+    let mut last: BTreeMap<Lv, Lv> = BTreeMap::new();
+    for &m in moves {
+        let (node, _, _) = log.view().tree_move(m).expect("a tree's move");
+        let e = last.entry(node).or_insert(m);
+        *e = (*e).max(m);
+    }
+    let mut last: Vec<(Lv, Lv)> = last.into_iter().collect();
+    last.sort_by_key(|&(_, m)| m);
+    // Each tree as it was and is, from the history, when needed.
+    let mut history: HashMap<Lv, (crate::trees::Tree, crate::trees::Tree)> = HashMap::new();
+    let now_v = log.version().to_vec();
+    let mut puts = Vec::new();
+    for (node, mine) in last {
+        let tree = log.view().node_tree(node).expect("a node");
+        let kept = trees.as_deref().map(|ts| (ts.now(log.view(), node), ts.noted(steps.step, node)));
+        let mut hist = |log: Log<'_, T>| {
+            history
+                .entry(tree)
+                .or_insert_with(|| (log.tree_at(tree, &now_v), log.tree_at(tree, before)))
+                .clone()
+        };
+        let (then, was) = match kept {
+            Some((then, Some(was))) => {
+                debug_assert_eq!(was, hist(log.view()).1.place_of(node), "a tree note differs from the history");
+                (then, was)
+            }
+            Some((then, None)) => (then, hist(log.view()).1.place_of(node)),
+            None => {
+                let (t, w) = hist(log.view());
+                (t.now_of(node), w.place_of(node))
+            }
+        };
+        let Some((at, by)) = then else { continue };
+        let mine_at = log.view().tree_move(mine).map(|(_, p, k)| (p, k.clone()));
+        let still = in_step.contains(&by) || (log.view().event(by).agent == agent && Some(&at) == mine_at.as_ref());
+        if !still {
+            continue;
+        }
+        if let Some(ts) = trees.as_deref_mut() {
+            ts.note_held(steps.undo, node, Some(at.clone()));
+        }
+        puts.push((tree, node, was.unwrap_or((TreeParent::Trash, at.1))));
+    }
+    for (tree, node, (parent, key)) in puts {
+        v = log.add_tree_move(tree, agent, &v, Some(node), parent, key);
+    }
+    v
 }
 
 /// The step an undo reverses and the undo's own step, each by its first

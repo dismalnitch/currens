@@ -163,6 +163,8 @@ mod tests {
         let a = log.agent("a");
         let mut maps = MapState::new();
         let mut books = Accountant::new();
+        let mut lists = crate::ListState::new();
+        let mut trees = crate::TreeState::new();
         let one = maps.set(&mut log, None, a, "k", Value::Int(1))[0];
         log.end_step(a);
         let two = maps.set(&mut log, None, a, "k", Value::Int(2))[0];
@@ -173,7 +175,7 @@ mod tests {
         let version = log.version().to_vec();
         books.merge(log.view(), &version);
         let undo = log.len();
-        books.make_undo_kept(&mut log, a, None, None, Some(&mut maps)).expect("an undo");
+        books.make_undo_kept(&mut log, a, None, Some(crate::Kept { lists: &mut lists, maps: &mut maps, trees: &mut trees })).expect("an undo");
         maps.catch_up(log.view());
         assert_eq!(value(&log, &maps, "k"), Some(Value::Int(1)));
         // The undo's own step noted what it replaced, for its redo.
@@ -181,7 +183,7 @@ mod tests {
 
         let version = log.version().to_vec();
         books.merge(log.view(), &version);
-        books.make_redo_kept(&mut log, a, None, None, Some(&mut maps)).expect("a redo");
+        books.make_redo_kept(&mut log, a, None, Some(crate::Kept { lists: &mut lists, maps: &mut maps, trees: &mut trees })).expect("a redo");
         maps.catch_up(log.view());
         assert_eq!(value(&log, &maps, "k"), Some(Value::Int(2)));
     }

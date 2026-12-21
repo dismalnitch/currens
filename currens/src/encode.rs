@@ -116,6 +116,8 @@ use crate::ext::{self, AsideJson, ChunkExt, Named};
 use crate::oplog::Log;
 use crate::fast::{FastMap, FastSet};
 use crate::oplog::{AgentId, Aside, Kind, Lv, Op, OpLog, RunOp, normalize};
+use crate::key::Key;
+use crate::trees::TreeParent;
 use crate::value::{ContainerKind, Value};
 
 const INSERT: u64 = 0;
@@ -128,6 +130,7 @@ const ASIDE: u64 = 6;
 const SET: u64 = 7;
 const REMOVE: u64 = 8;
 const VALUES: u64 = 9;
+const TREE: u64 = 10;
 
 // Encoding and decoding mirror each other, step by step:
 //
@@ -164,6 +167,16 @@ enum RawOp<T> {
     Set { key: String, value: RawValue },
     Remove { key: String },
     Values { pos: usize, values: Vec<RawValue> },
+    /// A tree's move (#115): its node (`None`: a new one), its parent, and
+    /// its key's digits.
+    Tree { node: Option<Ref>, parent: RawParent, key: Vec<u64> },
+}
+
+/// A tree move's parent, as read.
+enum RawParent {
+    Root,
+    Node(Ref),
+    Trash,
 }
 
 /// A value as read: a reference not yet resolved.
@@ -192,7 +205,8 @@ impl<T> RawRun<T> {
             | RawOp::Mark { .. }
             | RawOp::Aside(_)
             | RawOp::Set { .. }
-            | RawOp::Remove { .. } => 1,
+            | RawOp::Remove { .. }
+            | RawOp::Tree { .. } => 1,
         }
     }
 }
@@ -629,6 +643,14 @@ impl<'a, T: Clone + Codec> Log<'a, T> {
                     _ => {}
                 },
                 RunOp::Set { value: Value::Ref(lv), .. } => outside(lv),
+                RunOp::Tree { node, parent, .. } => {
+                    if let Some(n) = node {
+                        outside(n);
+                    }
+                    if let TreeParent::Node(p) = parent {
+                        outside(p);
+                    }
+                }
                 _ => {}
             }
         }
@@ -838,6 +860,25 @@ impl<T: Clone + Codec> Writer<'_, T> {
                 self.put_tag(out, REMOVE, target);
                 put_str(out, key);
             }
+            RunOp::Tree { node, parent, key } => {
+                self.put_tag(out, TREE, target);
+                let kind = match parent {
+                    TreeParent::Root => 0,
+                    TreeParent::Node(_) => 1,
+                    TreeParent::Trash => 2,
+                };
+                put_usize(out, usize::from(node.is_some()) | (kind << 1));
+                if let Some(n) = node {
+                    self.put_ref(out, *n, first);
+                }
+                if let TreeParent::Node(p) = parent {
+                    self.put_ref(out, *p, first);
+                }
+                put_usize(out, key.digits().len());
+                for &d in key.digits() {
+                    put_varint(out, d);
+                }
+            }
             RunOp::List | RunOp::Foreign => unreachable!("a placeholder is never written"),
             RunOp::Move { pos, len, to } => {
                 self.put_tag(out, MOVE, target);
@@ -978,6 +1019,8 @@ struct Planner<'a, T> {
     new_targets: Vec<Option<Lv>>,
     /// The new events that make a container, and its kind.
     new_containers: FastMap<Lv, ContainerKind>,
+    /// The tree nodes the chunk makes (#115).
+    new_nodes: FastSet<Lv>,
 }
 
 impl<'a, T: Clone> Planner<'a, T> {
@@ -1004,6 +1047,7 @@ impl<'a, T: Clone> Planner<'a, T> {
             table,
             new_targets: Vec::new(),
             new_containers: FastMap::default(),
+            new_nodes: FastSet::default(),
         }
     }
 
@@ -1091,6 +1135,7 @@ impl<'a, T: Clone> Planner<'a, T> {
                         matches!(run.op, RawOp::Insert { .. } | RawOp::Delete { .. } | RawOp::Undo { .. })
                     }
                     ContainerKind::Map => matches!(run.op, RawOp::Set { .. } | RawOp::Remove { .. }),
+                    ContainerKind::Tree => matches!(run.op, RawOp::Tree { .. }),
                     ContainerKind::List => matches!(
                         run.op,
                         RawOp::Values { .. } | RawOp::Delete { .. } | RawOp::Undo { .. } | RawOp::Copy { .. }
@@ -1318,6 +1363,42 @@ impl<'a, T: Clone> Planner<'a, T> {
                 self.new_kinds.push(Kind::Remove);
                 PlannedOp::Run(RunOp::Remove { key })
             }
+            RawOp::Tree { node, parent, key } => {
+                let lv = self.next - 1;
+                let tree = target.expect("a tree's move has its tree");
+                let of_tree = |p: &Self, at: Lv| {
+                    let made = if at < p.log.len() { p.log.view().is_tree_node(at) } else { p.new_nodes.contains(&at) };
+                    made && p.target_of(at) == Some(tree)
+                };
+                let node = match node {
+                    Some(r) => {
+                        let at = self.resolve(r, first)?;
+                        if !of_tree(self, at) {
+                            return Err(DecodeError::Invalid("a move of something that isn't a node of its tree"));
+                        }
+                        Some(at)
+                    }
+                    None => {
+                        self.new_nodes.insert(lv);
+                        self.new_containers.insert(lv, ContainerKind::Map);
+                        None
+                    }
+                };
+                let parent = match parent {
+                    RawParent::Root => TreeParent::Root,
+                    RawParent::Trash => TreeParent::Trash,
+                    RawParent::Node(r) => {
+                        let at = self.resolve(r, first)?;
+                        if !of_tree(self, at) {
+                            return Err(DecodeError::Invalid("a move under something that isn't a node of its tree"));
+                        }
+                        TreeParent::Node(at)
+                    }
+                };
+                let key = Key::from_digits(key).ok_or(DecodeError::Invalid("a tree key that isn't one"))?;
+                self.new_kinds.push(Kind::Tree);
+                PlannedOp::Run(RunOp::Tree { node, parent, key })
+            }
             RawOp::Values { pos, values } => {
                 let pos = pos.checked_add(known).ok_or(DecodeError::Overflow)?;
                 let mut out = Vec::with_capacity(n);
@@ -1330,7 +1411,7 @@ impl<'a, T: Clone> Planner<'a, T> {
                             Value::New(ContainerKind::Map)
                         }
                         RawValue::Value(Value::New(_)) => {
-                            return Err(DecodeError::Invalid("a new text or list in a list"));
+                            return Err(DecodeError::Invalid("a new container other than a map in a list"));
                         }
                         RawValue::Value(v) => v,
                         RawValue::Ref(r) => Value::Ref(self.resolve(r, first)?),
@@ -1634,6 +1715,15 @@ pub(crate) fn dump_chunk<T: Codec + serde::Serialize>(
                 RawValue::Value(v) => value_json(v),
             }}}),
             RawOp::Remove { key } => json!({"remove": {"key": key}}),
+            RawOp::Tree { node, parent, key } => json!({"tree": {
+                "node": node.as_ref().map(spell).transpose()?,
+                "parent": match parent {
+                    RawParent::Root => json!("root"),
+                    RawParent::Trash => json!("trash"),
+                    RawParent::Node(r) => json!({"node": spell(r)?}),
+                },
+                "key": key,
+            }}),
             RawOp::Values { pos, values } => json!({"values": {"pos": pos, "values": values
                 .iter()
                 .map(|v| Ok(match v {
@@ -1808,6 +1898,25 @@ fn get_op<T: Codec>(input: &mut &[u8]) -> Result<(Option<usize>, RawOp<T>), Deco
         REMOVE => RawOp::Remove {
             key: get_str(input)?.to_string(),
         },
+        TREE => {
+            let flags = get_usize(input)?;
+            let node = if flags & 1 == 1 { Some(get_ref(input)?) } else { None };
+            let parent = match flags >> 1 {
+                0 => RawParent::Root,
+                1 => RawParent::Node(get_ref(input)?),
+                2 => RawParent::Trash,
+                _ => return Err(DecodeError::Invalid("a tree move's parent of a kind this version doesn't know")),
+            };
+            let len = get_usize(input)?;
+            if len > input.len() {
+                return Err(DecodeError::UnexpectedEnd);
+            }
+            let mut key = Vec::with_capacity(len);
+            for _ in 0..len {
+                key.push(get_varint(input)?);
+            }
+            RawOp::Tree { node, parent, key }
+        }
         VALUES => {
             let pos = get_usize(input)?;
             let len = get_usize(input)?;

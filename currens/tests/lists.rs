@@ -305,19 +305,18 @@ fn decoding_refuses_what_a_list_isnt() {
     let mut b = bytes.clone();
     b[12] = 0;
     assert_eq!(refused(&b), "an op that doesn't suit its container");
-    // A new text or list among a list's values: only a map, a tree's
-    // node (#71), is made in a list.
+    // A new text, list or tree among a list's values: only a map is made
+    // in a list.
     let mut b = bytes.clone();
     b[21] = 9;
-    for kind in [0, 2] {
+    for kind in [0, 2, 3] {
         b[22] = kind;
-        assert_eq!(refused(&b), "a new text or list in a list");
+        assert_eq!(refused(&b), "a new container other than a map in a list");
     }
     b[22] = 1;
     let mut log = OpLog::<char>::new();
-    log.decode_chunk(&b).expect("a new map in a list: a node");
+    log.decode_chunk(&b).expect("a new map in a list");
     assert_eq!(log.view().container_kind(1), Some(ContainerKind::Map));
-    assert!(log.view().is_node(1));
 }
 
 #[test]

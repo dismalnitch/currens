@@ -29,6 +29,17 @@ impl fmt::Debug for Key {
 }
 
 impl Key {
+    /// Its digits, to write it out.
+    pub fn digits(&self) -> &[u64] {
+        &self.0
+    }
+
+    /// A key read back from its digits: `None` if they aren't one (empty,
+    /// or ending in 0).
+    pub fn from_digits(digits: Vec<u64>) -> Option<Key> {
+        (digits.last().is_some_and(|&d| d != 0)).then(|| Key(digits.into()))
+    }
+
     /// The key of the base document's item `k`.
     pub fn base_item(k: usize) -> Key {
         Key(Arc::from([1, k as u64 + 1]))

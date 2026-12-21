@@ -104,7 +104,7 @@ pub mod runs;
 // without moves.
 #[allow(dead_code)]
 mod simple;
-mod tree;
+mod trees;
 pub mod sync;
 mod undo;
 mod value;
@@ -112,6 +112,7 @@ mod walk;
 
 pub use accountant::Accountant;
 pub use action::Action;
+pub use undo::Kept;
 /// The JSON an [`Action`]'s data is (#84).
 pub use serde_json;
 pub use anchors::Anchors;
@@ -121,11 +122,11 @@ pub use ids::Identities;
 pub use list::Place;
 pub use lists::ListState;
 pub use maps::{KeyWrites, MapState};
+pub use trees::{TreeParent, TreeState};
 pub use map::Written;
 pub use graph::Graph;
 pub use oplog::{AgentId, Aside, CommentState, Copied, Event, Log, Lv, Op, OpLog};
 pub use outline::{Ambiguity, Next, Policies, Policy, Resolution, Section, Start};
 pub use ranges::AuthorRange;
-pub use tree::Placed;
 pub use value::{ContainerKind, Value};
 pub use walk::{Change, Sequence};

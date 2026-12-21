@@ -59,7 +59,7 @@ mod units;
 
 mod reconcile;
 
-pub use containers::{Also, Changes, Held, ItemId, ListId, MapId, Stamp, TextId, Written};
+pub use containers::{Also, Changes, Held, ItemId, ListId, MapId, Parent, Stamp, TextId, TreeId, Written};
 pub use isolates::{Direction, Isolate, IsolateId};
 pub use currens::{Action, ContainerKind, Value, serde_json};
 pub use paragraphs::{Kind, Paragraph};
@@ -97,9 +97,11 @@ pub struct Text<M: Measure = Plain> {
     /// Every map's keys as they are now, kept as events land (mamre#103),
     /// with what each step's writes replaced, for undo (mamre#113).
     maps: currens::MapState,
-    /// Every list's places and the tree's placement (#71) as they are
-    /// now, worked out again only from what's new (mamre#103).
+    /// Every list's places as they are now, worked out again only from
+    /// what's new (mamre#103).
     lists: currens::ListState,
+    /// Every tree as it is now (#71, mamre#115).
+    trees: currens::TreeState,
 }
 
 /// What an edit did to the text, in byte offsets, in order: each as the
@@ -218,13 +220,15 @@ pub enum TextError {
     NoSuchText(TextId),
     /// There's no list with that id in this document.
     NoSuchList(ListId),
+    /// There's no tree with that id in this document.
+    NoSuchTree(TreeId),
     /// `index` is past a list's `len` items.
     IndexOutOfBounds { index: usize, len: usize },
     /// A map is set to a reference or a new container: a new text or map
     /// is [`Text::set_text`] or [`Text::set_map`].
     NotAPlainValue,
     /// That map isn't a tree's node in this document (#71), or isn't in
-    /// the tree now.
+    /// its tree now (it was deleted, or is under one that was).
     NotANode(MapId),
     /// The move would put a node under itself (#71).
     UnderItself,
@@ -273,6 +277,7 @@ impl fmt::Display for TextError {
             TextError::NoSuchMap(_) => write!(f, "no such map in this document"),
             TextError::NoSuchText(_) => write!(f, "no such text in this document"),
             TextError::NoSuchList(_) => write!(f, "no such list in this document"),
+            TextError::NoSuchTree(_) => write!(f, "no such tree in this document"),
             TextError::IndexOutOfBounds { index, len } => {
                 write!(f, "index {index} is past the list's {len} items")
             }
@@ -615,6 +620,7 @@ impl<M: Measure> Text<M> {
             group_from: 0,
             maps: currens::MapState::default(),
             lists: currens::ListState::new(),
+            trees: currens::TreeState::new(),
         }
     }
 
@@ -923,7 +929,7 @@ impl<M: Measure> Text<M> {
     /// Inside a group.
     pub fn undo(&mut self) -> Option<Changes> {
         let fresh = self.log.len();
-        let v = self.books.make_undo_kept(&mut self.log, self.me, None, Some(&mut self.lists), Some(&mut self.maps))?;
+        let v = self.books.make_undo_kept(&mut self.log, self.me, None, Some(currens::Kept { lists: &mut self.lists, maps: &mut self.maps, trees: &mut self.trees }))?;
         let edits = self.catch_up_hinting(fresh, &v);
         Some(self.changes(fresh, edits, true))
     }
@@ -936,7 +942,7 @@ impl<M: Measure> Text<M> {
     /// Inside a group.
     pub fn redo(&mut self) -> Option<Changes> {
         let fresh = self.log.len();
-        let v = self.books.make_redo_kept(&mut self.log, self.me, None, Some(&mut self.lists), Some(&mut self.maps))?;
+        let v = self.books.make_redo_kept(&mut self.log, self.me, None, Some(currens::Kept { lists: &mut self.lists, maps: &mut self.maps, trees: &mut self.trees }))?;
         let edits = self.catch_up_hinting(fresh, &v);
         Some(self.changes(fresh, edits, true))
     }
@@ -961,7 +967,7 @@ impl<M: Measure> Text<M> {
     /// Inside a group.
     pub fn undo_in(&mut self, scope: &str) -> Option<Changes> {
         let fresh = self.log.len();
-        let v = self.books.make_undo_kept(&mut self.log, self.me, Some(scope), Some(&mut self.lists), Some(&mut self.maps))?;
+        let v = self.books.make_undo_kept(&mut self.log, self.me, Some(scope), Some(currens::Kept { lists: &mut self.lists, maps: &mut self.maps, trees: &mut self.trees }))?;
         let edits = self.catch_up_hinting(fresh, &v);
         Some(self.changes(fresh, edits, true))
     }
@@ -974,7 +980,7 @@ impl<M: Measure> Text<M> {
     /// Inside a group.
     pub fn redo_in(&mut self, scope: &str) -> Option<Changes> {
         let fresh = self.log.len();
-        let v = self.books.make_redo_kept(&mut self.log, self.me, Some(scope), Some(&mut self.lists), Some(&mut self.maps))?;
+        let v = self.books.make_redo_kept(&mut self.log, self.me, Some(scope), Some(currens::Kept { lists: &mut self.lists, maps: &mut self.maps, trees: &mut self.trees }))?;
         let edits = self.catch_up_hinting(fresh, &v);
         Some(self.changes(fresh, edits, true))
     }
@@ -1713,6 +1719,7 @@ impl<M: Measure> Text<M> {
             group_from: 0,
             maps: currens::MapState::default(),
             lists: currens::ListState::new(),
+            trees: currens::TreeState::new(),
         };
         if let Some(snapshot) = loaded.snapshot {
             let mut doc = String::new();

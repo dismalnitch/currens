@@ -1,79 +1,56 @@
-//! Trees (#71) in the log: a node is a map a list's insert makes, and a
-//! move to another list is a reference to it put there.
+//! Trees (#71, #115) in the log: a container of its own, whose one event
+//! is a move of a node under a parent at a key.
 
-use currens::{ContainerKind, OpLog, Placed, Value};
+use currens::{ContainerKind, OpLog, TreeParent, TreeState, Value};
 
-#[test]
-fn a_chunk_with_a_node_reads_back_byte_for_byte() {
+/// A tree with nodes x and y at the top, y moved under x, x's field set,
+/// and y deleted: every kind of move.
+fn a_tree() -> (OpLog<char>, TreeState) {
     let mut log = OpLog::<char>::new();
     let a = log.agent("a");
-    let roots = log.add_set(None, a, &[], "roots", Value::New(ContainerKind::List));
-    let n = log.add_list_insert(roots[0], a, &roots, 0, vec![Value::New(ContainerKind::Map)]);
-    let k = log.add_set(Some(n[0]), a, &n, "kids", Value::New(ContainerKind::List));
-    let c = log.add_list_insert(k[0], a, &k, 0, vec![Value::New(ContainerKind::Map)]);
-    // c to the roots: a reference to it there.
-    let v = log.tree_move(c[0], a, &c, roots[0], 1);
-    let mut bytes = Vec::new();
-    log.view().encode_chunk(0..log.len(), &mut bytes);
-    // compression, agents, "a", 5 runs:
-    //   set "roots" to a new list (9, 2)
-    //   values in the roots (target 1): pos 0, count 1, a new map (9, 1)
-    //   set "kids" in that node (target 2) to a new list
-    //   values in kids (target 3): a new map
-    //   values in the roots (target 1): pos 1, count 1, a reference (8)
-    //   to the chunk's event 3 (6, back 3)
-    // then the table: 3 containers, the chunk's events 0, 1 and 2.
-    assert_eq!(
-        bytes,
-        [
-            0, 1, 1, b'a', 5, 0, 0, 0, 14, 5, b'r', b'o', b'o', b't', b's', 9, 2, 0, 0, 1, 2, 19,
-            1, 0, 1, 9, 1, 0, 0, 1, 2, 15, 2, 4, b'k', b'i', b'd', b's', 9, 2, 0, 0, 1, 2, 19, 3,
-            0, 1, 9, 1, 0, 0, 1, 2, 19, 1, 1, 1, 8, 2, 3, 0, 2, 4
-        ]
-    );
-    let mut back = OpLog::<char>::new();
-    assert_eq!(back.decode_chunk(&bytes), Ok(5));
-    let mut again = Vec::new();
-    back.view().encode_chunk(0..back.len(), &mut again);
-    assert_eq!(again, bytes);
-    assert!(back.view().is_node(1) && back.view().is_node(3));
-    let placed = back.view().placement(back.version());
-    assert_eq!(placed[&3], Placed { list: 0, place: 4 });
-    assert_eq!(placed[&1], Placed { list: 0, place: 1 });
-    assert_eq!(back.view().list(0, back.version()).len(), 2);
-    assert!(
-        back.view().list(2, back.version()).is_empty(),
-        "c left kids, hidden there"
-    );
-    assert_eq!(back.view().list_owner(2), Some(1));
-    assert_eq!(back.view().list_owner(0), None);
-    let _ = v;
+    let mut ts = TreeState::new();
+    let v = log.add_set(None, a, &[], "t", Value::New(ContainerKind::Tree));
+    let x = ts.create(&mut log, v[0], a, TreeParent::Root, 0)[0];
+    let y = ts.create(&mut log, v[0], a, TreeParent::Root, 1)[0];
+    ts.move_node(&mut log, y, a, TreeParent::Node(x), 0);
+    let p = log.version().to_vec();
+    log.add_set(Some(x), a, &p, "name", Value::Str("x".into()));
+    ts.delete(&mut log, y, a);
+    (log, ts)
 }
 
 #[test]
-fn moves_making_a_cycle_at_once_skip_the_later() {
+fn a_chunk_of_moves_reads_back_byte_for_byte() {
+    let (log, ts) = a_tree();
+    let mut bytes = Vec::new();
+    log.view().encode_chunk(0..log.len(), &mut bytes);
+    let mut back = OpLog::<char>::new();
+    assert_eq!(back.decode_chunk(&bytes), Ok(6));
+    let mut again = Vec::new();
+    back.view().encode_chunk(0..back.len(), &mut again);
+    assert_eq!(again, bytes);
+    let mut ts2 = TreeState::new();
+    ts2.catch_up(back.view());
+    assert_eq!(ts2.children(0, TreeParent::Root), ts.children(0, TreeParent::Root));
+    assert_eq!(ts2.children(0, TreeParent::Root), [1]);
+    assert_eq!(ts2.parent(back.view(), 2), Some(TreeParent::Trash));
+    assert_eq!(back.view().container_kind(1), Some(ContainerKind::Map), "a node's fields are a map");
+    assert!(back.view().is_tree_node(1) && !back.view().is_tree_node(3));
+}
+
+#[test]
+fn decoding_refuses_a_move_of_what_isnt_a_node() {
+    let (log, _) = a_tree();
+    let mut bytes = Vec::new();
+    log.view().encode_chunk(0..log.len(), &mut bytes);
+    // Find y's move under x: tag 10 with a target, flags 3 (a node, under
+    // a node), then two back-references.
+    let tree_tag = (10 << 1) | 1;
+    let at = bytes.windows(3).position(|w| w[0] == tree_tag && w[2] == 3).expect("the move");
+    let mut b = bytes.clone();
+    // Its node: back 2 is y; back 1 would be x's... make it the tree
+    // itself (back 3 from event 3 is event 0).
+    b[at + 3] = 3 << 1;
     let mut log = OpLog::<char>::new();
-    let a = log.agent("a");
-    let b = log.agent("b");
-    let roots = log.add_set(None, a, &[], "roots", Value::New(ContainerKind::List));
-    let x = log.add_list_insert(roots[0], a, &roots, 0, vec![Value::New(ContainerKind::Map)]);
-    let y = log.add_list_insert(roots[0], a, &x, 1, vec![Value::New(ContainerKind::Map)]);
-    let xk = log.add_set(Some(x[0]), a, &y, "kids", Value::New(ContainerKind::List));
-    let yk = log.add_set(Some(y[0]), a, &xk, "kids", Value::New(ContainerKind::List));
-    // At once: a puts x under y, b puts y under x.
-    let one = log.tree_move(x[0], a, &yk, yk[0], 0);
-    let two = log.tree_move(y[0], b, &yk, xk[0], 0);
-    let mut both = one.clone();
-    both.extend(&two);
-    let placed = log.view().placement(&both);
-    // Each move alone goes through.
-    assert_eq!(log.view().placement(&one)[&x[0]].list, yk[0]);
-    assert_eq!(log.view().placement(&two)[&y[0]].list, xk[0]);
-    // Together, one is skipped: its node stays a root.
-    let (xl, yl) = (placed[&x[0]].list, placed[&y[0]].list);
-    assert!(
-        (xl == yk[0] && yl == roots[0]) || (yl == xk[0] && xl == roots[0]),
-        "{xl} {yl}"
-    );
-    assert!(!log.view().can_place(x[0], xk[0], &both));
+    assert_eq!(log.decode_chunk(&b), Err(mamre::codec::DecodeError::Invalid("a move of something that isn't a node of its tree")));
 }

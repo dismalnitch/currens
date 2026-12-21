@@ -32,11 +32,8 @@ pub(crate) struct Slot {
     /// The event it came alive by: its insert, or the latest undelete that
     /// brought it back, if that's later.
     pub(crate) came: Lv,
-    /// Whether the list shows it: by the list alone, the item's latest
-    /// place to come alive; for a tree's node, where the tree puts it.
+    /// Whether the list shows it: the item's latest place to come alive.
     pub(crate) shown: bool,
-    /// Whether its item is a tree's node (#71).
-    pub(crate) node: bool,
     pub(crate) value: Value,
 }
 
@@ -46,17 +43,15 @@ pub(crate) struct NewPlace {
     pub(crate) item: Lv,
     pub(crate) came: Lv,
     pub(crate) shown: bool,
-    pub(crate) node: bool,
     pub(crate) value: Value,
 }
 
-/// How many places a stretch holds, how many show, how many are nodes',
-/// and the last one's key.
+/// How many places a stretch holds, how many show, and the last one's
+/// key.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Count {
     places: usize,
     shown: usize,
-    nodes: usize,
     last: Option<Key>,
 }
 
@@ -67,7 +62,6 @@ impl Summary for Count {
     fn concat(&mut self, other: &Self) {
         self.places += other.places;
         self.shown += other.shown;
-        self.nodes += other.nodes;
         if other.last.is_some() {
             self.last.clone_from(&other.last);
         }
@@ -80,7 +74,6 @@ impl Item for Slot {
         Count {
             places: 1,
             shown: usize::from(self.shown),
-            nodes: usize::from(self.node),
             last: Some(self.key.clone()),
         }
     }
@@ -145,7 +138,6 @@ impl Live {
                 item: p.item,
                 came: p.place,
                 shown: p.shown,
-                node: false,
                 value: p.value.clone(),
             })
             .collect();
@@ -161,11 +153,6 @@ impl Live {
     /// How many places show: one for each item shown.
     pub(crate) fn shown_len(&self) -> usize {
         self.tree.summary().shown
-    }
-
-    /// Whether any place is a tree's node's.
-    pub(crate) fn has_nodes(&self) -> bool {
-        self.tree.summary().nodes > 0
     }
 
     /// Puts `new` in at `pos`, in order.
@@ -192,7 +179,6 @@ impl Live {
                 item: n.item,
                 came: n.came,
                 shown: n.shown,
-                node: n.node,
                 value: n.value,
             });
         }
@@ -294,7 +280,7 @@ mod tests {
     use super::*;
 
     fn new(place: Lv, shown: bool) -> NewPlace {
-        NewPlace { place, item: place % 5, came: place, shown, node: false, value: Value::Null }
+        NewPlace { place, item: place % 5, came: place, shown, value: Value::Null }
     }
 
     #[test]
@@ -309,7 +295,7 @@ mod tests {
             if want.is_empty() || r % 3 != 0 {
                 let pos = r % (want.len() + 1);
                 let n = 1 + (r >> 8) % 3;
-                let added: Vec<(Lv, bool)> = (0..n).map(|k| (next + k, (next + k) % 2 == 0)).collect();
+                let added: Vec<(Lv, bool)> = (0..n).map(|k| (next + k, (next + k).is_multiple_of(2))).collect();
                 next += n;
                 live.insert(pos, added.iter().map(|&(p, s)| new(p, s)).collect());
                 want.splice(pos..pos, added);
