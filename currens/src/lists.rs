@@ -330,7 +330,7 @@ impl ListState {
     /// The step `agent`'s next write belongs to: its first event and the
     /// version it began at. A write that `groups` (begins a group of its
     /// own) starts a new step unless it's inside a group already.
-    fn step_of<T: Clone>(log: Log<'_, T>, agent: AgentId, groups: bool) -> (Lv, Vec<Lv>) {
+    pub(crate) fn step_of<T: Clone>(log: Log<'_, T>, agent: AgentId, groups: bool) -> (Lv, Vec<Lv>) {
         let a = agent.index();
         let start = log.step_ends[a].last().map_or(0, |e| e + 1);
         let open = log.next_seq[a] > start && (log.in_group(agent) || !groups);

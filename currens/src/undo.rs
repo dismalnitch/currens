@@ -139,7 +139,7 @@ impl Accountant {
         agent: AgentId,
         scope: Option<&str>,
     ) -> Option<Vec<Lv>> {
-        self.make_undo_kept(log, agent, scope, None)
+        self.make_undo_kept(log, agent, scope, None, None)
     }
 
     /// As [`make_undo_in`](Self::make_undo_in), reading the lists from
@@ -153,12 +153,13 @@ impl Accountant {
         agent: AgentId,
         scope: Option<&str>,
         lists: Option<&mut crate::ListState>,
+        maps: Option<&mut crate::MapState>,
     ) -> Option<Vec<Lv>> {
         assert!(!log.in_group(agent), "an undo inside a group");
         log.end_step(agent);
         self.note_new_edits(log.view(), agent, scope);
         let step = self.next_undo_in(log.view(), agent, scope)?;
-        let (made, version) = self.reverse_in(log, agent, scope, step.clone(), lists);
+        let (made, version) = self.reverse_in(log, agent, scope, step.clone(), lists, maps);
         let h = self.history.get(agent, scope);
         h.undone.insert(step.start, made.clone());
         // An undo that made nothing (everything it would put back was
@@ -181,13 +182,14 @@ impl Accountant {
         scope: Option<&str>,
         seqs: Range<u64>,
         lists: Option<&mut crate::ListState>,
+        maps: Option<&mut crate::MapState>,
     ) -> (Range<u64>, Vec<Lv>) {
         let next = log.next_seq[agent.index()];
         let was = self.history.scope_of(agent, next).map(str::to_string);
         if scope.is_some() {
             self.history.set(agent, next, scope);
         }
-        let made = self.reverse(log, agent, seqs, lists);
+        let made = self.reverse(log, agent, seqs, lists, maps);
         if scope.is_some() {
             let after = log.next_seq[agent.index()];
             self.history.set(agent, after, was.as_deref());
@@ -223,7 +225,7 @@ impl Accountant {
         agent: AgentId,
         scope: Option<&str>,
     ) -> Option<Vec<Lv>> {
-        self.make_redo_kept(log, agent, scope, None)
+        self.make_redo_kept(log, agent, scope, None, None)
     }
 
     /// As [`make_redo_in`](Self::make_redo_in), with `lists` as
@@ -234,6 +236,7 @@ impl Accountant {
         agent: AgentId,
         scope: Option<&str>,
         lists: Option<&mut crate::ListState>,
+        maps: Option<&mut crate::MapState>,
     ) -> Option<Vec<Lv>> {
         assert!(!log.in_group(agent), "a redo inside a group");
         log.end_step(agent);
@@ -248,7 +251,7 @@ impl Accountant {
                     .expect("a step on the redo stack is undone"),
             )
         };
-        let (made, version) = self.reverse_in(log, agent, scope, undo, lists);
+        let (made, version) = self.reverse_in(log, agent, scope, undo, lists, maps);
         let h = self.history.get(agent, scope);
         h.retired.insert(step);
         h.seen = made.end;
@@ -351,9 +354,13 @@ impl Accountant {
         agent: AgentId,
         seqs: Range<u64>,
         lists: Option<&mut crate::ListState>,
+        maps: Option<&mut crate::MapState>,
     ) -> (Range<u64>, Vec<Lv>) {
         // Kept lists help only if they're at the log's latest now.
         let mut lists = lists.filter(|ls| ls.caught_up(log.view()));
+        // Kept maps, likewise: the undo's own events below aren't writes
+        // until its map writes, which come last.
+        let maps = maps.filter(|ms| ms.caught_up(log.view()));
         // This undo's own step: its first event, and the version it begins
         // at, where its redo finds what it touched (mamre#113).
         let undo_first = log.len();
@@ -597,7 +604,7 @@ impl Accountant {
         }
         if !writes.is_empty() {
             let before = log.view().event(events[0]).parents;
-            v = reverse_writes(log, agent, &now, &before, v, &writes, &in_step);
+            v = reverse_writes(log, agent, &now, &before, v, &writes, &in_step, Steps { step: events[0], undo: undo_first }, maps);
         }
         log.end_group(agent);
         (start..log.next_seq[agent.index()], v)
@@ -809,11 +816,23 @@ impl Accountant {
     }
 }
 
+/// The step an undo reverses and the undo's own step, each by its first
+/// event: where map notes are read and made.
+struct Steps {
+    step: Lv,
+    undo: Lv,
+}
+
 /// Puts back what a step's map writes `writes` changed (#70): each key
 /// they wrote whose winning write at `now` is still the step's (`in_step`)
 /// goes back to what it held at `before`, the step's start. A container it
 /// held comes back by reference, so it's the same container. Returns the
 /// version after, from `v`.
+///
+/// With `maps` (caught up at `now`), the winners now and the writes noted
+/// when the step began are read from it, not the history (#113), and the
+/// undo's own step notes what each key it writes held, for its redo.
+#[allow(clippy::too_many_arguments)]
 fn reverse_writes<T: Clone>(
     log: &mut OpLog<T>,
     agent: AgentId,
@@ -822,6 +841,8 @@ fn reverse_writes<T: Clone>(
     mut v: Vec<Lv>,
     writes: &[Lv],
     in_step: &HashSet<Lv>,
+    steps: Steps,
+    mut maps: Option<&mut crate::MapState>,
 ) -> Vec<Lv> {
     // The step's last write to each key.
     let mut keys: BTreeMap<Option<Lv>, BTreeMap<String, Lv>> = BTreeMap::new();
@@ -835,31 +856,56 @@ fn reverse_writes<T: Clone>(
         Some(Value::New(_)) => Some(Value::Ref(w)),
         other => other.cloned(),
     };
+    // Each key's winner now and when the step began, from the kept maps
+    // where they have it, else from the history (read once per map).
+    let mut puts: Vec<(Option<Lv>, String, Option<Lv>)> = Vec::new();
     for (map, keys) in keys {
-        let then = log.view().map_writes(map, now);
-        let was = log.view().map_writes(map, before);
+        // Each key's winner now and at `before`, by the history.
+        let mut history: Option<(BTreeMap<String, Lv>, BTreeMap<String, Lv>)> = None;
         for (key, mine) in keys {
+            let kept = maps.as_deref().map(|ms| (ms.get(map, &key).map(|e| e.by), ms.noted(steps.step, map, &key)));
+            if !matches!(kept, Some((_, Some(_)))) && history.is_none() {
+                history = Some((winners(log.view(), map, now), winners(log.view(), map, before)));
+            }
+            let (then, was) = match kept {
+                Some((then, Some(was))) => {
+                    debug_assert_eq!(then, winners(log.view(), map, now).get(&key).copied(), "kept maps differ from the history");
+                    debug_assert_eq!(was, winners(log.view(), map, before).get(&key).copied(), "a map note differs from the history");
+                    (then, was)
+                }
+                Some((then, None)) => (then, history.as_ref().expect("read").1.get(&key).copied()),
+                None => {
+                    let (t, w) = history.as_ref().expect("read");
+                    (t.get(&key).copied(), w.get(&key).copied())
+                }
+            };
             // Put back only what's still the step's: its write wins, or this
             // agent's own undo or redo since put the step's value back (an
             // undo of the step after it). Anyone else's write since stays.
-            let still = then.get(&key).is_some_and(|w| {
-                in_step.contains(&w.by)
-                    || (log.view().event(w.by).agent == agent && set(log.view(), w.by) == set(log.view(), mine))
+            let still = then.is_some_and(|by| {
+                in_step.contains(&by) || (log.view().event(by).agent == agent && set(log.view(), by) == set(log.view(), mine))
             });
-            if !still {
-                continue;
+            if still {
+                if let Some(ms) = maps.as_deref_mut() {
+                    ms.note_held(steps.undo, map, &key, then);
+                }
+                puts.push((map, key, was));
             }
-            v = match was.get(&key) {
-                Some(w) => match &w.value {
-                    Some(Value::New(_)) => log.add_set(map, agent, &v, &key, Value::Ref(w.by)),
-                    Some(value) => log.add_set(map, agent, &v, &key, value.clone()),
-                    None => log.add_remove(map, agent, &v, &key),
-                },
-                None => log.add_remove(map, agent, &v, &key),
-            };
         }
     }
+    for (map, key, was) in puts {
+        v = match was.map(|w| (w, log.view().write(w).expect("a map's write").2.cloned())) {
+            Some((w, Some(Value::New(_)))) => log.add_set(map, agent, &v, &key, Value::Ref(w)),
+            Some((_, Some(value))) => log.add_set(map, agent, &v, &key, value),
+            Some((_, None)) | None => log.add_remove(map, agent, &v, &key),
+        };
+    }
     v
+}
+
+/// Each key of `map` written by `version`, with its winning write.
+fn winners<T: Clone>(log: Log<'_, T>, map: Option<Lv>, version: &[Lv]) -> BTreeMap<String, Lv> {
+    log.map_writes(map, version).into_iter().map(|(k, w)| (k, w.by)).collect()
 }
 
 /// Undoes one container's part of a step, as [`Accountant::text_reversal`]

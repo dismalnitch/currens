@@ -52,7 +52,6 @@ pub use mamre_rope::{Plain, Rope, Unit, Units};
 
 mod containers;
 mod isolates;
-mod keyed;
 mod paragraphs;
 mod piece;
 mod pins;
@@ -95,8 +94,9 @@ pub struct Text<M: Measure = Plain> {
     texts: HashMap<Lv, containers::Inner>,
     /// Where the history was when the editor's outermost group began.
     group_from: Lv,
-    /// Every map's keys as they are now, kept as events land (mamre#103).
-    keys: keyed::Keys,
+    /// Every map's keys as they are now, kept as events land (mamre#103),
+    /// with what each step's writes replaced, for undo (mamre#113).
+    maps: currens::MapState,
     /// Every list's places and the tree's placement (#71) as they are
     /// now, worked out again only from what's new (mamre#103).
     lists: currens::ListState,
@@ -613,7 +613,7 @@ impl<M: Measure> Text<M> {
             markers: isolates::Markers::default(),
             texts: HashMap::new(),
             group_from: 0,
-            keys: keyed::Keys::default(),
+            maps: currens::MapState::default(),
             lists: currens::ListState::new(),
         }
     }
@@ -923,7 +923,7 @@ impl<M: Measure> Text<M> {
     /// Inside a group.
     pub fn undo(&mut self) -> Option<Changes> {
         let fresh = self.log.len();
-        let v = self.books.make_undo_kept(&mut self.log, self.me, None, Some(&mut self.lists))?;
+        let v = self.books.make_undo_kept(&mut self.log, self.me, None, Some(&mut self.lists), Some(&mut self.maps))?;
         let edits = self.catch_up_hinting(fresh, &v);
         Some(self.changes(fresh, edits, true))
     }
@@ -936,7 +936,7 @@ impl<M: Measure> Text<M> {
     /// Inside a group.
     pub fn redo(&mut self) -> Option<Changes> {
         let fresh = self.log.len();
-        let v = self.books.make_redo_kept(&mut self.log, self.me, None, Some(&mut self.lists))?;
+        let v = self.books.make_redo_kept(&mut self.log, self.me, None, Some(&mut self.lists), Some(&mut self.maps))?;
         let edits = self.catch_up_hinting(fresh, &v);
         Some(self.changes(fresh, edits, true))
     }
@@ -961,7 +961,7 @@ impl<M: Measure> Text<M> {
     /// Inside a group.
     pub fn undo_in(&mut self, scope: &str) -> Option<Changes> {
         let fresh = self.log.len();
-        let v = self.books.make_undo_kept(&mut self.log, self.me, Some(scope), Some(&mut self.lists))?;
+        let v = self.books.make_undo_kept(&mut self.log, self.me, Some(scope), Some(&mut self.lists), Some(&mut self.maps))?;
         let edits = self.catch_up_hinting(fresh, &v);
         Some(self.changes(fresh, edits, true))
     }
@@ -974,7 +974,7 @@ impl<M: Measure> Text<M> {
     /// Inside a group.
     pub fn redo_in(&mut self, scope: &str) -> Option<Changes> {
         let fresh = self.log.len();
-        let v = self.books.make_redo_kept(&mut self.log, self.me, Some(scope), Some(&mut self.lists))?;
+        let v = self.books.make_redo_kept(&mut self.log, self.me, Some(scope), Some(&mut self.lists), Some(&mut self.maps))?;
         let edits = self.catch_up_hinting(fresh, &v);
         Some(self.changes(fresh, edits, true))
     }
@@ -1711,7 +1711,7 @@ impl<M: Measure> Text<M> {
             markers: isolates::Markers::default(),
             texts: HashMap::new(),
             group_from: 0,
-            keys: keyed::Keys::default(),
+            maps: currens::MapState::default(),
             lists: currens::ListState::new(),
         };
         if let Some(snapshot) = loaded.snapshot {

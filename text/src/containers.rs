@@ -195,7 +195,6 @@ impl<M: Measure> Text<M> {
         for lv in fresh..self.log.len() {
             if let Some((map, key, value)) = self.log.view().write(lv) {
                 maps.entry(map).or_default().insert(key.to_string());
-                self.keys.write(&self.log, map, key, lv);
                 if let Some(Value::New(ContainerKind::Text)) = value {
                     self.texts.entry(lv).or_insert_with(Inner::new);
                 }
@@ -205,6 +204,7 @@ impl<M: Measure> Text<M> {
                 dirty.insert(t);
             }
         }
+        self.maps.catch_up(self.log.view());
         // The lists events changed, and those a node (#71) moved out of or
         // into, whichever list the events were in.
         let lists = self.lists.catch_up(self.log.view());
@@ -288,7 +288,7 @@ impl<M: Measure> Text<M> {
         self.write(|t| {
             Ok((
                 (),
-                t.log.add_set(map.0, t.me, t.books.version(), key, value),
+                t.maps.set(&mut t.log, map.0, t.me, key, value),
             ))
         })
         .map(|(_, c)| c)
@@ -301,10 +301,10 @@ impl<M: Measure> Text<M> {
     pub fn set_text(&mut self, map: MapId, key: &str) -> Result<(TextId, Changes), TextError> {
         self.check_map(map)?;
         self.write(|t| {
-            let v = t.log.add_set(
+            let v = t.maps.set(
+                &mut t.log,
                 map.0,
                 t.me,
-                t.books.version(),
                 key,
                 Value::New(ContainerKind::Text),
             );
@@ -317,10 +317,10 @@ impl<M: Measure> Text<M> {
     pub fn set_map(&mut self, map: MapId, key: &str) -> Result<(MapId, Changes), TextError> {
         self.check_map(map)?;
         self.write(|t| {
-            let v = t.log.add_set(
+            let v = t.maps.set(
+                &mut t.log,
                 map.0,
                 t.me,
-                t.books.version(),
                 key,
                 Value::New(ContainerKind::Map),
             );
@@ -333,7 +333,7 @@ impl<M: Measure> Text<M> {
     pub fn set_list(&mut self, map: MapId, key: &str) -> Result<(ListId, Changes), TextError> {
         self.check_map(map)?;
         self.write(|t| {
-            let v = t.log.add_set(map.0, t.me, t.books.version(), key, Value::New(ContainerKind::List));
+            let v = t.maps.set(&mut t.log, map.0, t.me, key, Value::New(ContainerKind::List));
             Ok((ListId(v[0]), v))
         })
     }
@@ -477,7 +477,7 @@ impl<M: Measure> Text<M> {
         if self.get(map, key).is_none() {
             return Ok(Changes::default());
         }
-        self.write(|t| Ok(((), t.log.add_remove(map.0, t.me, t.books.version(), key))))
+        self.write(|t| Ok(((), t.maps.remove(&mut t.log, map.0, t.me, key))))
             .map(|(_, c)| c)
     }
 
@@ -501,7 +501,7 @@ impl<M: Measure> Text<M> {
 
     /// What `key` in `map` holds, if anything.
     pub fn get(&self, map: MapId, key: &str) -> Option<Held> {
-        let by = self.keys.get(map.0, key)?.by;
+        let by = self.maps.get(map.0, key)?.by;
         Some(self.held(self.value_of(by)?, by))
     }
 
@@ -514,7 +514,7 @@ impl<M: Measure> Text<M> {
     /// at the same time that it beat: `None` if the key was never written.
     /// Every replica that has seen the same writes says the same.
     pub fn written(&self, map: MapId, key: &str) -> Option<Written> {
-        let e = self.keys.get(map.0, key)?;
+        let e = self.maps.get(map.0, key)?;
         let one = |lv: Lv| {
             let writer = self.log.agent_name(self.log.view().event(lv).agent).to_string();
             (writer, self.value_of(lv).map(|v| self.held(v, lv)))
@@ -537,10 +537,9 @@ impl<M: Measure> Text<M> {
 
     /// Every key `map` holds something under, in order, with what.
     pub fn entries(&self, map: MapId) -> Vec<(String, Held)> {
-        self.keys
-            .of(map.0)
-            .into_iter()
-            .filter_map(|e| Some((e.key.1.clone(), self.held(self.value_of(e.by)?, e.by))))
+        self.maps
+            .keys(map.0)
+            .filter_map(|(k, e)| Some((k.to_string(), self.held(self.value_of(e.by)?, e.by))))
             .collect()
     }
 

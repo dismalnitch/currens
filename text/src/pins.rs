@@ -85,7 +85,7 @@ impl<M: Measure> Text<M> {
             let node = v[0];
             let ends = [(ENDS[0], Value::Ref(first)), (ENDS[1], Value::Ref(last))];
             for (key, value) in fields.into_iter().chain(ends) {
-                v = t.log.add_set(Some(node), t.me, &v, key, value);
+                v = t.maps.set(&mut t.log, Some(node), t.me, key, value);
             }
             Ok((MapId(Some(node)), v))
         })
@@ -98,16 +98,8 @@ impl<M: Measure> Text<M> {
         let node = self.pin_node(pin)?;
         let (first, last) = self.span_ends(&span)?;
         self.write(|t| {
-            let v = t.log.add_set(
-                Some(node),
-                t.me,
-                t.books.version(),
-                ENDS[0],
-                Value::Ref(first),
-            );
-            let v = t
-                .log
-                .add_set(Some(node), t.me, &v, ENDS[1], Value::Ref(last));
+            t.maps.set(&mut t.log, Some(node), t.me, ENDS[0], Value::Ref(first));
+            let v = t.maps.set(&mut t.log, Some(node), t.me, ENDS[1], Value::Ref(last));
             Ok(((), v))
         })
         .map(|(_, c)| c)
@@ -173,7 +165,7 @@ impl<M: Measure> Text<M> {
             return None;
         }
         let end = |key| {
-            let by = self.keys.get(Some(node), key)?.by;
+            let by = self.maps.get(Some(node), key)?.by;
             match self.log.view().write(by)?.2? {
                 Value::Ref(item) => Some(*item),
                 _ => None,
