@@ -202,7 +202,8 @@ pub struct BadMessage;
 /// Why a file couldn't be opened.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpenError {
-    /// It doesn't start like a mamre file.
+    /// It doesn't start like a currens file (or a mamre one), or its
+    /// header is damaged.
     NotAFile,
     /// It's a format version this one can't read.
     Version(u8),
@@ -257,7 +258,7 @@ impl std::error::Error for BadMessage {}
 impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            OpenError::NotAFile => write!(f, "not a mamre file"),
+            OpenError::NotAFile => write!(f, "not a currens file"),
             OpenError::Version(v) => write!(f, "format version {v}, which this can't read"),
         }
     }

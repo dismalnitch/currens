@@ -1,4 +1,4 @@
-//! Shows a mamre file as JSON: `cargo run --example dump -- book.mamre`.
+//! Shows a currens file as JSON: `cargo run --example dump -- book.currens`.
 //! Items are read as text (`char`).
 
 fn main() {

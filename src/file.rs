@@ -2,9 +2,12 @@
 //! state to open it without replaying any.
 //!
 //! ```text
-//! file     = "MAMRE" 0x00, format version (byte, 2), records. Version 1
-//!            reads too: its texts take only some of the ops version 2's
-//!            do (currens#115), so a version 1 reader refuses version 2.
+//! file     = header, records
+//! header   = "CURRENS" 0x00, format version (byte, 3), CRC-32C of the
+//!            magic and version (4 bytes, LE). A mamre file reads too:
+//!            "MAMRE" 0x00, version 1, no checksum, the same records, its
+//!            texts taking only some of the ops a currens file's do
+//!            (currens#115). (Version 2 was never written.)
 //! record   = kind (byte), body length, body, CRC-32C of all before it (4 bytes, LE)
 //! kind     = 1 chunk:    events since the last save (see `encode.rs`)
 //!            2 snapshot: the state at a version, to open without replaying
@@ -28,7 +31,7 @@
 //! numbers them, and a snapshot refers to them by number. Loading reads the
 //! chunks in order, which numbers them the same.
 
-use crate::codec::{Codec, DecodeError, get_frame, get_usize, put_frame, put_usize};
+use crate::codec::{Codec, DecodeError, crc32c, get_frame, get_usize, put_frame, put_usize};
 
 use crate::accountant::Accountant;
 use crate::oplog::Log;
@@ -36,11 +39,12 @@ use crate::encode::dump_chunk;
 use crate::ext::{self, SnapshotExt};
 use crate::oplog::OpLog;
 
-const MAGIC: &[u8; 6] = b"MAMRE\0";
-const VERSION: u8 = 2;
-/// The version before every text took every text op (currens#115): it
-/// reads unchanged.
-const OLDER: u8 = 1;
+const MAGIC: &[u8; 8] = b"CURRENS\0";
+const VERSION: u8 = 3;
+/// The header of a file from before the rename and before every text took
+/// every text op (currens#115): its records read unchanged.
+const MAMRE: &[u8; 6] = b"MAMRE\0";
+const MAMRE_VERSION: u8 = 1;
 const CHUNK: u8 = 1;
 const SNAPSHOT: u8 = 2;
 
@@ -68,7 +72,8 @@ pub struct Loaded<T> {
 /// Why a file couldn't be loaded at all.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadError {
-    /// It doesn't start like a mamre file.
+    /// It doesn't start like a currens file (or a mamre one), or its
+    /// header is damaged.
     NotAFile,
     /// It's a format version this one can't read.
     Version(u8),
@@ -78,6 +83,8 @@ pub enum LoadError {
 pub fn create() -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     out.push(VERSION);
+    let crc = crc32c(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
     out
 }
 
@@ -133,11 +140,11 @@ fn record(out: &mut Vec<u8>, kind: u8, body: &[u8]) {
 
 /// Loads a file: its history, and its last snapshot.
 pub fn load<T: Clone + Codec>(bytes: &[u8]) -> Result<Loaded<T>, LoadError> {
-    header(bytes)?;
+    let (_, start) = header(bytes)?;
     let mut loaded = Loaded {
         log: OpLog::new(),
         snapshot: None,
-        good: MAGIC.len() + 1,
+        good: start,
         damaged: false,
     };
     while loaded.good < bytes.len() {
@@ -167,8 +174,7 @@ pub fn load<T: Clone + Codec>(bytes: &[u8]) -> Result<Loaded<T>, LoadError> {
 /// read elsewhere: it costs the size of the document, not its history
 /// (every record's checksum is still checked).
 pub fn last_document<T: Clone + Codec>(bytes: &[u8]) -> Result<Option<Vec<T>>, LoadError> {
-    header(bytes)?;
-    let mut at = MAGIC.len() + 1;
+    let (_, mut at) = header(bytes)?;
     let mut last: Option<&[u8]> = None;
     while at < bytes.len() {
         let mut input = &bytes[at..];
@@ -192,13 +198,25 @@ pub fn last_document<T: Clone + Codec>(bytes: &[u8]) -> Result<Option<Vec<T>>, L
     Ok(doc.ok())
 }
 
-/// Checks a file's magic and version, and returns the version.
-fn header(bytes: &[u8]) -> Result<u8, LoadError> {
-    if bytes.len() < MAGIC.len() + 1 || &bytes[..MAGIC.len()] != MAGIC {
+/// Checks a file's header: its version, and where its records start.
+fn header(bytes: &[u8]) -> Result<(u8, usize), LoadError> {
+    if bytes.starts_with(MAMRE) {
+        return match bytes.get(MAMRE.len()) {
+            Some(&MAMRE_VERSION) => Ok((MAMRE_VERSION, MAMRE.len() + 1)),
+            Some(&version) => Err(LoadError::Version(version)),
+            None => Err(LoadError::NotAFile),
+        };
+    }
+    let len = MAGIC.len() + 1 + 4;
+    if bytes.len() < len || &bytes[..MAGIC.len()] != MAGIC {
+        return Err(LoadError::NotAFile);
+    }
+    let crc = u32::from_le_bytes(bytes[len - 4..len].try_into().expect("four bytes"));
+    if crc32c(&bytes[..len - 4]) != crc {
         return Err(LoadError::NotAFile);
     }
     match bytes[MAGIC.len()] {
-        v @ (OLDER | VERSION) => Ok(v),
+        VERSION => Ok((VERSION, len)),
         version => Err(LoadError::Version(version)),
     }
 }
@@ -242,10 +260,9 @@ fn read_record<T: Clone + Codec>(
 /// ends loading, with a note saying so.
 pub fn dump<T: Clone + Codec + serde::Serialize>(bytes: &[u8]) -> Result<serde_json::Value, LoadError> {
     use serde_json::json;
-    let version = header(bytes)?;
+    let (version, mut at) = header(bytes)?;
     let mut log = OpLog::<T>::new();
     let mut records = Vec::new();
-    let mut at = MAGIC.len() + 1;
     while at < bytes.len() {
         let shown = (|| {
             let mut input = &bytes[at..];
@@ -332,6 +349,41 @@ mod tests {
         }
     }
 
+    /// A file from before the rename, "MAMRE" and version 1 with no
+    /// header checksum, opens: its records are a currens file's.
+    #[test]
+    fn a_mamre_file_reads() {
+        let mut log = OpLog::new();
+        let a = log.agent("alice");
+        let mut books = Accountant::new();
+        let v = log.add_insert(None, a, &[], 0, "hello".chars());
+        books.merge(log.view(), &v);
+        let mut file = create();
+        save(&mut file, log.view(), 0, "hello".chars(), &books);
+        let mut old = b"MAMRE\0\x01".to_vec();
+        old.extend_from_slice(&file[create().len()..]);
+        let loaded = load::<char>(&old).unwrap();
+        assert!(!loaded.damaged);
+        assert_eq!(loaded.log.len(), 5);
+        assert_eq!(loaded.snapshot.unwrap().doc.into_iter().collect::<String>(), "hello");
+        // Its version 2 was never written: refused.
+        old[6] = 2;
+        assert_eq!(load::<char>(&old).err(), Some(LoadError::Version(2)));
+    }
+
+    /// The header has a checksum of its own: a damaged version is no
+    /// file, not another version's.
+    #[test]
+    fn a_damaged_header_is_refused() {
+        for i in 0..create().len() {
+            for flip in [1u8, 3, 0x80] {
+                let mut file = create();
+                file[i] ^= flip;
+                assert!(load::<char>(&file).is_err(), "byte {i} flipped by {flip}");
+            }
+        }
+    }
+
     /// A saved file reads as JSON: its chunk's runs spelled out, its
     /// snapshot's document as text.
     #[test]
@@ -345,7 +397,7 @@ mod tests {
         let mut file = create();
         save(&mut file, log.view(), 0, "hllo".chars(), &books);
         let shown = dump::<char>(&file).unwrap();
-        assert_eq!(shown["version"], 2);
+        assert_eq!(shown["version"], 3);
         let records = shown["records"].as_array().unwrap();
         assert_eq!(records.len(), 2);
         assert_eq!(records[0]["record"], "chunk");
