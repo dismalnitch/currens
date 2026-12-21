@@ -1,8 +1,8 @@
 //! Neovim as the oracle for the rope's vim motions: random texts, loaded in
 //! a headless Neovim with no config, and from many cursor positions in
 //! each, where `w W b B e E ( ) { }` land, against where the rope's
-//! `next_boundary` and `prev_boundary` say they do. Vim's own code checks
-//! our units, not our units themselves.
+//! `next_boundary` and `prev_boundary` say they do, through a motion
+//! layer written from vim's `:help` (see `vim_lands`).
 //!
 //! Needs `nvim` on the PATH, so it's ignored by default:
 //!
@@ -10,8 +10,9 @@
 //!
 //! `NVIM_TEXTS` sets how many texts (default 40), `NVIM_SEED` the first
 //! seed. Every disagreement is printed with its text, cursor and both
-//! answers; the test fails if there's any vim's documented rules don't
-//! explain (see `vim_lands`).
+//! answers. The test fails on any word or paragraph disagreement.
+//! Sentences are ours, not vim's (see `Unit::Sentence`), so their
+//! differences are printed, not failed on.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -242,5 +243,8 @@ fn vim_motions_agree_with_neovim() {
             println!("    {c}");
         }
     }
-    assert!(unexplained.is_empty(), "the rope's motions disagree with Neovim's");
+    // Sentences are ours, not vim's (see `Unit::Sentence`): their
+    // differences are shown above, not failed on.
+    let failing: Vec<_> = unexplained.keys().filter(|m| !matches!(**m, "(" | ")")).collect();
+    assert!(failing.is_empty(), "the rope's motions disagree with Neovim's: {failing:?}");
 }

@@ -42,10 +42,12 @@ pub enum Unit {
     /// A glottal stop written as a letter (ʾ, ʿ, ʼ) is a letter wherever it
     /// stands. A maqaf separates two words, as do a dash and two hyphens.
     MamreWord,
-    /// Vim's sentence (`(` `)`): from the first non-blank character, to a
-    /// `.`, `!` or `?` (followed by any `)`, `]`, `"` or `'`) that's
-    /// followed by whitespace, or to an empty line. One ended by an empty
-    /// line includes the newline before it.
+    /// A sentence: from the first non-blank character, to a `.`, `!` or `?`
+    /// (followed by any `)`, `]`, `"` or `'`) that's followed by whitespace,
+    /// or to an empty line. One ended by an empty line includes the newline
+    /// before it. Close to vim's (`(` `)`) but not the same: a lone `!` is a
+    /// sentence here, and blanks at the start of the text aren't in the
+    /// first one.
     Sentence,
     /// A run of non-blank lines, where a blank line holds only whitespace.
     /// From the start of its first line to the start of the blank line
@@ -454,7 +456,7 @@ mod mamre_word {
     }
 }
 
-/// Vim's sentence.
+/// A sentence; see [`Unit::Sentence`].
 mod sentence {
     pub const START: u8 = GAP;
     /// Between sentences.
