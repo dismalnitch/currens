@@ -176,9 +176,9 @@ impl ListState {
             log.project_list(l, &mut kept.log);
             kept.books.merge(&kept.log, log.version());
             // The undeletes it hadn't taken in: all seen, at the latest.
-            let first = kept.log.runs.partition_point(|r| r.start + r.len() <= from);
-            for run in kept.log.runs[first..].iter().filter(|r| r.target.is_none()) {
-                if let RunOp::Undelete { target, len } = run.op {
+            let first = kept.log.graph.entries.partition_point(|e| e.end() <= from);
+            for run in (first..kept.log.ops.len()).map(|i| kept.log.run(i)).filter(|r| r.target.is_none()) {
+                if let RunOp::Undelete { target, len } = *run.op {
                     for k in 0..len {
                         let u = run.start + k;
                         if u >= from {

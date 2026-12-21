@@ -78,8 +78,8 @@ impl<T: Clone> OpLog<T> {
         books.merge(&own, version);
         let seen = self.closure(version);
         let mut alive: HashMap<Lv, Lv> = HashMap::new();
-        for run in own.runs.iter().filter(|r| r.target.is_none()) {
-            if let RunOp::Undelete { target, len } = run.op {
+        for run in own.runs_iter().filter(|r| r.target.is_none()) {
+            if let RunOp::Undelete { target, len } = *run.op {
                 for k in 0..len {
                     let u = run.start + k;
                     if seen[u] {

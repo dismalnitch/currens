@@ -317,7 +317,7 @@ impl<T: Clone + Codec> OpLog<T> {
         let agents = self.chunk_agents(&pieces, &spans);
         let mut containers = ContainerTable::default();
         for (r, _) in &pieces {
-            if let Some(c) = self.runs[*r].target {
+            if let Some(c) = self.run(*r).target {
                 containers.name(c);
             }
         }
@@ -358,7 +358,7 @@ impl<T: Clone + Codec> OpLog<T> {
         // Who each agent with events here writes for (#84), if known.
         let users = pieces
             .iter()
-            .map(|(r, _)| self.runs[*r].agent)
+            .map(|(r, _)| self.run(*r).agent)
             .filter_map(|a| {
                 let user = self.user(a)?;
                 Some((self.agent_name(a).to_string(), ext::AgentExt { user: user.to_string() }))
@@ -376,7 +376,7 @@ impl<T: Clone + Codec> OpLog<T> {
     fn chunk_steps(&self, pieces: &[Piece], agents: &AgentTable) -> BTreeMap<String, Vec<u64>> {
         let mut steps: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
         for (r, range) in pieces {
-            let run = &self.runs[*r];
+            let run = self.run(*r);
             let first = run.seq + (range.start - run.start) as u64;
             let last = first + range.len() as u64 - 1;
             let ends = &self.step_ends[run.agent.index()];
@@ -395,8 +395,8 @@ impl<T: Clone + Codec> OpLog<T> {
     fn pieces(&self, spans: &Spans) -> Vec<Piece> {
         let mut pieces = Vec::new();
         for span in &spans.spans {
-            let mut r = self.run_index(span.start);
-            while let Some(run) = self.runs.get(r)
+            let mut r = self.entry_index(span.start);
+            while let Some(run) = self.run_get(r)
                 && run.start < span.end
             {
                 let range = run.start.max(span.start)..run.end().min(span.end);
@@ -465,7 +465,7 @@ impl<T: Clone + Codec> OpLog<T> {
     fn chunk_agents(&self, pieces: &[Piece], spans: &Spans) -> AgentTable {
         let mut agents = AgentTable::default();
         for (r, range) in pieces {
-            let run = &self.runs[*r];
+            let run = self.run(*r);
             agents.name(run.agent);
             let mut outside = |lv: Lv| {
                 if spans.index(lv).is_none() {
@@ -478,7 +478,7 @@ impl<T: Clone + Codec> OpLog<T> {
             if let Some(c) = run.target {
                 outside(c);
             }
-            match run.op {
+            match *run.op {
                 RunOp::Undelete { target, .. } => {
                     for t in target + (range.start - run.start)..target + (range.end - run.start) {
                         outside(t);
@@ -517,7 +517,7 @@ impl<T: Clone + Codec> OpLog<T> {
 
     /// The parents of event `first`, the first of a piece of run `r`.
     fn piece_parents(&self, r: usize, first: Lv) -> Vec<Lv> {
-        let run = &self.runs[r];
+        let run = self.run(r);
         if first == run.start {
             run.parents.clone()
         } else {
@@ -645,7 +645,7 @@ impl<T: Clone + Codec> Writer<'_, T> {
     /// Writes one piece: agent, seq, parents, then the op. Mirrors
     /// [`get_run`].
     fn put_run(&self, out: &mut Vec<u8>, (r, range): &Piece, seqs: &mut Seqs) {
-        let run = &self.log.runs[*r];
+        let run = self.log.run(*r);
         let k = range.start - run.start;
         let first = self
             .spans
@@ -663,9 +663,9 @@ impl<T: Clone + Codec> Writer<'_, T> {
         }
         let target = run.target.map(|c| self.containers.index[&c]);
         if self.log.source(range.start).is_some() {
-            self.put_copy(out, &run.op, k, range.clone(), first, target);
+            self.put_copy(out, run.op, k, range.clone(), first, target);
         } else {
-            self.put_op(out, &run.op, k..k + range.len(), first, target);
+            self.put_op(out, run.op, k..k + range.len(), first, target);
         }
     }
 

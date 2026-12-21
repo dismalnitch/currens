@@ -45,11 +45,11 @@ impl<T: Clone> OpLog<T> {
     pub fn map_writes(&self, map: Option<Lv>, version: &[Lv]) -> BTreeMap<String, Written> {
         let seen = self.closure(version);
         let mut by_key: BTreeMap<&str, Vec<Lv>> = BTreeMap::new();
-        for run in &self.runs {
+        for run in self.runs_iter() {
             if run.target != map || !seen[run.start] {
                 continue;
             }
-            if let RunOp::Set { key, .. } | RunOp::Remove { key } = &run.op {
+            if let RunOp::Set { key, .. } | RunOp::Remove { key } = run.op {
                 by_key.entry(key).or_default().push(run.start);
             }
         }

@@ -22,10 +22,10 @@
 //! how a document's whole history stays small. Single events are rebuilt
 //! when asked for; nothing about their numbering changes.
 
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
-use crate::action::Action;
+use crate::graph::{Entry, Graph};
 use crate::value::{ContainerKind, Value};
 
 /// What an event does, without its details.
@@ -56,7 +56,7 @@ pub type Lv = usize;
 /// An agent, numbered in this log. Agents are named; names are what other
 /// logs know them by, and what concurrent inserts are ordered by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct AgentId(u32);
+pub struct AgentId(pub(crate) u32);
 
 impl AgentId {
     pub(crate) fn index(self) -> usize {
@@ -230,20 +230,37 @@ pub struct Event<T> {
     pub op: Op<T>,
 }
 
-/// One agent's consecutive events, each right after the last: the first
-/// has `parents`, every other has the one before it.
-#[derive(Clone, Debug)]
-pub(crate) struct Run<T> {
-    pub(crate) agent: AgentId,
-    pub(crate) seq: u64,
-    pub(crate) start: Lv,
-    pub(crate) parents: Vec<Lv>,
-    pub(crate) op: RunOp<T>,
-    /// The first event's Lamport time; each after it is one more.
-    pub(crate) lamport: u64,
+/// One run of events (#115): its entry in the graph, the container it
+/// edits, and what its events do.
+pub(crate) struct Run<'a, T> {
+    pub(crate) entry: &'a Entry,
     /// The container the run edits (#69): the event that made it. `None`
     /// is the root that suits the op: the root text, or the root map.
     pub(crate) target: Option<Lv>,
+    pub(crate) op: &'a RunOp<T>,
+}
+
+impl<T> Clone for Run<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Run<'_, T> {}
+
+impl<T> std::ops::Deref for Run<'_, T> {
+    type Target = Entry;
+    fn deref(&self) -> &Entry {
+        self.entry
+    }
+}
+
+/// What a run of events does, and the container it edits: kept beside
+/// its entry in the graph, one for one.
+#[derive(Clone, Debug)]
+pub(crate) struct OpRun<T> {
+    pub(crate) target: Option<Lv>,
+    pub(crate) op: RunOp<T>,
 }
 
 #[derive(Clone, Debug)]
@@ -275,9 +292,10 @@ pub(crate) enum RunOp<T> {
     Foreign { len: usize },
 }
 
-impl<T> Run<T> {
+impl<T> RunOp<T> {
+    /// How many events it is.
     pub(crate) fn len(&self) -> usize {
-        match &self.op {
+        match self {
             RunOp::Insert { items, .. } => items.len(),
             RunOp::Values { values, .. } => values.len(),
             RunOp::Delete { len, .. } | RunOp::Undelete { len, .. } => *len,
@@ -290,42 +308,15 @@ impl<T> Run<T> {
             RunOp::Foreign { len } => *len,
         }
     }
-
-    pub(crate) fn end(&self) -> Lv {
-        self.start + self.len()
-    }
 }
 
-/// Every event a replica knows, in a graph.
+/// Every event a replica knows: the causal [`Graph`], and beside each of
+/// its entries, what those events do.
 #[derive(Clone, Debug)]
 pub struct OpLog<T> {
-    pub(crate) agents: Vec<String>,
-    by_name: HashMap<String, AgentId>,
-    pub(crate) next_seq: Vec<u64>,
-    /// In local-version order, covering every event.
-    pub(crate) runs: Vec<Run<T>>,
-    /// Per agent, by the seq each stretch starts at: where in this log the
-    /// agent's events are, as `(first local version, how many)`.
-    pub(crate) spans: Vec<BTreeMap<u64, (Lv, usize)>>,
-    /// The events nothing else came after: the version of everything.
-    frontier: Vec<Lv>,
-    /// Per agent, the seqs where a step ends (#14): the events from just
-    /// after one end to the next are one step, undone as one. An agent's
-    /// events after its last end are an open step.
-    pub(crate) step_ends: Vec<BTreeSet<u64>>,
-    /// Per agent, the actions of its steps (#84), by the seq each ends at:
-    /// what the app says each was, set when the step is made, never
-    /// changed.
-    pub(crate) step_names: Vec<BTreeMap<u64, Action>>,
-    /// Per agent, the action its open step takes when it ends: this
-    /// replica's, never sent until then.
-    naming: Vec<Option<Action>>,
-    /// Per agent, the user it writes for (#84), once known: the first one
-    /// held, never changed.
-    pub(crate) users: Vec<Option<String>>,
-    /// Per agent, how deep in [`begin_group`](Self::begin_group)s it is
-    /// here: this replica's, never sent.
-    depth: Vec<u32>,
+    pub(crate) graph: Graph,
+    /// One for each of the graph's entries.
+    pub(crate) ops: Vec<OpRun<T>>,
     /// Where pasted characters came from (#36), in pieces: the paste's
     /// inserts `first..first + len` came from inserts `source..source +
     /// len`, which lie in one run. A paste is an insert in every other
@@ -335,20 +326,169 @@ pub struct OpLog<T> {
 
 impl<T> Default for OpLog<T> {
     fn default() -> Self {
-        OpLog {
-            agents: Vec::new(),
-            by_name: HashMap::new(),
-            next_seq: Vec::new(),
-            runs: Vec::new(),
-            spans: Vec::new(),
-            frontier: Vec::new(),
-            step_ends: Vec::new(),
-            step_names: Vec::new(),
-            naming: Vec::new(),
-            users: Vec::new(),
-            depth: Vec::new(),
-            lineage: BTreeMap::new(),
+        OpLog { graph: Graph::default(), ops: Vec::new(), lineage: BTreeMap::new() }
+    }
+}
+
+// The graph's own questions (versions, steps, agents), asked of the log.
+// While #115 splits the log, the log reads as its graph.
+impl<T> std::ops::Deref for OpLog<T> {
+    type Target = Graph;
+    fn deref(&self) -> &Graph {
+        &self.graph
+    }
+}
+
+impl<T> std::ops::DerefMut for OpLog<T> {
+    fn deref_mut(&mut self) -> &mut Graph {
+        &mut self.graph
+    }
+}
+
+impl<T> OpLog<T> {
+    /// Run `i`, as the graph numbers its entries.
+    pub(crate) fn run(&self, i: usize) -> Run<'_, T> {
+        let o = &self.ops[i];
+        Run { entry: &self.graph.entries[i], target: o.target, op: &o.op }
+    }
+
+    pub(crate) fn run_get(&self, i: usize) -> Option<Run<'_, T>> {
+        (i < self.ops.len()).then(|| self.run(i))
+    }
+
+    /// Every run, in order.
+    pub(crate) fn runs_iter(&self) -> impl Iterator<Item = Run<'_, T>> {
+        (0..self.ops.len()).map(|i| self.run(i))
+    }
+
+    /// What a merge of `to` into `from` must replay, and the base it can
+    /// start from: `(old, new, base)`, where `old` is replayed events
+    /// `from` already holds, `new` the ones it doesn't (both in order), and
+    /// `base` a version every replayed event includes whole, so replaying
+    /// never retreats anything in it.
+    ///
+    /// Walks back from both versions at once, latest event first, marking
+    /// which side reached each. Once everything left to visit was reached
+    /// by both, what's left is a candidate base: it's taken if every event
+    /// visited includes all of it, and otherwise the walk goes one step
+    /// further and tries again. So it costs what's happened since the two
+    /// versions met, not the whole history; unmerged branches elsewhere
+    /// don't count, and the base can be several events (two people's work,
+    /// merged). An undelete's delete is always replayed with it, so the item
+    /// it brings back is known to the walk.
+    pub(crate) fn conflict(
+        &self,
+        from: &[Lv],
+        to: &[Lv],
+    ) -> (Vec<Range<Lv>>, Vec<Range<Lv>>, Vec<Lv>) {
+        // From nothing: everything in `to` is new, and there's no base.
+        if from.is_empty() {
+            return (Vec::new(), self.closure_spans(to), Vec::new());
         }
+        const FROM: u8 = 1;
+        const TO: u8 = 2;
+        const BOTH: u8 = FROM | TO;
+        // What's left to visit, latest first, with which sides reached it:
+        // an event reached by both is queued once.
+        let mut queue: BTreeMap<Lv, u8> = BTreeMap::new();
+        // How many queued events one side alone has reached.
+        let mut one_sided = 0usize;
+        fn reach(queue: &mut BTreeMap<Lv, u8>, one_sided: &mut usize, lv: Lv, side: u8) {
+            let sides = queue.entry(lv).or_insert(0);
+            let was = *sides;
+            *sides |= side;
+            match (was, *sides) {
+                (0, BOTH) | (BOTH, _) => {}
+                (0, _) => *one_sided += 1,
+                (_, BOTH) => *one_sided -= 1,
+                _ => {}
+            }
+        }
+        for &lv in from {
+            reach(&mut queue, &mut one_sided, lv, FROM);
+        }
+        for &lv in to {
+            reach(&mut queue, &mut one_sided, lv, TO);
+        }
+        let mut visited: Vec<(Lv, u8)> = Vec::new();
+        // An undelete needs the delete it undoes replayed too, so the item
+        // it brings back is known: the base can't hold it. Events are
+        // visited latest first, and a delete comes before its undelete, so
+        // they're all replayed once the earliest one needed is visited.
+        let mut earliest_needed: Option<Lv> = None;
+        loop {
+            let undoes_replayed = match (earliest_needed, visited.last()) {
+                (Some(d), Some(&(last, _))) => last <= d,
+                _ => true,
+            };
+            if one_sided == 0 && undoes_replayed {
+                let base: Vec<Lv> = queue.keys().copied().collect();
+                let mut replayed: Vec<Lv> = visited.iter().map(|&(lv, _)| lv).collect();
+                replayed.sort_unstable();
+                if self.all_include(&replayed, &base) {
+                    let mut old = Vec::new();
+                    let mut new = Vec::new();
+                    for &(lv, side) in &visited {
+                        if side & FROM != 0 {
+                            old.push(lv);
+                        } else {
+                            new.push(lv);
+                        }
+                    }
+                    old.sort_unstable();
+                    new.sort_unstable();
+                    return (self.spans_of(&old), self.spans_of(&new), base);
+                }
+            }
+            let Some((lv, side)) = queue.pop_last() else {
+                unreachable!("an empty base is included by everything")
+            };
+            if side != BOTH {
+                one_sided -= 1;
+            }
+            visited.push((lv, side));
+            if let Some(d) = self.needs_replayed(lv) {
+                earliest_needed = Some(earliest_needed.map_or(d, |e| e.min(d)));
+            }
+            for p in self.parents(lv) {
+                reach(&mut queue, &mut one_sided, p, side);
+            }
+        }
+    }
+
+    pub(crate) fn run_of(&self, lv: Lv) -> Run<'_, T> {
+        self.run(self.graph.entry_index(lv))
+    }
+
+    /// Adds `op`'s events, editing `target`, to the graph and beside it:
+    /// carrying on the last run if they're its agent's next and do the
+    /// same thing one on, as `joins` says.
+    fn push_op(
+        &mut self,
+        target: Option<Lv>,
+        agent: AgentId,
+        seq: u64,
+        parents: Vec<Lv>,
+        op: RunOp<T>,
+        joins: impl FnOnce(&RunOp<T>, &RunOp<T>) -> bool,
+    ) -> Lv {
+        let len = op.len();
+        let extend = self.graph.continues(agent, seq, &parents)
+            && self.ops.last().is_some_and(|o| o.target == target && joins(&o.op, &op));
+        let lv = self.graph.add(agent, seq, parents, len, extend);
+        if extend {
+            let last = &mut self.ops.last_mut().expect("checked above").op;
+            match (last, op) {
+                (RunOp::Insert { items, .. }, RunOp::Insert { items: more, .. }) => items.extend(more),
+                (RunOp::Values { values, .. }, RunOp::Values { values: more, .. }) => values.extend(more),
+                (RunOp::Delete { len: l, .. }, RunOp::Delete { len, .. })
+                | (RunOp::Undelete { len: l, .. }, RunOp::Undelete { len, .. }) => *l += len,
+                _ => unreachable!("joins said they join"),
+            }
+        } else {
+            self.ops.push(OpRun { target, op });
+        }
+        lv
     }
 }
 
@@ -357,23 +497,6 @@ impl<T: Clone> OpLog<T> {
         Self::default()
     }
 
-    /// The agent with this name, added if new.
-    pub fn agent(&mut self, name: &str) -> AgentId {
-        if let Some(&id) = self.by_name.get(name) {
-            return id;
-        }
-        let id = AgentId(self.agents.len() as u32);
-        self.agents.push(name.to_string());
-        self.by_name.insert(name.to_string(), id);
-        self.next_seq.push(0);
-        self.spans.push(BTreeMap::new());
-        self.step_ends.push(BTreeSet::new());
-        self.step_names.push(BTreeMap::new());
-        self.naming.push(None);
-        self.users.push(None);
-        self.depth.push(0);
-        id
-    }
 
     /// Event `lv`, as the root text sees it: an event elsewhere (another
     /// container's, or the root map's) is [`Op::Elsewhere`].
@@ -393,7 +516,7 @@ impl<T: Clone> OpLog<T> {
     pub(crate) fn items(&self, first: Lv, len: usize) -> Option<&[T]> {
         let run = self.run_of(first);
         let k = first - run.start;
-        match &run.op {
+        match run.op {
             RunOp::Insert { items, .. } => items.get(k..k + len),
             _ => None,
         }
@@ -414,7 +537,7 @@ impl<T: Clone> OpLog<T> {
     pub(crate) fn op_raw(&self, lv: Lv) -> Op<T> {
         let run = self.run_of(lv);
         let k = lv - run.start;
-        match &run.op {
+        match run.op {
             RunOp::Insert { pos, items } => Op::Insert {
                 pos: pos + k,
                 item: items[k].clone(),
@@ -440,7 +563,7 @@ impl<T: Clone> OpLog<T> {
     /// the value set (`None`: removed). `None` if `lv` isn't a map's write.
     pub fn write(&self, lv: Lv) -> Option<(Option<Lv>, &str, Option<&Value>)> {
         let run = self.run_of(lv);
-        match &run.op {
+        match run.op {
             RunOp::Set { key, value } => Some((run.target, key, Some(value))),
             RunOp::Remove { key } => Some((run.target, key, None)),
             _ => None,
@@ -455,23 +578,15 @@ impl<T: Clone> OpLog<T> {
     /// it; never add to it: add to this log with the `_in` functions.
     pub fn container_log(&self, text: Lv) -> OpLog<T> {
         assert_eq!(self.container_kind(text), Some(ContainerKind::Text), "{text} isn't a text container");
-        let runs = self
-            .runs
+        let ops = self
+            .ops
             .iter()
-            .map(|run| {
-                let (target, op) = if run.target == Some(text) {
-                    (None, run.op.clone())
+            .zip(&self.graph.entries)
+            .map(|(o, e)| {
+                if o.target == Some(text) {
+                    OpRun { target: None, op: o.op.clone() }
                 } else {
-                    (Some(text), RunOp::Foreign { len: run.len() })
-                };
-                Run {
-                    agent: run.agent,
-                    seq: run.seq,
-                    start: run.start,
-                    parents: run.parents.clone(),
-                    op,
-                    lamport: run.lamport,
-                    target,
+                    OpRun { target: Some(text), op: RunOp::Foreign { len: e.len } }
                 }
             })
             .collect();
@@ -481,20 +596,7 @@ impl<T: Clone> OpLog<T> {
             .filter(|&(&first, _)| self.target(first) == Some(text))
             .map(|(&k, &v)| (k, v))
             .collect();
-        OpLog {
-            agents: self.agents.clone(),
-            by_name: self.by_name.clone(),
-            next_seq: self.next_seq.clone(),
-            runs,
-            spans: self.spans.clone(),
-            frontier: self.frontier.clone(),
-            step_ends: self.step_ends.clone(),
-            step_names: self.step_names.clone(),
-            naming: self.naming.clone(),
-            users: self.users.clone(),
-            depth: self.depth.clone(),
-            lineage,
-        }
+        OpLog { graph: self.graph.clone(), ops, lineage }
     }
 
     /// The kind of container event `lv` made (#69), if it made one: a map
@@ -506,7 +608,7 @@ impl<T: Clone> OpLog<T> {
             return None;
         }
         let run = self.run_of(lv);
-        match &run.op {
+        match run.op {
             RunOp::Set { value: Value::New(kind), .. } => Some(*kind),
             RunOp::Values { values, .. } if self.source(lv).is_none() => match values[lv - run.start] {
                 Value::New(kind) => Some(kind),
@@ -645,7 +747,7 @@ impl<T: Clone> OpLog<T> {
     /// The value list insert `lv` put in, if it's one.
     pub fn list_value(&self, lv: Lv) -> Option<&Value> {
         let run = self.run_of(lv);
-        match &run.op {
+        match run.op {
             RunOp::Values { values, .. } => Some(&values[lv - run.start]),
             _ => None,
         }
@@ -657,27 +759,14 @@ impl<T: Clone> OpLog<T> {
     /// and Lamport times.
     pub fn list_log(&self, list: Lv) -> OpLog<Value> {
         assert_eq!(self.container_kind(list), Some(ContainerKind::List), "{list} isn't a list");
-        let runs = self.runs.iter().map(|run| Self::list_run(list, run)).collect();
+        let ops = self.runs_iter().map(|run| Self::list_run(list, run)).collect();
         let lineage = self
             .lineage
             .iter()
             .filter(|&(&first, _)| self.target(first) == Some(list))
             .map(|(&k, &v)| (k, v))
             .collect();
-        OpLog {
-            agents: self.agents.clone(),
-            by_name: self.by_name.clone(),
-            next_seq: self.next_seq.clone(),
-            runs,
-            spans: self.spans.clone(),
-            frontier: self.frontier.clone(),
-            step_ends: self.step_ends.clone(),
-            step_names: self.step_names.clone(),
-            naming: self.naming.clone(),
-            users: self.users.clone(),
-            depth: self.depth.clone(),
-            lineage,
-        }
+        OpLog { graph: self.graph.clone(), ops, lineage }
     }
 
     /// Brings `into`, list `list`'s own log as [`list_log`](Self::list_log)
@@ -686,44 +775,22 @@ impl<T: Clone> OpLog<T> {
     /// reads is kept whole; the steps (#14, #84), which it doesn't, aren't
     /// copied.
     pub(crate) fn project_list(&self, list: Lv, into: &mut OpLog<Value>) {
-        let from = into.runs.len().saturating_sub(1);
-        into.runs.truncate(from);
-        let start = self.runs.get(from).map_or(self.len(), |r| r.start);
-        into.runs.extend(self.runs[from..].iter().map(|run| Self::list_run(list, run)));
-        into.spans.resize_with(self.spans.len(), Default::default);
-        for (a, spans) in self.spans.iter().enumerate() {
-            // The stretch each agent had going at `start`, and every after:
-            // an agent's events are numbered in the order of its seqs, so
-            // this looks back only over what's new.
-            let first = spans
-                .iter()
-                .rev()
-                .find(|(_, (lv, _))| *lv < start)
-                .map_or(0, |(&seq, _)| seq);
-            for (&seq, &span) in spans.range(first..) {
-                into.spans[a].insert(seq, span);
-            }
-        }
+        let from = into.ops.len().saturating_sub(1);
+        into.ops.truncate(from);
+        let start = self.graph.entries.get(from).map_or(self.len(), |e| e.start);
+        into.ops.extend((from..self.ops.len()).map(|i| Self::list_run(list, self.run(i))));
         for (&k, &v) in self.lineage.range(start..) {
             if self.target(k) == Some(list) {
                 into.lineage.insert(k, v);
             }
         }
-        into.agents.clone_from(&self.agents);
-        into.by_name.clone_from(&self.by_name);
-        into.next_seq.clone_from(&self.next_seq);
-        into.frontier.clone_from(&self.frontier);
-        into.naming.clone_from(&self.naming);
-        into.users.clone_from(&self.users);
-        into.depth.clone_from(&self.depth);
-        into.step_ends.resize_with(self.step_ends.len(), Default::default);
-        into.step_names.resize_with(self.step_names.len(), Default::default);
+        into.graph.catch_up(&self.graph, from);
     }
 
     /// Run `run` as list `list`'s own log has it.
-    fn list_run(list: Lv, run: &Run<T>) -> Run<Value> {
+    fn list_run(list: Lv, run: Run<'_, T>) -> OpRun<Value> {
         let own = |op: RunOp<Value>| (None, op);
-        let (target, op) = match &run.op {
+        let (target, op) = match run.op {
             _ if run.target != Some(list) => (Some(list), RunOp::Foreign { len: run.len() }),
             RunOp::Values { pos, values } => own(RunOp::Insert {
                 pos: *pos,
@@ -734,15 +801,7 @@ impl<T: Clone> OpLog<T> {
             &RunOp::Undo { target } => own(RunOp::Undo { target }),
             _ => unreachable!("a list holds value inserts, deletes and undeletes"),
         };
-        Run {
-            agent: run.agent,
-            seq: run.seq,
-            start: run.start,
-            parents: run.parents.clone(),
-            op,
-            lamport: run.lamport,
-            target,
-        }
+        OpRun { target, op }
     }
 
     fn add_write(&mut self, map: Option<Lv>, agent: AgentId, parents: &[Lv], op: RunOp<T>) -> Vec<Lv> {
@@ -926,7 +985,7 @@ impl<T: Clone> OpLog<T> {
 
     /// Events `range`, in pieces that each lie in one run: each piece's
     /// first event, its length, and its run.
-    pub(crate) fn run_pieces(&self, range: Range<Lv>) -> impl Iterator<Item = (Lv, usize, &Run<T>)> {
+    pub(crate) fn run_pieces(&self, range: Range<Lv>) -> impl Iterator<Item = (Lv, usize, Run<'_, T>)> {
         let mut lv = range.start;
         std::iter::from_fn(move || {
             (lv < range.end).then(|| {
@@ -1078,164 +1137,17 @@ impl<T: Clone> OpLog<T> {
         self.push(agent, seq, normalize(parents.to_vec()), op)
     }
 
-    /// Starts a group (#14): `agent`'s events from here to the matching
-    /// [`end_group`](Self::end_group) are one step, undone as one. Groups
-    /// nest; only the outermost counts. Anything `agent` did since its last
-    /// step ended is a step of its own, ended here.
-    pub fn begin_group(&mut self, agent: AgentId) {
-        let a = agent.index();
-        if self.depth[a] == 0 {
-            self.end_step(agent);
-        }
-        self.depth[a] += 1;
-    }
 
-    /// Ends a group [`begin_group`](Self::begin_group) started: at the
-    /// outermost, `agent`'s events since are one step. Groups never span
-    /// writers: each agent's are its own.
-    pub fn end_group(&mut self, agent: AgentId) {
-        let a = agent.index();
-        assert!(self.depth[a] > 0, "an end_group without a begin_group");
-        self.depth[a] -= 1;
-        if self.depth[a] == 0 {
-            self.end_step(agent);
-        }
-    }
 
-    /// Says what `agent`'s open step is (#84): the step its events from
-    /// its last step end on make, which takes the action when it ends (at
-    /// the end of a group, say). A step that ends with no events in it
-    /// takes none. Saying it again before it ends replaces it; once it's
-    /// ended, it never changes.
-    pub fn name_step(&mut self, agent: AgentId, action: Action) {
-        self.naming[agent.index()] = Some(action);
-    }
 
-    /// Every writer's whole steps (#84), in this log's order of their last
-    /// events: who made each, its seqs, and its action if it has one. What
-    /// a history view lists ("Zach: Add highlight").
-    pub fn step_history(&self) -> Vec<(AgentId, Range<u64>, Option<&Action>)> {
-        let mut out: Vec<(Lv, AgentId, Range<u64>, Option<&Action>)> = Vec::new();
-        for a in 0..self.agents.len() {
-            let agent = AgentId(a as u32);
-            for seqs in self.steps(agent) {
-                let last = self.find(agent, seqs.end - 1).expect("a step ends at an event");
-                let action = self.step_name(agent, seqs.end - 1);
-                out.push((last, agent, seqs, action));
-            }
-        }
-        out.sort_by_key(|&(last, ..)| last);
-        out.into_iter().map(|(_, a, s, n)| (a, s, n)).collect()
-    }
 
-    /// The action of `agent`'s step that ends at seq `end`, if it has one.
-    pub fn step_name(&self, agent: AgentId, end: u64) -> Option<&Action> {
-        self.step_names[agent.index()].get(&end)
-    }
 
-    /// Says `agent` writes for `user` (#84), if nothing's said so yet:
-    /// whether this is what's held now. The first one held stays, here
-    /// and wherever this log's events go.
-    pub fn set_user(&mut self, agent: AgentId, user: &str) -> bool {
-        let held = self.users[agent.index()].get_or_insert_with(|| user.to_string());
-        held == user
-    }
 
-    /// The user `agent` writes for, if known (#84).
-    pub fn user(&self, agent: AgentId) -> Option<&str> {
-        self.users[agent.index()].as_deref()
-    }
 
-    /// Whether `agent` is inside a group here.
-    pub fn in_group(&self, agent: AgentId) -> bool {
-        self.depth[agent.index()] > 0
-    }
 
-    /// Ends `agent`'s open step at its latest event, if it has one.
-    pub(crate) fn end_step(&mut self, agent: AgentId) {
-        let a = agent.index();
-        let Some(last) = self.next_seq[a].checked_sub(1) else {
-            return;
-        };
-        let name = self.naming[a].take();
-        if self.step_ends[a].last().is_none_or(|&e| e < last) {
-            self.step_ends[a].insert(last);
-            if let Some(name) = name {
-                self.step_names[a].insert(last, name);
-            }
-        }
-    }
 
-    /// `agent`'s whole steps, in order, as ranges of its seqs.
-    pub fn steps(&self, agent: AgentId) -> Vec<Range<u64>> {
-        let mut out = Vec::new();
-        let mut start = 0;
-        for &end in &self.step_ends[agent.index()] {
-            out.push(start..end + 1);
-            start = end + 1;
-        }
-        out
-    }
 
-    /// The events of `agent`'s seqs `seqs`, in order.
-    pub fn events_of(&self, agent: AgentId, seqs: Range<u64>) -> Vec<Lv> {
-        seqs.map(|s| self.find(agent, s).expect("an event this log has"))
-            .collect()
-    }
 
-    /// The history a step at a time (#14): the versions after each step,
-    /// in this log's order, each holding only whole steps. Where the
-    /// events of a step need part of another (it saw that one half done),
-    /// the timeline waits until that one is whole too. Open steps never
-    /// show.
-    pub fn timeline(&self) -> Vec<Vec<Lv>> {
-        let n = self.len();
-        // Where each event's step ends, if it has.
-        let mut ends_at: Vec<Option<Lv>> = vec![None; n];
-        for (a, ends) in self.step_ends.iter().enumerate() {
-            let agent = AgentId(a as u32);
-            let mut start = 0;
-            for &end in ends {
-                let end_lv = self.find(agent, end).expect("a step ends at an event");
-                for s in start..=end {
-                    ends_at[self.find(agent, s).expect("an event")] = Some(end_lv);
-                }
-                start = end + 1;
-            }
-        }
-        let mut by_end: BTreeMap<Lv, Vec<Lv>> = BTreeMap::new();
-        for (lv, e) in ends_at.iter().enumerate() {
-            if let Some(e) = e {
-                by_end.entry(*e).or_default().push(lv);
-            }
-        }
-        let mut children: Vec<Vec<Lv>> = vec![Vec::new(); n];
-        for lv in 0..n {
-            for p in self.parents(lv) {
-                children[p].push(lv);
-            }
-        }
-        let mut inside = vec![false; n];
-        // Parents of events inside that aren't.
-        let mut missing = 0usize;
-        let mut out: Vec<Vec<Lv>> = Vec::new();
-        for (_, step) in by_end {
-            for &x in &step {
-                inside[x] = true;
-                missing += self.parents(x).filter(|&p| !inside[p]).count();
-                missing -= children[x].iter().filter(|&&c| inside[c]).count();
-            }
-            if missing == 0 {
-                let version: Vec<Lv> = (0..n)
-                    .filter(|&x| inside[x] && !children[x].iter().any(|&c| inside[c]))
-                    .collect();
-                if out.last() != Some(&version) {
-                    out.push(version);
-                }
-            }
-        }
-        out
-    }
 
     /// Adds every event `other` knows and this log doesn't, in `other`'s
     /// order (so parents first). Returns how many were new.
@@ -1258,7 +1170,7 @@ impl<T: Clone> OpLog<T> {
             let target = run
                 .target
                 .map(|c| self.local(other, c).expect("a container arrives before its edits"));
-            let write = match &run.op {
+            let write = match run.op {
                 RunOp::Set { key, value } => Some(RunOp::Set {
                     key: key.clone(),
                     value: value.clone().map(|r| {
@@ -1433,70 +1345,24 @@ impl<T: Clone> OpLog<T> {
             }
             _ => {}
         }
-        let next = &mut self.next_seq[agent.0 as usize];
-        *next = (*next).max(seq + 1);
-        // A frontier entry is a parent of this event or still a frontier
-        // entry: it has nothing after it, so it can't be a deeper ancestor.
-        self.frontier.retain(|f| !parents.contains(f));
-        self.frontier.push(lv);
-        self.frontier.sort_unstable();
-
+        let op = match op {
+            Op::Insert { pos, item } => RunOp::Insert { pos, items: vec![item] },
+            Op::Delete { pos } => RunOp::Delete { pos, len: 1 },
+            Op::Undelete { target } => RunOp::Undelete { target, len: 1 },
+            Op::Move { pos, len, to } => RunOp::Move { pos, len, to },
+            Op::Mark { pos, level } => RunOp::Mark { pos, level },
+            Op::Undo { target } => RunOp::Undo { target },
+            Op::Aside(a) => RunOp::Aside(a),
+            Op::Elsewhere => panic!("an event elsewhere is added where it's made"),
+        };
         // Carry on the last run if this is its agent's next event, right
         // after it, doing the same thing one item on.
-        let extends = self.runs.last().is_some_and(|run| {
-            run.agent == agent
-                && run.target == target
-                && run.seq + run.len() as u64 == seq
-                && parents == [lv - 1]
-                && match (&run.op, &op) {
-                    (RunOp::Insert { pos: p, items }, Op::Insert { pos, .. }) => {
-                        *pos == p + items.len()
-                    }
-                    (RunOp::Delete { pos: p, .. }, Op::Delete { pos }) => pos == p,
-                    (RunOp::Undelete { target: t, len }, Op::Undelete { target }) => {
-                        *target == t + len
-                    }
-                    _ => false,
-                }
-        });
-        if extends {
-            let run = self.runs.last_mut().expect("checked above");
-            match (&mut run.op, op) {
-                (RunOp::Insert { items, .. }, Op::Insert { item, .. }) => items.push(item),
-                (RunOp::Delete { len, .. }, Op::Delete { .. })
-                | (RunOp::Undelete { len, .. }, Op::Undelete { .. }) => *len += 1,
-                _ => unreachable!("checked above"),
-            }
-            let span = self.spans[agent.0 as usize]
-                .get_mut(&run.seq)
-                .expect("a run's agent has a span for it");
-            span.1 += 1;
-        } else {
-            let lamport = self.lamport_after(&parents);
-            self.runs.push(Run {
-                agent,
-                seq,
-                start: lv,
-                parents,
-                lamport,
-                target,
-                op: match op {
-                    Op::Insert { pos, item } => RunOp::Insert {
-                        pos,
-                        items: vec![item],
-                    },
-                    Op::Delete { pos } => RunOp::Delete { pos, len: 1 },
-                    Op::Undelete { target } => RunOp::Undelete { target, len: 1 },
-                    Op::Move { pos, len, to } => RunOp::Move { pos, len, to },
-                    Op::Mark { pos, level } => RunOp::Mark { pos, level },
-                    Op::Undo { target } => RunOp::Undo { target },
-                    Op::Aside(a) => RunOp::Aside(a),
-                    Op::Elsewhere => panic!("an event elsewhere is added where it's made"),
-                },
-            });
-            self.spans[agent.0 as usize].insert(seq, (lv, 1));
-        }
-        lv
+        self.push_op(target, agent, seq, parents, op, |last, op| match (last, op) {
+            (RunOp::Insert { pos: p, items }, RunOp::Insert { pos, .. }) => *pos == p + items.len(),
+            (RunOp::Delete { pos: p, .. }, RunOp::Delete { pos, .. }) => pos == p,
+            (RunOp::Undelete { target: t, len }, RunOp::Undelete { target, .. }) => *target == t + len,
+            _ => false,
+        })
     }
 }
 
@@ -1513,66 +1379,16 @@ impl<T> OpLog<T> {
         parents: Vec<Lv>,
         op: RunOp<T>,
     ) -> Lv {
-        let lv = self.len();
-        let len = match &op {
-            RunOp::Insert { items, .. } => items.len(),
-            RunOp::Values { values, .. } => values.len(),
-            RunOp::Delete { len, .. } | RunOp::Foreign { len } => *len,
-            RunOp::Move { .. } | RunOp::Mark { .. } | RunOp::Set { .. } | RunOp::Remove { .. } => 1,
-            RunOp::Undelete { .. } | RunOp::Undo { .. } => {
-                unreachable!("undos go one at a time")
-            }
-            RunOp::Aside(_) => 1,
-        };
-        debug_assert!(len > 0 && parents.iter().all(|&p| p < lv));
-        debug_assert!(self.find(agent, seq).is_none(), "new events");
-        let next = &mut self.next_seq[agent.index()];
-        *next = (*next).max(seq + len as u64);
-        self.frontier.retain(|f| !parents.contains(f));
-        self.frontier.push(lv + len - 1);
-        self.frontier.sort_unstable();
-        let extends = self.runs.last().is_some_and(|run| {
-            run.agent == agent
-                && run.target == target
-                && run.seq + run.len() as u64 == seq
-                && parents == [lv - 1]
-                && match (&run.op, &op) {
-                    (RunOp::Insert { pos: p, items }, RunOp::Insert { pos, .. }) => {
-                        *pos == p + items.len()
-                    }
-                    (RunOp::Delete { pos: p, .. }, RunOp::Delete { pos, .. }) => pos == p,
-                    (RunOp::Values { pos: p, values }, RunOp::Values { pos, .. }) => *pos == p + values.len(),
-                    _ => false,
-                }
-        });
-        if extends {
-            let run = self.runs.last_mut().expect("checked above");
-            match (&mut run.op, op) {
-                (RunOp::Insert { items, .. }, RunOp::Insert { items: more, .. }) => {
-                    items.extend(more)
-                }
-                (RunOp::Delete { len: l, .. }, RunOp::Delete { .. }) => *l += len,
-                (RunOp::Values { values, .. }, RunOp::Values { values: more, .. }) => values.extend(more),
-                _ => unreachable!("checked above"),
-            }
-            let span = self.spans[agent.index()]
-                .get_mut(&run.seq)
-                .expect("a run's agent has a span for it");
-            span.1 += len;
-        } else {
-            let lamport = self.lamport_after(&parents);
-            self.runs.push(Run {
-                agent,
-                seq,
-                start: lv,
-                parents,
-                op,
-                lamport,
-                target,
-            });
-            self.spans[agent.index()].insert(seq, (lv, len));
-        }
-        lv
+        debug_assert!(
+            !matches!(op, RunOp::Undelete { .. } | RunOp::Undo { .. }),
+            "undos go one at a time"
+        );
+        self.push_op(target, agent, seq, parents, op, |last, op| match (last, op) {
+            (RunOp::Insert { pos: p, items }, RunOp::Insert { pos, .. }) => *pos == p + items.len(),
+            (RunOp::Delete { pos: p, .. }, RunOp::Delete { pos, .. }) => pos == p,
+            (RunOp::Values { pos: p, values }, RunOp::Values { pos, .. }) => *pos == p + values.len(),
+            _ => false,
+        })
     }
 
     /// Where pasted insert `lv` came from (#36): the insert it copies.
@@ -1618,7 +1434,7 @@ impl<T> OpLog<T> {
             && first + len == lv
             && from + len == source
             && source < first
-            && self.run_index(from) == self.run_index(source)
+            && self.entry_index(from) == self.entry_index(source)
         {
             self.lineage.insert(first, (from, len + 1));
             return;
@@ -1626,104 +1442,17 @@ impl<T> OpLog<T> {
         self.lineage.insert(lv, (source, 1));
     }
 
-    /// The agent with this name, if this log has one.
-    pub fn agent_by_name(&self, name: &str) -> Option<AgentId> {
-        self.by_name.get(name).copied()
-    }
 
-    pub fn agent_name(&self, agent: AgentId) -> &str {
-        &self.agents[agent.0 as usize]
-    }
 
-    /// How many events this log knows.
-    pub fn len(&self) -> usize {
-        self.runs.last().map_or(0, Run::end)
-    }
 
-    pub fn is_empty(&self) -> bool {
-        self.runs.is_empty()
-    }
 
-    /// How many runs the events are stored as.
-    pub fn runs(&self) -> usize {
-        self.runs.len()
-    }
 
-    /// The version holding every event this log knows.
-    pub fn version(&self) -> &[Lv] {
-        &self.frontier
-    }
 
-    pub(crate) fn run_of(&self, lv: Lv) -> &Run<T> {
-        &self.runs[self.run_index(lv)]
-    }
 
-    pub(crate) fn run_index(&self, lv: Lv) -> usize {
-        let i = self.runs.partition_point(|r| r.start <= lv) - 1;
-        debug_assert!(lv < self.runs[i].end(), "event {lv} isn't in the log");
-        i
-    }
 
-    /// Sorted events as spans, each inside one run.
-    pub(crate) fn spans_of(&self, events: &[Lv]) -> Vec<Range<Lv>> {
-        let mut spans: Vec<Range<Lv>> = Vec::new();
-        let mut end = 0;
-        for &lv in events {
-            match spans.last_mut() {
-                Some(span) if span.end == lv && lv < end => span.end += 1,
-                _ => {
-                    end = self.run_of(lv).end();
-                    spans.push(lv..lv + 1);
-                }
-            }
-        }
-        spans
-    }
 
-    /// Everything `version` includes, as spans, each inside one run. A run
-    /// is included up to some event, so this costs what the runs do, not
-    /// the events.
-    pub(crate) fn closure_spans(&self, version: &[Lv]) -> Vec<Range<Lv>> {
-        // How far into each run is included.
-        let mut upto = vec![0; self.runs.len()];
-        let mut stack: Vec<Lv> = version.to_vec();
-        while let Some(lv) = stack.pop() {
-            let r = self.run_index(lv);
-            let run = &self.runs[r];
-            let want = lv - run.start + 1;
-            if want <= upto[r] {
-                continue;
-            }
-            if upto[r] == 0 {
-                stack.extend(&run.parents);
-            }
-            upto[r] = want;
-        }
-        self.runs
-            .iter()
-            .zip(upto)
-            .filter(|&(_, n)| n > 0)
-            .map(|(run, n)| run.start..run.start + n)
-            .collect()
-    }
 
-    /// This log's number for the event `agent` numbered `seq`.
-    pub(crate) fn find(&self, agent: AgentId, seq: u64) -> Option<Lv> {
-        let (&first, &(lv, len)) = self.spans[agent.0 as usize].range(..=seq).next_back()?;
-        let k = (seq - first) as usize;
-        (k < len).then_some(lv + k)
-    }
 
-    /// Event `lv`'s parents.
-    pub(crate) fn parents(&self, lv: Lv) -> impl Iterator<Item = Lv> + '_ {
-        let run = self.run_of(lv);
-        let (first, previous) = if lv == run.start {
-            (&run.parents[..], None)
-        } else {
-            (&[][..], Some(lv - 1))
-        };
-        first.iter().copied().chain(previous)
-    }
 
     /// Whether event `lv` is an insert in the root text.
     pub(crate) fn is_insert(&self, lv: Lv) -> bool {
@@ -1762,7 +1491,7 @@ impl<T> OpLog<T> {
 
     /// What undo `lv` undoes: a move, or an undo of one.
     pub(crate) fn undone(&self, lv: Lv) -> Lv {
-        match self.run_of(lv).op {
+        match *self.run_of(lv).op {
             RunOp::Undo { target } => target,
             _ => panic!("event {lv} isn't an undo"),
         }
@@ -1795,281 +1524,15 @@ impl<T> OpLog<T> {
         }
     }
 
-    /// What a merge of `to` into `from` must replay, and the base it can
-    /// start from: `(old, new, base)`, where `old` is replayed events
-    /// `from` already holds, `new` the ones it doesn't (both in order), and
-    /// `base` a version every replayed event includes whole, so replaying
-    /// never retreats anything in it.
-    ///
-    /// Walks back from both versions at once, latest event first, marking
-    /// which side reached each. Once everything left to visit was reached
-    /// by both, what's left is a candidate base: it's taken if every event
-    /// visited includes all of it, and otherwise the walk goes one step
-    /// further and tries again. So it costs what's happened since the two
-    /// versions met, not the whole history; unmerged branches elsewhere
-    /// don't count, and the base can be several events (two people's work,
-    /// merged). An undelete's delete is always replayed with it, so the item
-    /// it brings back is known to the walk.
-    pub(crate) fn conflict(
-        &self,
-        from: &[Lv],
-        to: &[Lv],
-    ) -> (Vec<Range<Lv>>, Vec<Range<Lv>>, Vec<Lv>) {
-        // From nothing: everything in `to` is new, and there's no base.
-        if from.is_empty() {
-            return (Vec::new(), self.closure_spans(to), Vec::new());
-        }
-        const FROM: u8 = 1;
-        const TO: u8 = 2;
-        const BOTH: u8 = FROM | TO;
-        // What's left to visit, latest first, with which sides reached it:
-        // an event reached by both is queued once.
-        let mut queue: BTreeMap<Lv, u8> = BTreeMap::new();
-        // How many queued events one side alone has reached.
-        let mut one_sided = 0usize;
-        fn reach(queue: &mut BTreeMap<Lv, u8>, one_sided: &mut usize, lv: Lv, side: u8) {
-            let sides = queue.entry(lv).or_insert(0);
-            let was = *sides;
-            *sides |= side;
-            match (was, *sides) {
-                (0, BOTH) | (BOTH, _) => {}
-                (0, _) => *one_sided += 1,
-                (_, BOTH) => *one_sided -= 1,
-                _ => {}
-            }
-        }
-        for &lv in from {
-            reach(&mut queue, &mut one_sided, lv, FROM);
-        }
-        for &lv in to {
-            reach(&mut queue, &mut one_sided, lv, TO);
-        }
-        let mut visited: Vec<(Lv, u8)> = Vec::new();
-        // An undelete needs the delete it undoes replayed too, so the item
-        // it brings back is known: the base can't hold it. Events are
-        // visited latest first, and a delete comes before its undelete, so
-        // they're all replayed once the earliest one needed is visited.
-        let mut earliest_needed: Option<Lv> = None;
-        loop {
-            let undoes_replayed = match (earliest_needed, visited.last()) {
-                (Some(d), Some(&(last, _))) => last <= d,
-                _ => true,
-            };
-            if one_sided == 0 && undoes_replayed {
-                let base: Vec<Lv> = queue.keys().copied().collect();
-                let mut replayed: Vec<Lv> = visited.iter().map(|&(lv, _)| lv).collect();
-                replayed.sort_unstable();
-                if self.all_include(&replayed, &base) {
-                    let mut old = Vec::new();
-                    let mut new = Vec::new();
-                    for &(lv, side) in &visited {
-                        if side & FROM != 0 {
-                            old.push(lv);
-                        } else {
-                            new.push(lv);
-                        }
-                    }
-                    old.sort_unstable();
-                    new.sort_unstable();
-                    return (self.spans_of(&old), self.spans_of(&new), base);
-                }
-            }
-            let Some((lv, side)) = queue.pop_last() else {
-                unreachable!("an empty base is included by everything")
-            };
-            if side != BOTH {
-                one_sided -= 1;
-            }
-            visited.push((lv, side));
-            if let Some(d) = self.needs_replayed(lv) {
-                earliest_needed = Some(earliest_needed.map_or(d, |e| e.min(d)));
-            }
-            for p in self.parents(lv) {
-                reach(&mut queue, &mut one_sided, p, side);
-            }
-        }
-    }
 
-    /// Whether every event in `events` (in order, parents first) includes
-    /// every event in `base`. Each event's share of `base` is what its
-    /// parents include, so one pass in order settles it.
-    fn all_include(&self, events: &[Lv], base: &[Lv]) -> bool {
-        if base.is_empty() {
-            return true;
-        }
-        let words = base.len().div_ceil(64);
-        let full: Vec<u64> = (0..words)
-            .map(|w| {
-                let bits = (base.len() - w * 64).min(64);
-                if bits == 64 {
-                    u64::MAX
-                } else {
-                    (1 << bits) - 1
-                }
-            })
-            .collect();
-        let index: HashMap<Lv, usize> = base.iter().enumerate().map(|(i, &lv)| (lv, i)).collect();
-        let mut includes: HashMap<Lv, Vec<u64>> = HashMap::new();
-        for &lv in events {
-            let mut set = vec![0u64; words];
-            for p in self.parents(lv) {
-                // Every parent of a visited event was reached when it was
-                // visited: it's still queued, so in the base, or visited too.
-                if let Some(&i) = index.get(&p) {
-                    set[i / 64] |= 1 << (i % 64);
-                } else {
-                    for (s, t) in set.iter_mut().zip(&includes[&p]) {
-                        *s |= t;
-                    }
-                }
-            }
-            if set != full {
-                return false;
-            }
-            includes.insert(lv, set);
-        }
-        true
-    }
 
-    /// What's in `a` but not `b`, and in `b` but not `a`, latest first.
-    ///
-    /// Walks back from both at once, latest event first, marking which side
-    /// reached each, and stops once everything still to visit was reached
-    /// by both: so it costs what the two differ by, not the whole history.
-    pub(crate) fn diff(&self, a: &[Lv], b: &[Lv]) -> (Vec<Lv>, Vec<Lv>) {
-        const A: u8 = 1;
-        const B: u8 = 2;
-        let mut queue: BinaryHeap<(Lv, u8)> = a
-            .iter()
-            .map(|&lv| (lv, A))
-            .chain(b.iter().map(|&lv| (lv, B)))
-            .collect();
-        // How many queued entries one side alone reached.
-        let mut one_sided = queue.len();
-        let (mut only_a, mut only_b) = (Vec::new(), Vec::new());
-        while one_sided > 0 {
-            let (lv, mut side) = queue.pop().expect("one-sided entries are queued");
-            if side != A | B {
-                one_sided -= 1;
-            }
-            while let Some(&(next, more)) = queue.peek()
-                && next == lv
-            {
-                queue.pop();
-                if more != A | B {
-                    one_sided -= 1;
-                }
-                side |= more;
-            }
-            match side {
-                A => only_a.push(lv),
-                B => only_b.push(lv),
-                _ => {}
-            }
-            for p in self.parents(lv) {
-                if side != A | B {
-                    one_sided += 1;
-                }
-                queue.push((p, side));
-            }
-        }
-        (only_a, only_b)
-    }
 
-    /// Every event in `version` and before it, as a set by local version.
-    pub(crate) fn closure(&self, version: &[Lv]) -> Vec<bool> {
-        let mut seen = vec![false; self.len()];
-        let mut stack: Vec<Lv> = version.to_vec();
-        while let Some(lv) = stack.pop() {
-            // Down its run, each event the only parent of the next, to the
-            // start or to what's already seen.
-            let run = self.run_of(lv);
-            let mut x = lv;
-            while !seen[x] {
-                seen[x] = true;
-                if x == run.start {
-                    stack.extend(&run.parents);
-                    break;
-                }
-                x -= 1;
-            }
-        }
-        seen
-    }
 
-    /// Event `lv`'s Lamport time: one more than its latest parent's. What
-    /// decides which moves are active (see `reference.rs`): a time every
-    /// replica gives an event alike. Kept as events are added.
-    pub(crate) fn lamport(&self, lv: Lv) -> u64 {
-        let run = self.run_of(lv);
-        run.lamport + (lv - run.start) as u64
-    }
 
-    /// The Lamport time of an event after `parents`.
-    fn lamport_after(&self, parents: &[Lv]) -> u64 {
-        parents.iter().map(|&p| self.lamport(p)).max().unwrap_or(0) + 1
-    }
 
-    /// Whether `version` includes event `lv`.
-    pub fn contains(&self, version: &[Lv], lv: Lv) -> bool {
-        self.closure(version)[lv]
-    }
 
-    /// Both versions together, as a frontier: only entries no other entry
-    /// already includes.
-    pub fn union(&self, a: &[Lv], b: &[Lv]) -> Vec<Lv> {
-        let all = normalize(a.iter().chain(b).copied().collect());
-        if all.len() < 2 {
-            return all;
-        }
-        // An entry another includes is before that one: in what all the
-        // entries' parents include, as nothing includes itself. One walk
-        // back from all the parents at once finds them, latest first, a run
-        // at a time; as events come after their parents, it stops below the
-        // earliest entry.
-        let mut dropped = vec![false; all.len()];
-        let mut next: BinaryHeap<Lv> = all.iter().flat_map(|&lv| self.parents(lv)).collect();
-        let mut seen: HashSet<Lv> = HashSet::new();
-        while let Some(x) = next.pop() {
-            if x < all[0] {
-                break;
-            }
-            // Latest first, so the first time a run is reached is from
-            // its latest event reached at all.
-            let run = self.run_of(x);
-            if !seen.insert(run.start) {
-                continue;
-            }
-            let (i, j) = (
-                all.partition_point(|&e| e < run.start),
-                all.partition_point(|&e| e <= x),
-            );
-            dropped[i..j].fill(true);
-            next.extend(&run.parents);
-        }
-        all.into_iter()
-            .zip(dropped)
-            .filter_map(|(lv, gone)| (!gone).then_some(lv))
-            .collect()
-    }
 
-    /// How an event's inserts are ordered against concurrent ones at the
-    /// same place: by agent name, then sequence number.
-    /// When event `lv` was made, comparably on every replica that has it:
-    /// its Lamport time, then its writer's name and seq, the order
-    /// concurrent writes are decided by. Later events have larger stamps;
-    /// concurrent ones, some order every replica agrees on.
-    pub fn stamp(&self, lv: Lv) -> (u64, (&str, u64)) {
-        (self.lamport(lv), self.order_key(lv))
-    }
 
-    pub(crate) fn order_key(&self, lv: Lv) -> (&str, u64) {
-        let run = self.run_of(lv);
-        (
-            &self.agents[run.agent.0 as usize],
-            run.seq + (lv - run.start) as u64,
-        )
-    }
 }
 
 pub(crate) fn normalize(mut version: Vec<Lv>) -> Vec<Lv> {

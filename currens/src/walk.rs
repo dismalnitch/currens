@@ -892,16 +892,14 @@ impl<T: Clone> OpLog<T> {
 
     /// Whether any event is a mark.
     fn has_marks(&self) -> bool {
-        self.runs
-            .iter()
+        self.runs_iter()
             .any(|run| matches!(run.op, crate::oplog::RunOp::Mark { .. }))
     }
 
     /// Whether any event is a move: if not, the walk needn't know about
     /// blocks at all.
     fn has_moves(&self) -> bool {
-        self.runs
-            .iter()
+        self.runs_iter()
             .any(|run| matches!(run.op, crate::oplog::RunOp::Move { .. }))
     }
 
@@ -909,8 +907,7 @@ impl<T: Clone> OpLog<T> {
     /// from nothing (#61, see `walk_moves`).
     fn range_moves_in(&self, from: &[Lv], to: &[Lv]) -> bool {
         let moves: Vec<Lv> = self
-            .runs
-            .iter()
+            .runs_iter()
             .filter(|run| matches!(run.op, crate::oplog::RunOp::Move { .. }))
             .map(|run| run.start)
             .collect();

@@ -40,8 +40,7 @@ impl<T: Clone> OpLog<T> {
     /// Every list in the document at `version`, in the order made.
     pub(crate) fn lists(&self, version: &[Lv]) -> Vec<Lv> {
         let seen = self.closure(version);
-        self.runs
-            .iter()
+        self.runs_iter()
             .filter(|r| {
                 matches!(
                     r.op,
