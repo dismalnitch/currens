@@ -25,8 +25,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 
 use crate::anchors::Anchors;
+use crate::oplog::Log;
 use crate::ids::Identities;
-use crate::oplog::{Copied, Lv, OpLog};
+use crate::oplog::{Copied, Lv};
 
 /// Where a watched item is, following moves.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -250,7 +251,7 @@ impl Moves {
     /// Nothing's watched for its own sake after a load, and nothing's
     /// pinned until the books pin ranges' and comments' ends, and the
     /// characters maps refer to (#6), again.
-    pub(crate) fn rebuild<T: Clone>(&mut self, log: &OpLog<T>, version: &[Lv]) {
+    pub(crate) fn rebuild<T: Clone>(&mut self, log: Log<'_, T>, version: &[Lv]) {
         *self = Moves::default();
         let holds = log.closure(version);
         for run in log.copied(0..log.len()) {

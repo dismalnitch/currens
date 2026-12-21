@@ -11,7 +11,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::oplog::{Lv, OpLog, RunOp};
+use crate::oplog::{Lv, RunOp};
+use crate::oplog::Log;
 use crate::value::{ContainerKind, Value};
 
 /// A key's winning write in a version, and the writes it beat that it
@@ -30,7 +31,7 @@ pub struct Written {
 impl Written {
     /// The container the key holds, if it holds one: made by the winning
     /// write, or named by a reference (as an undo puts one back).
-    pub fn container<T: Clone>(&self, log: &OpLog<T>) -> Option<(Lv, ContainerKind)> {
+    pub fn container<T: Clone>(&self, log: Log<'_, T>) -> Option<(Lv, ContainerKind)> {
         match self.value {
             Some(Value::New(kind)) => Some((self.by, kind)),
             Some(Value::Ref(r)) => log.container_kind(r).map(|kind| (r, kind)),
@@ -39,7 +40,7 @@ impl Written {
     }
 }
 
-impl<T: Clone> OpLog<T> {
+impl<'a, T: Clone> Log<'a, T> {
     /// Every key map `map` (`None`: the root map) has had a write to by
     /// `version`, with its winning write: removed keys too.
     pub fn map_writes(&self, map: Option<Lv>, version: &[Lv]) -> BTreeMap<String, Written> {
@@ -101,6 +102,6 @@ impl<T: Clone> OpLog<T> {
 
     /// Text container `text`'s items at `version` (#69).
     pub fn text_in(&self, text: Lv, version: &[Lv]) -> Vec<T> {
-        self.container_log(text).checkout(version)
+        self.container_log(text).view().checkout(version)
     }
 }

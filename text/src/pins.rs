@@ -169,12 +169,12 @@ impl<M: Measure> Text<M> {
 
     /// Node `node`'s first and last characters, if it's a pinned thing.
     fn ends_of(&self, node: Lv) -> Option<(Lv, Lv)> {
-        if !self.log.is_node(node) {
+        if !self.log.view().is_node(node) {
             return None;
         }
         let end = |key| {
             let by = self.keys.get(Some(node), key)?.by;
-            match self.log.write(by)?.2? {
+            match self.log.view().write(by)?.2? {
                 Value::Ref(item) => Some(*item),
                 _ => None,
             }

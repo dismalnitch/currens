@@ -37,7 +37,7 @@ fn frac(len: usize, f: u16) -> usize {
 }
 
 fn text(log: &OpLog<char>, version: &[Lv]) -> String {
-    log.checkout(version).into_iter().collect()
+    log.view().checkout(version).into_iter().collect()
 }
 
 fn run(acts: &[Act]) -> Result<(), String> {
@@ -61,7 +61,7 @@ fn run(acts: &[Act]) -> Result<(), String> {
                 if t.is_empty() {
                     continue;
                 }
-                let len = ours.checkout(&versions[*a]).len();
+                let len = ours.view().checkout(&versions[*a]).len();
                 let pos = frac(len, *at);
                 let v = ours.add_insert(agents[*a], &versions[*a], pos, t.chars());
                 docs[*a].splice(pos..pos, t.chars());
@@ -72,7 +72,7 @@ fn run(acts: &[Act]) -> Result<(), String> {
                 versions[*a] = v;
             }
             Act::Delete { a, from, to } => {
-                let len = ours.checkout(&versions[*a]).len();
+                let len = ours.view().checkout(&versions[*a]).len();
                 let (x, y) = (frac(len, *from), frac(len, *to));
                 let range = x.min(y)..x.max(y);
                 if range.is_empty() {
@@ -88,11 +88,11 @@ fn run(acts: &[Act]) -> Result<(), String> {
             }
             Act::Merge { a, from } => {
                 let merged = ours.union(&versions[*a], &versions[*from]);
-                for change in ours.changes(&versions[*a], &merged) {
+                for change in ours.view().changes(&versions[*a], &merged) {
                     change.apply(&mut docs[*a]);
                 }
                 versions[*a] = merged;
-                let fresh = ours.checkout(&versions[*a]);
+                let fresh = ours.view().checkout(&versions[*a]);
                 if docs[*a] != fresh {
                     return Err(format!(
                         "agent {a}'s merged document {:?} isn't a fresh checkout {:?}",

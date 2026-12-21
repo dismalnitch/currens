@@ -45,7 +45,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::blocks::{Block, Blocks, Edges};
-use crate::oplog::{Lv, Op, OpLog};
+use crate::oplog::Log;
+use crate::oplog::{Lv, Op};
 use crate::order::{Placed, place};
 use crate::walk::tie_break;
 
@@ -94,7 +95,7 @@ struct Move {
 }
 
 /// The document at `version`, the slow way.
-pub fn checkout<T: Clone>(log: &OpLog<T>, version: &[Lv]) -> Vec<T> {
+pub fn checkout<T: Clone>(log: Log<'_, T>, version: &[Lv]) -> Vec<T> {
     let at = log.closure(version);
     let state = replay(log);
     let view = state.view(&at);
@@ -111,13 +112,13 @@ pub fn checkout<T: Clone>(log: &OpLog<T>, version: &[Lv]) -> Vec<T> {
 /// Which insert each item visible at `version` came from, in order: the
 /// identities a replica's [`Identities`](crate::Identities) must hold.
 #[doc(hidden)]
-pub fn identities<T: Clone>(log: &OpLog<T>, version: &[Lv]) -> Vec<Lv> {
+pub fn identities<T: Clone>(log: Log<'_, T>, version: &[Lv]) -> Vec<Lv> {
     visible_ids(log, &log.closure(version))
 }
 
 /// Which insert each item visible at `at` (a version, as a set) came
 /// from, in order: their identities.
-pub(crate) fn visible_ids<T: Clone>(log: &OpLog<T>, at: &[bool]) -> Vec<Lv> {
+pub(crate) fn visible_ids<T: Clone>(log: Log<'_, T>, at: &[bool]) -> Vec<Lv> {
     let state = replay(log);
     let view = state.view(at);
     view.entries
@@ -130,7 +131,7 @@ pub(crate) fn visible_ids<T: Clone>(log: &OpLog<T>, at: &[bool]) -> Vec<Lv> {
 /// Each item in `version` whose level isn't 0 there, deleted or not, and
 /// its level: what an outline must hold.
 #[doc(hidden)]
-pub fn levels<T: Clone>(log: &OpLog<T>, version: &[Lv]) -> std::collections::BTreeMap<Lv, u8> {
+pub fn levels<T: Clone>(log: Log<'_, T>, version: &[Lv]) -> std::collections::BTreeMap<Lv, u8> {
     let at = log.closure(version);
     let state = replay(log);
     let key = |lv: Lv| (state.lamport[lv], log.order_key(lv));
@@ -157,7 +158,7 @@ pub fn levels<T: Clone>(log: &OpLog<T>, version: &[Lv]) -> std::collections::BTr
 /// And whether each has hidden edges (see `blocks.rs`): its first record
 /// isn't where its first visible element starts, or its last isn't where
 /// its last ends. They come outermost first.
-pub(crate) fn blocks<T: Clone>(log: &OpLog<T>, at: &[bool]) -> Blocks {
+pub(crate) fn blocks<T: Clone>(log: Log<'_, T>, at: &[bool]) -> Blocks {
     let state = replay(log);
     let view = state.view(at);
     let visible: Vec<&Entry> = view.entries.iter().filter(|e| e.visible).collect();
@@ -188,7 +189,7 @@ pub(crate) fn blocks<T: Clone>(log: &OpLog<T>, at: &[bool]) -> Blocks {
 /// first, and of the same span, the outer first.
 #[doc(hidden)]
 pub fn moved_blocks<T: Clone>(
-    log: &OpLog<T>,
+    log: Log<'_, T>,
     version: &[Lv],
 ) -> Vec<(Lv, Range<usize>, bool, bool)> {
     blocks(log, &log.closure(version))
@@ -201,7 +202,7 @@ pub fn moved_blocks<T: Clone>(
 /// The moves that do nothing, ever: of nothing, to where they are, or of
 /// a range that isn't whole elements of one frame at their version.
 #[doc(hidden)]
-pub fn inert<T: Clone>(log: &OpLog<T>) -> Vec<Lv> {
+pub fn inert<T: Clone>(log: Log<'_, T>) -> Vec<Lv> {
     let state = replay(log);
     (0..log.len())
         .filter(|&lv| matches!(log.event(lv).op, Op::Move { .. }))
@@ -211,7 +212,7 @@ pub fn inert<T: Clone>(log: &OpLog<T>) -> Vec<Lv> {
 
 /// Every record, in home order, and what drawing them needs.
 struct State<'a, T> {
-    log: &'a OpLog<T>,
+    log: Log<'a, T>,
     list: Vec<Rec<T>>,
     /// Each delete's undeletes.
     undone_by: HashMap<Lv, Vec<Lv>>,
@@ -467,7 +468,7 @@ impl<T: Clone> State<'_, T> {
     }
 }
 
-fn replay<T: Clone>(log: &OpLog<T>) -> State<'_, T> {
+fn replay<T: Clone>(log: Log<'_, T>) -> State<'_, T> {
     let mut state = State {
         log,
         list: Vec::new(),

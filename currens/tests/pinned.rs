@@ -26,7 +26,7 @@ impl Writer {
     }
 
     fn merge(&mut self, log: &OpLog<char>, to: &[Lv]) {
-        let changes = self.books.merge(log, to);
+        let changes = self.books.merge(log.view(), to);
         self.apply(changes);
     }
 
@@ -142,7 +142,7 @@ fn they_follow_after_a_load() {
     let (mut log, mut w, c, r) = three();
     w.move_items(&mut log, 4..8, 13);
     let mut file = currens::file::create();
-    currens::file::save(&mut file, &log, 0, w.doc.clone(), &w.books);
+    currens::file::save(&mut file, log.view(), 0, w.doc.clone(), &w.books);
     let loaded = currens::file::load::<char>(&file).unwrap();
     let snapshot = loaded.snapshot.expect("a snapshot");
     let mut again = Writer {
@@ -212,7 +212,7 @@ fn a_merge_says_what_its_moves_touched() {
     let mut other = Writer::new(&mut log, "other");
     other.merge(&log, w.books.version());
     w.move_items(&mut log, 4..8, 13);
-    let (changes, got) = other.books.merge_noting_pins(&log, w.books.version());
+    let (changes, got) = other.books.merge_noting_pins(log.view(), w.books.version());
     other.apply(changes);
     assert_eq!(other.text(), "one threetwo ");
     assert_eq!(
@@ -223,16 +223,16 @@ fn a_merge_says_what_its_moves_touched() {
     // "three".
     let back = [touched(Pin::Comment(c), Touch::Inside), touched(Pin::Range(r), Touch::Edge)];
     let v = w.books.make_undo(&mut log, w.me).unwrap();
-    let (changes, got) = w.books.merge_noting_pins(&log, &v);
+    let (changes, got) = w.books.merge_noting_pins(log.view(), &v);
     w.apply(changes);
     assert_eq!(w.text(), "one two three");
     assert_eq!(got, back);
-    let (changes, got) = other.books.merge_noting_pins(&log, w.books.version());
+    let (changes, got) = other.books.merge_noting_pins(log.view(), w.books.version());
     other.apply(changes);
     assert_eq!(got, back, "and over there");
     // And redone.
     let v = w.books.make_redo(&mut log, w.me).unwrap();
-    let (changes, got) = w.books.merge_noting_pins(&log, &v);
+    let (changes, got) = w.books.merge_noting_pins(log.view(), &v);
     w.apply(changes);
     assert_eq!(w.text(), "one threetwo ");
     assert_eq!(got, [touched(Pin::Comment(c), Touch::Inside), touched(Pin::Range(r), Touch::Edge)]);
@@ -247,7 +247,7 @@ fn edits_that_arent_moves_touch_nothing() {
         log.add_delete(w.me, w.books.version(), 0..2),
         log.add_paste(w.me, w.books.version(), 0, &[4, 5, 6]),
     ] {
-        let (changes, got) = w.books.merge_noting_pins(&log, &v);
+        let (changes, got) = w.books.merge_noting_pins(log.view(), &v);
         w.apply(changes);
         assert_eq!(got, []);
     }
@@ -302,13 +302,13 @@ fn repinned() -> (OpLog<char>, Writer, Lv) {
 fn a_repin_round_trips_in_a_chunk() {
     let (log, _, _) = repinned();
     let mut bytes = Vec::new();
-    log.encode_chunk(0..log.len(), &mut bytes);
+    log.view().encode_chunk(0..log.len(), &mut bytes);
     let json = String::from_utf8_lossy(&bytes).into_owned();
     assert!(json.contains(r#"{"repin":{"link":{"agent":"w","seq":13}"#), "{json}");
     let mut back = OpLog::<char>::new();
     assert_eq!(back.decode_chunk(&bytes), Ok(log.len()));
     let last = log.len() - 1;
-    assert_eq!(back.event(last).op, log.event(last).op);
+    assert_eq!(back.view().event(last).op, log.view().event(last).op);
     // A re-pin of something that isn't a comment or range is refused (#9):
     // event 12 is an insert.
     let bad = json.replacen(r#""link":{"agent":"w","seq":13}"#, r#""link":{"agent":"w","seq":12}"#, 1);
@@ -327,7 +327,7 @@ fn a_repin_round_trips_in_a_chunk() {
 fn a_repin_survives_a_load() {
     let (log, w, c) = repinned();
     let mut file = currens::file::create();
-    currens::file::save(&mut file, &log, 0, w.doc.clone(), &w.books);
+    currens::file::save(&mut file, log.view(), 0, w.doc.clone(), &w.books);
     let loaded = currens::file::load::<char>(&file).unwrap();
     let snapshot = loaded.snapshot.expect("a snapshot");
     let mut again = Writer {

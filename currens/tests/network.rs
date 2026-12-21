@@ -86,11 +86,11 @@ impl Peer {
 /// Each pasted event and its source, named by agent and seq (#36).
 fn lineage(log: &OpLog<char>) -> std::collections::BTreeSet<((String, u64), (String, u64))> {
     let name = |lv: Lv| {
-        let e = log.event(lv);
+        let e = log.view().event(lv);
         (log.agent_name(e.agent).to_string(), e.seq)
     };
     (0..log.len())
-        .filter_map(|lv| log.source(lv).map(|s| (name(lv), name(s))))
+        .filter_map(|lv| log.view().source(lv).map(|s| (name(lv), name(s))))
         .collect()
 }
 
@@ -101,14 +101,14 @@ fn frac(len: usize, f: u16) -> usize {
 /// Brings a peer's document up to everything its log has.
 fn catch_up(peer: &mut Peer, from: &[Lv]) {
     let to = peer.version();
-    for change in peer.log.changes_with(from, &to, &mut peer.ids) {
+    for change in peer.log.view().changes_with(from, &to, &mut peer.ids) {
         change.apply(&mut peer.doc);
     }
 }
 
 fn verify(peer: &Peer) -> Result<(), String> {
     let v = peer.version();
-    let want = reference::checkout(&peer.log, &v);
+    let want = reference::checkout(peer.log.view(), &v);
     if peer.doc != want {
         return Err(format!(
             "{}: doc {:?}, reference {want:?}",
@@ -116,7 +116,7 @@ fn verify(peer: &Peer) -> Result<(), String> {
         ));
     }
     let ids: Vec<Lv> = (0..peer.ids.len()).map(|k| peer.ids.item(k)).collect();
-    if ids != reference::identities(&peer.log, &v) {
+    if ids != reference::identities(peer.log.view(), &v) {
         return Err(format!("{}: identities differ", peer.name));
     }
     Ok(())
@@ -132,12 +132,12 @@ fn deliver(peers: &mut [Peer], from: usize, to: usize, msg: &Msg) -> Option<(usi
     };
     match msg {
         Message::Summary(theirs) => {
-            let missing = peer.log.missing(&theirs);
+            let missing = peer.log.view().missing(&theirs);
             if missing.is_empty() {
                 return None;
             }
             let mut chunk = Vec::new();
-            peer.log.encode_events(&missing, &mut chunk);
+            peer.log.view().encode_events(&missing, &mut chunk);
             Some((to, from, Message::Events(chunk).encode()))
         }
         Message::Events(chunk) => {
@@ -197,7 +197,7 @@ fn run(n: usize, acts: &[Act]) -> Result<(), String> {
             Act::Undo { p, pick } => {
                 let peer = &mut peers[p];
                 let deletes: Vec<Lv> = (0..peer.log.len())
-                    .filter(|&lv| matches!(peer.log.event(lv).op, Op::Delete { .. }))
+                    .filter(|&lv| matches!(peer.log.view().event(lv).op, Op::Delete { .. }))
                     .collect();
                 if !deletes.is_empty() {
                     let d = deletes[frac(deletes.len() - 1, pick)];
@@ -227,7 +227,7 @@ fn run(n: usize, acts: &[Act]) -> Result<(), String> {
             }
             Act::Gossip { p, to } => {
                 if p != to {
-                    queue.push((p, to, Message::Summary(peers[p].log.summary()).encode()));
+                    queue.push((p, to, Message::Summary(peers[p].log.view().summary()).encode()));
                 }
                 vec![]
             }
@@ -235,7 +235,7 @@ fn run(n: usize, acts: &[Act]) -> Result<(), String> {
                 let log = &peers[p].log;
                 if p != to && !log.is_empty() {
                     let mut chunk = Vec::new();
-                    log.encode_chunk(log.len().saturating_sub(k)..log.len(), &mut chunk);
+                    log.view().encode_chunk(log.len().saturating_sub(k)..log.len(), &mut chunk);
                     queue.push((p, to, Message::Events(chunk).encode()));
                 }
                 vec![]
@@ -304,7 +304,7 @@ fn run(n: usize, acts: &[Act]) -> Result<(), String> {
         for (p, peer) in peers.iter().enumerate() {
             for to in 0..n {
                 if p != to {
-                    queue.push((p, to, Message::Summary(peer.log.summary()).encode()));
+                    queue.push((p, to, Message::Summary(peer.log.view().summary()).encode()));
                 }
             }
         }
@@ -323,7 +323,7 @@ fn run(n: usize, acts: &[Act]) -> Result<(), String> {
     }
     for peer in &peers {
         verify(peer).map_err(|e| format!("healed: {e}"))?;
-        if peer.log.summary() != peers[0].log.summary() {
+        if peer.log.view().summary() != peers[0].log.view().summary() {
             return Err(format!(
                 "{} has different events from {}",
                 peer.name, peers[0].name
@@ -388,7 +388,7 @@ fn a_gap_in_an_agents_events_is_refused() {
     log.add_event(alice, 0, &[], Op::Insert { pos: 0, item: 'a' });
     log.add_event(alice, 2, &[], Op::Insert { pos: 0, item: 'b' });
     let mut chunk = Vec::new();
-    log.encode_chunk(0..2, &mut chunk);
+    log.view().encode_chunk(0..2, &mut chunk);
     let mut other: OpLog<char> = OpLog::new();
     assert!(other.decode_chunk(&chunk).is_err());
     assert!(other.is_empty());
@@ -407,12 +407,12 @@ proptest! {
             if let Act::Insert { p, at, n } = *act {
                 let agent = log.agent(names[p]);
                 let v = log.union(&versions[p], &[]);
-                let len = log.checkout(&v).len();
+                let len = log.view().checkout(&v).len();
                 versions[p] = log.add_insert(agent, &v, frac(len, at), (0..n).map(|_| 'x'));
             }
         }
         // Another replica's summary: a prefix of each agent's events.
-        let mine = log.summary();
+        let mine = log.view().summary();
         let mut kept = Vec::new();
         for (k, name) in names.iter().enumerate() {
             let have = mine.count(name);
@@ -420,11 +420,11 @@ proptest! {
             kept.push((*name, take));
         }
         let theirs = summary_of(&kept);
-        let spans = log.missing(&theirs);
+        let spans = log.view().missing(&theirs);
         let sent: Vec<Lv> = spans.iter().flat_map(|s| s.clone()).collect();
         let want: Vec<Lv> = (0..log.len())
             .filter(|&lv| {
-                let e = log.event(lv);
+                let e = log.view().event(lv);
                 e.seq >= theirs.count(log.agent_name(e.agent))
             })
             .collect();

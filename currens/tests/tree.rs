@@ -14,7 +14,7 @@ fn a_chunk_with_a_node_reads_back_byte_for_byte() {
     // c to the roots: a reference to it there.
     let v = log.tree_move(c[0], a, &c, roots[0], 1);
     let mut bytes = Vec::new();
-    log.encode_chunk(0..log.len(), &mut bytes);
+    log.view().encode_chunk(0..log.len(), &mut bytes);
     // compression, agents, "a", 5 runs:
     //   set "roots" to a new list (9, 2)
     //   values in the roots (target 1): pos 0, count 1, a new map (9, 1)
@@ -34,19 +34,19 @@ fn a_chunk_with_a_node_reads_back_byte_for_byte() {
     let mut back = OpLog::<char>::new();
     assert_eq!(back.decode_chunk(&bytes), Ok(5));
     let mut again = Vec::new();
-    back.encode_chunk(0..back.len(), &mut again);
+    back.view().encode_chunk(0..back.len(), &mut again);
     assert_eq!(again, bytes);
-    assert!(back.is_node(1) && back.is_node(3));
-    let placed = back.placement(back.version());
+    assert!(back.view().is_node(1) && back.view().is_node(3));
+    let placed = back.view().placement(back.version());
     assert_eq!(placed[&3], Placed { list: 0, place: 4 });
     assert_eq!(placed[&1], Placed { list: 0, place: 1 });
-    assert_eq!(back.list(0, back.version()).len(), 2);
+    assert_eq!(back.view().list(0, back.version()).len(), 2);
     assert!(
-        back.list(2, back.version()).is_empty(),
+        back.view().list(2, back.version()).is_empty(),
         "c left kids, hidden there"
     );
-    assert_eq!(back.list_owner(2), Some(1));
-    assert_eq!(back.list_owner(0), None);
+    assert_eq!(back.view().list_owner(2), Some(1));
+    assert_eq!(back.view().list_owner(0), None);
     let _ = v;
 }
 
@@ -65,15 +65,15 @@ fn moves_making_a_cycle_at_once_skip_the_later() {
     let two = log.tree_move(y[0], b, &yk, xk[0], 0);
     let mut both = one.clone();
     both.extend(&two);
-    let placed = log.placement(&both);
+    let placed = log.view().placement(&both);
     // Each move alone goes through.
-    assert_eq!(log.placement(&one)[&x[0]].list, yk[0]);
-    assert_eq!(log.placement(&two)[&y[0]].list, xk[0]);
+    assert_eq!(log.view().placement(&one)[&x[0]].list, yk[0]);
+    assert_eq!(log.view().placement(&two)[&y[0]].list, xk[0]);
     // Together, one is skipped: its node stays a root.
     let (xl, yl) = (placed[&x[0]].list, placed[&y[0]].list);
     assert!(
         (xl == yk[0] && yl == roots[0]) || (yl == xk[0] && xl == roots[0]),
         "{xl} {yl}"
     );
-    assert!(!log.can_place(x[0], xk[0], &both));
+    assert!(!log.view().can_place(x[0], xk[0], &both));
 }

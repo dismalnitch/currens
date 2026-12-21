@@ -137,7 +137,7 @@ fn main() {
                 }
                 if to != from && to != from + n {
                     let v = log.add_move(me, books.version(), from..from + n, to);
-                    for change in books.merge(&log, &v) {
+                    for change in books.merge(log.view(), &v) {
                         change.apply(&mut doc);
                     }
                     moves += 1;
@@ -147,14 +147,14 @@ fn main() {
                 let b = (a + 1 + rng.next(4)).min(len);
                 doc.drain(a..b);
                 let v = log.add_delete(me, books.version(), a..b);
-                books.record(&log, &v);
+                books.record(log.view(), &v);
             } else {
                 let at = rng.next(len + 1);
                 let n = 1 + rng.next(5);
                 let text: Vec<char> = (0..n).map(|_| letters[rng.next(letters.len())]).collect();
                 doc.splice(at..at, text.iter().copied());
                 let v = log.add_insert(me, books.version(), at, text);
-                books.record(&log, &v);
+                books.record(log.view(), &v);
             }
             made += 1;
             if made % 250 == 0 {
@@ -171,7 +171,7 @@ fn main() {
 
         // Tell the other side what we have, every few milliseconds.
         if last_summary.elapsed() >= Duration::from_millis(5) {
-            send(&mut out, SYNC, &Message::Summary(log.summary()).encode());
+            send(&mut out, SYNC, &Message::Summary(log.view().summary()).encode());
             last_summary = Instant::now();
         }
 
@@ -181,7 +181,7 @@ fn main() {
             send(&mut out, DONE, &[]);
             sent_done = true;
         }
-        if sent_done && their_done && !sent_hash && theirs.as_ref() == Some(&log.summary()) {
+        if sent_done && their_done && !sent_hash && theirs.as_ref() == Some(&log.view().summary()) {
             send(&mut out, HASH, &hash(&doc).to_le_bytes());
             sent_hash = true;
         }
@@ -212,11 +212,11 @@ fn main() {
         }
         match Message::decode(&body).expect("a damaged message over TCP") {
             Message::Summary(s) => {
-                let missing = log.missing(&s);
+                let missing = log.view().missing(&s);
                 theirs = Some(s);
                 if !missing.is_empty() {
                     let mut chunk = Vec::new();
-                    log.encode_events(&missing, &mut chunk);
+                    log.view().encode_events(&missing, &mut chunk);
                     send(&mut out, SYNC, &Message::Events(chunk).encode());
                 }
             }
@@ -228,7 +228,7 @@ fn main() {
                 }
                 let t = Instant::now();
                 let v = log.version().to_vec();
-                let changes = books.merge(&log, &v);
+                let changes = books.merge(log.view(), &v);
                 for change in changes {
                     change.apply(&mut doc);
                 }
@@ -244,10 +244,10 @@ fn main() {
     let mine = hash(&doc);
     let theirs = their_hash.unwrap();
     let v = log.version().to_vec();
-    let fresh = log.checkout(&v) == doc;
+    let fresh = log.view().checkout(&v) == doc;
     // The reference is slow (cubic): only when asked, with REF=1.
     let t = Instant::now();
-    let refd = std::env::var("REF").is_err() || copies::checkout(&log, &v) == doc;
+    let refd = std::env::var("REF").is_err() || copies::checkout(log.view(), &v) == doc;
     let ref_time = t.elapsed();
     println!(
         "{name}: {made} edits ({moves} moves), {} events in the log, {} chars in the document",

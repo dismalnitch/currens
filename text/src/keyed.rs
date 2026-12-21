@@ -53,7 +53,7 @@ impl Keys {
         match keys.get_mut(key) {
             Some(e) => {
                 e.writes.push(lv);
-                if log.write_beats(lv, e.by) {
+                if log.view().write_beats(lv, e.by) {
                     e.by = lv;
                 }
             }

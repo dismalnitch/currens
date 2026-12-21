@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use crate::accountant::Accountant;
+use crate::oplog::Log;
 use crate::oplog::{AgentId, Aside, CommentState, Kind, Lv, Op, OpLog};
 use crate::value::{ContainerKind, Value};
 use crate::walk::Change;
@@ -105,7 +106,7 @@ impl Accountant {
         agent: AgentId,
     ) -> Option<Vec<Change<'a, T>>> {
         let version = self.make_undo(log, agent)?;
-        let log: &'a OpLog<T> = log;
+        let log: Log<'a, T> = log.view();
         Some(self.merge(log, &version))
     }
 
@@ -121,7 +122,7 @@ impl Accountant {
     /// undo on one page takes back only that page's steps. A step is in
     /// the scope in force at its first edit: changing it inside a step
     /// changes the next. Local, as the stacks are: never saved or sent.
-    pub fn set_scope<T: Clone>(&mut self, log: &OpLog<T>, agent: AgentId, scope: Option<&str>) {
+    pub fn set_scope<T: Clone>(&mut self, log: Log<'_, T>, agent: AgentId, scope: Option<&str>) {
         let next = log.next_seq[agent.index()];
         self.history.set(agent, next, scope);
     }
@@ -155,8 +156,8 @@ impl Accountant {
     ) -> Option<Vec<Lv>> {
         assert!(!log.in_group(agent), "an undo inside a group");
         log.end_step(agent);
-        self.note_new_edits(log, agent, scope);
-        let step = self.next_undo_in(log, agent, scope)?;
+        self.note_new_edits(log.view(), agent, scope);
+        let step = self.next_undo_in(log.view(), agent, scope)?;
         let (made, version) = self.reverse_in(log, agent, scope, step.clone(), lists);
         let h = self.history.get(agent, scope);
         h.undone.insert(step.start, made.clone());
@@ -203,7 +204,7 @@ impl Accountant {
         agent: AgentId,
     ) -> Option<Vec<Change<'a, T>>> {
         let version = self.make_redo(log, agent)?;
-        let log: &'a OpLog<T> = log;
+        let log: Log<'a, T> = log.view();
         Some(self.merge(log, &version))
     }
 
@@ -236,7 +237,7 @@ impl Accountant {
     ) -> Option<Vec<Lv>> {
         assert!(!log.in_group(agent), "a redo inside a group");
         log.end_step(agent);
-        self.note_new_edits(log, agent, scope);
+        self.note_new_edits(log.view(), agent, scope);
         let (step, undo) = {
             let h = self.history.get(agent, scope);
             let step = h.redo.pop()?;
@@ -258,12 +259,12 @@ impl Accountant {
     /// `agent`, as a range of its seqs, without undoing it: for an undo
     /// menu's "Undo Add highlight" (#84). Its open step, if any, isn't one
     /// yet.
-    pub fn next_undo<T: Clone>(&self, log: &OpLog<T>, agent: AgentId) -> Option<Range<u64>> {
+    pub fn next_undo<T: Clone>(&self, log: Log<'_, T>, agent: AgentId) -> Option<Range<u64>> {
         self.next_undo_in(log, agent, None)
     }
 
     /// As [`next_undo`](Self::next_undo), in `scope`'s history.
-    pub fn next_undo_in<T: Clone>(&self, log: &OpLog<T>, agent: AgentId, scope: Option<&str>) -> Option<Range<u64>> {
+    pub fn next_undo_in<T: Clone>(&self, log: Log<'_, T>, agent: AgentId, scope: Option<&str>) -> Option<Range<u64>> {
         let hs = &self.history;
         let floor = hs.floors.get(&agent).copied().unwrap_or(0);
         let fresh = History {
@@ -284,12 +285,12 @@ impl Accountant {
     /// The step [`make_redo`](Self::make_redo) would redo next for
     /// `agent`, as a range of its seqs: the step an undo undid, not the
     /// undo. `None` if there's nothing to redo, as after a new edit.
-    pub fn next_redo<T: Clone>(&self, log: &OpLog<T>, agent: AgentId) -> Option<Range<u64>> {
+    pub fn next_redo<T: Clone>(&self, log: Log<'_, T>, agent: AgentId) -> Option<Range<u64>> {
         self.next_redo_in(log, agent, None)
     }
 
     /// As [`next_redo`](Self::next_redo), in `scope`'s history.
-    pub fn next_redo_in<T: Clone>(&self, log: &OpLog<T>, agent: AgentId, scope: Option<&str>) -> Option<Range<u64>> {
+    pub fn next_redo_in<T: Clone>(&self, log: Log<'_, T>, agent: AgentId, scope: Option<&str>) -> Option<Range<u64>> {
         let hs = &self.history;
         let h = hs.by.get(&(agent, scope.map(str::to_string)))?;
         let steps = log.steps(agent);
@@ -304,7 +305,7 @@ impl Accountant {
     /// any scope. For a log opened from a file: the stacks weren't saved,
     /// so which of its steps were undos, or are undone, isn't known, and
     /// undoing one might undo an undo.
-    pub fn start_undo<T: Clone>(&mut self, log: &OpLog<T>, agent: AgentId) {
+    pub fn start_undo<T: Clone>(&mut self, log: Log<'_, T>, agent: AgentId) {
         let floor = log.next_seq[agent.index()];
         self.history.floors.insert(agent, floor);
         for ((a, _), h) in self.history.by.iter_mut() {
@@ -319,7 +320,7 @@ impl Accountant {
     /// Starts `scope`'s history for `agent` here: none of its steps so far
     /// is undone in it. For a history that holds only what's done after
     /// it starts (an app's page, from when it's shown).
-    pub fn start_undo_in<T: Clone>(&mut self, log: &OpLog<T>, agent: AgentId, scope: Option<&str>) {
+    pub fn start_undo_in<T: Clone>(&mut self, log: Log<'_, T>, agent: AgentId, scope: Option<&str>) {
         let floor = log.next_seq[agent.index()];
         let h = self.history.get(agent, scope);
         h.floor = floor;
@@ -329,7 +330,7 @@ impl Accountant {
 
     /// Clears `scope`'s redo stack for `agent` if it made a step of its
     /// own in `scope` since the last undo or redo there.
-    fn note_new_edits<T: Clone>(&mut self, log: &OpLog<T>, agent: AgentId, scope: Option<&str>) {
+    fn note_new_edits<T: Clone>(&mut self, log: Log<'_, T>, agent: AgentId, scope: Option<&str>) {
         let fresh = {
             let hs = &mut self.history;
             let seen = hs.get(agent, scope).seen;
@@ -352,7 +353,7 @@ impl Accountant {
         lists: Option<&mut crate::ListState>,
     ) -> (Range<u64>, Vec<Lv>) {
         // Kept lists help only if they're at the log's latest now.
-        let mut lists = lists.filter(|ls| ls.caught_up(log));
+        let mut lists = lists.filter(|ls| ls.caught_up(log.view()));
         // This undo's own step: its first event, and the version it begins
         // at, where its redo finds what it touched (mamre#113).
         let undo_first = log.len();
@@ -364,14 +365,14 @@ impl Accountant {
         let mut cancelled: HashSet<Lv> = HashSet::new();
         for &e in &events {
             // In whichever text (#69).
-            let target = match log.op_raw(e) {
+            let target = match log.view().op_raw(e) {
                 Op::Undelete { target } | Op::Undo { target } => target,
                 _ => continue,
             };
             if in_step.contains(&target) {
                 cancelled.insert(target);
                 // Deletes are undone for good: the pair cancels.
-                if log.raw_kind(target) == Kind::Delete {
+                if log.view().raw_kind(target) == Kind::Delete {
                     cancelled.insert(e);
                 }
             }
@@ -385,7 +386,7 @@ impl Accountant {
         let added: HashSet<Lv> = events
             .iter()
             .copied()
-            .filter(|&e| matches!(log.event(e).op, Op::Aside(Aside::RangeAdd { .. })))
+            .filter(|&e| matches!(log.view().event(e).op, Op::Aside(Aside::RangeAdd { .. })))
             .collect();
         let mut sets: Vec<(Lv, Lv)> = Vec::new();
         // Comments: the step's own taken back; its states put back.
@@ -401,13 +402,13 @@ impl Accountant {
         let commented: HashSet<Lv> = events
             .iter()
             .copied()
-            .filter(|&e| matches!(log.event(e).op, Op::Aside(Aside::CommentAdd { .. })))
+            .filter(|&e| matches!(log.view().event(e).op, Op::Aside(Aside::CommentAdd { .. })))
             .collect();
         // What the step's undeletes brought back, read all at once.
         let undeleted: Vec<Lv> = events
             .iter()
             .filter(|e| !cancelled.contains(e))
-            .filter_map(|&e| match log.op(e) {
+            .filter_map(|&e| match log.view().op(e) {
                 Op::Undelete { target } => Some(target),
                 _ => None,
             })
@@ -415,13 +416,13 @@ impl Accountant {
         let brought: HashMap<Lv, Lv> = undeleted
             .iter()
             .copied()
-            .zip(self.deleted_by_each(log, &undeleted))
+            .zip(self.deleted_by_each(log.view(), &undeleted))
             .collect();
         for &e in &events {
             if cancelled.contains(&e) {
                 continue;
             }
-            match log.event(e).op {
+            match log.view().event(e).op {
                 Op::Insert { .. } => {
                     to_delete.insert(e);
                 }
@@ -433,20 +434,20 @@ impl Accountant {
                 Op::Move { .. } | Op::Undo { .. } => {
                     let mut x = e;
                     let mut hops = 0;
-                    while let Op::Undo { target } = log.event(x).op
+                    while let Op::Undo { target } = log.view().event(x).op
                         && in_step.contains(&target)
                     {
                         x = target;
                         hops += 1;
                     }
-                    if !(log.kind(x) == Kind::Move && hops % 2 == 1) {
+                    if !(log.view().kind(x) == Kind::Move && hops % 2 == 1) {
                         to_undo.push(e);
                     }
                 }
                 Op::Undelete { target } => {
                     to_delete.insert(brought[&target]);
                 }
-                Op::Mark { .. } => marks.push((e, log.event(e).parents)),
+                Op::Mark { .. } => marks.push((e, log.view().event(e).parents)),
                 Op::Aside(Aside::RangeAdd { .. }) => {
                     if self.ranges.tag(e).is_some_and(|t| t.is_some()) {
                         ranges.push((e, None));
@@ -480,8 +481,8 @@ impl Accountant {
                         repins.push(link);
                     }
                 }
-                Op::Elsewhere => match log.target(e) {
-                    _ if log.write(e).is_some() => writes.push(e),
+                Op::Elsewhere => match log.view().target(e) {
+                    _ if log.view().write(e).is_some() => writes.push(e),
                     Some(c) => texts.entry(c).or_default().push(e),
                     None => unreachable!("only a map's writes are elsewhere without a target"),
                 },
@@ -495,7 +496,7 @@ impl Accountant {
         // An item that's deleted now (a move's original, #68) gets its
         // mark back once the undo below has revived it.
         let mut revived_marks = Vec::new();
-        for (item, level) in self.old_levels(log, &events, &marks) {
+        for (item, level) in self.old_levels(log.view(), &events, &marks) {
             match self.identities().positions(&[item].into()).first() {
                 Some(&(_, pos)) => v = log.add_mark(agent, &v, pos, level),
                 None => revived_marks.push((item, level)),
@@ -524,7 +525,7 @@ impl Accountant {
         }
         if !revived_marks.is_empty() {
             let items: BTreeSet<Lv> = revived_marks.iter().map(|&(item, _)| item).collect();
-            let at: HashMap<Lv, usize> = self.shown_after(log, &v, &items).into_iter().collect();
+            let at: HashMap<Lv, usize> = self.shown_after(log.view(), &v, &items).into_iter().collect();
             for (item, level) in revived_marks {
                 if let Some(&pos) = at.get(&item) {
                     v = log.add_mark(agent, &v, pos, level);
@@ -535,7 +536,7 @@ impl Accountant {
         // books there.
         if !sets.is_empty() || !states.is_empty() || !repins.is_empty() {
             let mut before = Accountant::new();
-            before.merge(log, &log.event(events[0]).parents);
+            before.merge(log.view(), &log.view().event(events[0]).parents);
             for (range, _) in sets {
                 ranges.push((range, before.ranges.tag(range).flatten()));
             }
@@ -571,31 +572,31 @@ impl Accountant {
         // before it, once the step's own events are reversed.
         let mut items = Vec::new();
         for (c, evs) in &texts {
-            if log.container_kind(*c) == Some(ContainerKind::List) {
-                items.extend(log.items_touched(*c, evs, &now));
+            if log.view().container_kind(*c) == Some(ContainerKind::List) {
+                items.extend(log.view().items_touched(*c, evs, &now));
             }
         }
         for (c, evs) in texts {
-            v = match log.container_kind(c) {
+            v = match log.view().container_kind(c) {
                 Some(ContainerKind::List) => {
-                    let own = log.list_log(c);
-                    self.reverse_text(log, &own, agent, &now, v, c, &evs)
+                    let own = log.view().list_log(c);
+                    self.reverse_text(log, own.view(), agent, &now, v, c, &evs)
                 }
                 _ => {
-                    let own = log.container_log(c);
-                    self.reverse_text(log, &own, agent, &now, v, c, &evs)
+                    let own = log.view().container_log(c);
+                    self.reverse_text(log, own.view(), agent, &now, v, c, &evs)
                 }
             };
         }
         if !items.is_empty() {
             if let Some(ls) = lists.as_deref_mut() {
-                ls.note_at(log, undo_first, &undo_from, &items);
+                ls.note_at(log.view(), undo_first, &undo_from, &items);
             }
-            let before = log.event(events[0]).parents;
+            let before = log.view().event(events[0]).parents;
             v = log.put_back(agent, v, &before, &items, events[0], lists);
         }
         if !writes.is_empty() {
-            let before = log.event(events[0]).parents;
+            let before = log.view().event(events[0]).parents;
             v = reverse_writes(log, agent, &now, &before, v, &writes, &in_step);
         }
         log.end_group(agent);
@@ -611,7 +612,7 @@ impl Accountant {
     fn reverse_text<T: Clone, U: Clone>(
         &self,
         log: &mut OpLog<T>,
-        own: &OpLog<U>,
+        own: Log<'_, U>,
         agent: AgentId,
         now: &[Lv],
         mut v: Vec<Lv>,
@@ -668,7 +669,7 @@ impl Accountant {
     /// replica's own from the books' version: laid onto the graves, if
     /// they're kept and hold what it brings back (see `graves.rs`), or else
     /// a merge on a copy of the books.
-    fn shown_after<T: Clone>(&self, log: &OpLog<T>, v: &[Lv], items: &BTreeSet<Lv>) -> Vec<(Lv, usize)> {
+    fn shown_after<T: Clone>(&self, log: Log<'_, T>, v: &[Lv], items: &BTreeSet<Lv>) -> Vec<(Lv, usize)> {
         if let Some(graves) = &self.identities().graves {
             let (_, mut new) = log.diff(self.version(), v);
             new.sort_unstable();
@@ -690,7 +691,7 @@ impl Accountant {
     /// chapter makes), are read from one copy of the books, not one each:
     /// the books kept at a recent version if the run's start is one, or
     /// else rebuilt.
-    pub(crate) fn deleted_by_each<T: Clone>(&self, log: &OpLog<T>, ds: &[Lv]) -> Vec<Lv> {
+    pub(crate) fn deleted_by_each<T: Clone>(&self, log: Log<'_, T>, ds: &[Lv]) -> Vec<Lv> {
         let mut sorted = ds.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
@@ -726,7 +727,7 @@ impl Accountant {
     }
 
     /// The item delete `d` removed.
-    pub(crate) fn deleted_by<T: Clone>(&self, log: &OpLog<T>, d: Lv) -> Lv {
+    pub(crate) fn deleted_by<T: Clone>(&self, log: Log<'_, T>, d: Lv) -> Lv {
         if let Some(item) = self.identities().removed(d) {
             return item;
         }
@@ -744,7 +745,7 @@ impl Accountant {
     /// before the step.
     fn old_levels<T: Clone>(
         &self,
-        log: &OpLog<T>,
+        log: Log<'_, T>,
         events: &[Lv],
         marks: &[(Lv, Vec<Lv>)],
     ) -> Vec<(Lv, u8)> {
@@ -792,7 +793,7 @@ impl Accountant {
     /// books rebuilt at its start.
     fn old_levels_replayed<T: Clone>(
         &self,
-        log: &OpLog<T>,
+        log: Log<'_, T>,
         events: &[Lv],
         marks: &[(Lv, Vec<Lv>)],
     ) -> Vec<(Lv, u8)> {
@@ -843,25 +844,25 @@ fn reverse_writes<T: Clone>(
     // The step's last write to each key.
     let mut keys: BTreeMap<Option<Lv>, BTreeMap<String, Lv>> = BTreeMap::new();
     for &w in writes {
-        let (map, key, _) = log.write(w).expect("a map's write");
+        let (map, key, _) = log.view().write(w).expect("a map's write");
         let last = keys.entry(map).or_default().entry(key.to_string()).or_insert(w);
         *last = (*last).max(w);
     }
     // What a write set, a new container named by its write.
-    let set = |log: &OpLog<T>, w: Lv| match log.write(w).expect("a map's write").2 {
+    let set = |log: Log<'_, T>, w: Lv| match log.write(w).expect("a map's write").2 {
         Some(Value::New(_)) => Some(Value::Ref(w)),
         other => other.cloned(),
     };
     for (map, keys) in keys {
-        let then = log.map_writes(map, now);
-        let was = log.map_writes(map, before);
+        let then = log.view().map_writes(map, now);
+        let was = log.view().map_writes(map, before);
         for (key, mine) in keys {
             // Put back only what's still the step's: its write wins, or this
             // agent's own undo or redo since put the step's value back (an
             // undo of the step after it). Anyone else's write since stays.
             let still = then.get(&key).is_some_and(|w| {
                 in_step.contains(&w.by)
-                    || (log.event(w.by).agent == agent && set(log, w.by) == set(log, mine))
+                    || (log.view().event(w.by).agent == agent && set(log.view(), w.by) == set(log.view(), mine))
             });
             if !still {
                 continue;

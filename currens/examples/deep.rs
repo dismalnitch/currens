@@ -11,16 +11,16 @@ fn main() {
     let mut doc: Vec<char> = Vec::new();
     let v = log.add_insert(a, books.version(), 0, ['x']);
     doc.push('x');
-    books.record(&log, &v);
+    books.record(log.view(), &v);
     let t = Instant::now();
     for _ in 0..n {
         let len = doc.len();
         let v = log.add_insert(a, books.version(), len, ['y']);
         doc.push('y');
-        books.record(&log, &v);
+        books.record(log.view(), &v);
         let len = doc.len();
         let v = log.add_move(a, books.version(), 0..len - 1, len);
-        for c in books.merge(&log, &v) {
+        for c in books.merge(log.view(), &v) {
             c.apply(&mut doc);
         }
     }
@@ -30,14 +30,14 @@ fn main() {
     let vb = log.add_insert(b, &v, 0, ['z']);
     let all = log.union(log.version(), &vb);
     let t = Instant::now();
-    let merged = log.checkout(&all);
+    let merged = log.view().checkout(&all);
     println!("merge-checkout {:?}, {} chars", t.elapsed(), merged.len());
     if std::env::var("REF").is_ok() {
         let t = Instant::now();
-        let r = currens::reference::checkout(&log, &all);
+        let r = currens::reference::checkout(log.view(), &all);
         println!("reference {:?}, matches: {}", t.elapsed(), r == merged);
     }
     let t = Instant::now();
-    let fresh = log.checkout(books.version());
+    let fresh = log.view().checkout(books.version());
     println!("checkout {:?}, matches: {}", t.elapsed(), fresh == doc);
 }

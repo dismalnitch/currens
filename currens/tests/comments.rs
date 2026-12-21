@@ -28,7 +28,7 @@ impl Writer {
     }
 
     fn merge(&mut self, log: &OpLog<char>, to: &[Lv]) {
-        let changes = self.books.merge(log, to);
+        let changes = self.books.merge(log.view(), to);
         self.apply(changes);
     }
 
@@ -100,20 +100,20 @@ fn a_body_is_a_small_text_of_its_own() {
     b.merge(&log, a.books.version());
     let va = log.add_body_insert(a.me, a.books.version(), c, 0, "too big?");
     a.merge(&log, &va);
-    assert_eq!(a.books.comment_body(&log, c), "too big?");
+    assert_eq!(a.books.comment_body(log.view(), c), "too big?");
     // B, at the same time, starts the body too.
     let vb = log.add_body_insert(b.me, b.books.version(), c, 0, "hm. ");
     b.merge(&log, &vb);
     let all = log.union(&va, &vb);
     a.merge(&log, &all);
     b.merge(&log, &all);
-    let body = a.books.comment_body(&log, c);
-    assert_eq!(body, b.books.comment_body(&log, c));
+    let body = a.books.comment_body(log.view(), c);
+    assert_eq!(body, b.books.comment_body(log.view(), c));
     assert_eq!(body.len(), "too big?hm. ".len());
     // Edited: a delete in the body.
     let v = log.add_body_delete(a.me, a.books.version(), c, 0..1);
     a.merge(&log, &v);
-    assert_eq!(a.books.comment_body(&log, c).len(), body.len() - 1);
+    assert_eq!(a.books.comment_body(log.view(), c).len(), body.len() - 1);
     // None of it touched the text.
     assert_eq!(a.doc.iter().collect::<String>(), "the big dog");
 }
@@ -130,7 +130,7 @@ fn comments_round_trip_in_chunks() {
     let v = log.set_comment(a.me, a.books.version(), c, CommentState::Resolved);
     a.merge(&log, &v);
     let mut bytes = Vec::new();
-    log.encode_chunk(0..log.len(), &mut bytes);
+    log.view().encode_chunk(0..log.len(), &mut bytes);
     let text = String::from_utf8_lossy(&bytes);
     for want in [r#"{"comment_add":{"start":"#, r#""item":"h"}}"#, r#""state":"resolved"}}"#, r#"{"body_delete":"#] {
         assert!(text.contains(want), "{want} in {text}");
@@ -140,7 +140,7 @@ fn comments_round_trip_in_chunks() {
     for lv in 0..log.len() {
         assert_eq!(event(&back, lv), event(&log, lv));
     }
-    assert_eq!(back.comment_body(c, log.version()), "h");
+    assert_eq!(back.view().comment_body(c, log.version()), "h");
     // A body edit naming something that isn't a comment is refused.
     let bad = String::from_utf8_lossy(&bytes).replacen(r#"{"body_insert":{"comment":{"agent":"w","seq":11}"#, r#"{"body_insert":{"comment":{"agent":"w","seq":10}"#, 1);
     assert_ne!(bad.as_bytes(), &bytes[..], "the test changed something");
@@ -313,7 +313,7 @@ proptest! {
                 log.end_group(me);
             }
             let at = ws[w].books.version().to_vec();
-            prop_assert_eq!(&ws[w].doc, &copies::checkout(&log, &at));
+            prop_assert_eq!(&ws[w].doc, &copies::checkout(log.view(), &at));
             for c in ws[w].books.comments() {
                 prop_assert!(c.span.end <= ws[w].doc.len());
             }
@@ -324,7 +324,7 @@ proptest! {
         for w in &mut ws {
             w.merge(&log, &all);
         }
-        let ids: BTreeSet<Lv> = copies::identities(&log, &all).into_iter().collect();
+        let ids: BTreeSet<Lv> = copies::identities(log.view(), &all).into_iter().collect();
         let shown = |w: &Writer| -> Vec<Comment> {
             w.books
                 .comments()
@@ -335,28 +335,28 @@ proptest! {
         prop_assert_eq!(shown(&ws[0]), shown(&ws[1]));
         prop_assert_eq!(shown(&ws[1]), shown(&ws[2]));
         for &c in &made {
-            let body = ws[0].books.comment_body(&log, c);
-            prop_assert_eq!(&body, &ws[1].books.comment_body(&log, c));
-            prop_assert_eq!(&body, &ws[2].books.comment_body(&log, c));
+            let body = ws[0].books.comment_body(log.view(), c);
+            prop_assert_eq!(&body, &ws[1].books.comment_body(log.view(), c));
+            prop_assert_eq!(&body, &ws[2].books.comment_body(log.view(), c));
         }
         // And the whole history through a chunk: the same events, so the
         // same comments and bodies.
         let mut bytes = Vec::new();
-        log.encode_chunk(0..log.len(), &mut bytes);
+        log.view().encode_chunk(0..log.len(), &mut bytes);
         let mut back = OpLog::<char>::new();
         prop_assert_eq!(back.decode_chunk(&bytes), Ok(log.len()));
         for lv in 0..log.len() {
             prop_assert_eq!(event(&back, lv), event(&log, lv));
         }
         for &c in &made {
-            prop_assert_eq!(back.comment_body(c, &all), log.comment_body(c, &all));
+            prop_assert_eq!(back.view().comment_body(c, &all), log.view().comment_body(c, &all));
         }
     }
 }
 
 /// Whether both of comment `c`'s end items show.
 fn ends_live(log: &OpLog<char>, c: Lv, ids: &BTreeSet<Lv>) -> bool {
-    match log.event(c).op {
+    match log.view().event(c).op {
         currens::Op::Aside(currens::Aside::CommentAdd { start, end }) => {
             ids.contains(&start) && ids.contains(&end)
         }
@@ -367,6 +367,6 @@ fn ends_live(log: &OpLog<char>, c: Lv, ids: &BTreeSet<Lv>) -> bool {
 /// Event `lv`, with its agent by name: a log read from a chunk numbers
 /// agents in the order the chunk names them.
 fn event(log: &OpLog<char>, lv: Lv) -> String {
-    let e = log.event(lv);
+    let e = log.view().event(lv);
     format!("{} {} {:?} {:?}", log.agent_name(e.agent), e.seq, e.parents, e.op)
 }

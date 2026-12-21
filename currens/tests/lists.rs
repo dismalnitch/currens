@@ -29,7 +29,7 @@ impl Replica {
 
     fn caught_up(&mut self) {
         let v = self.v();
-        self.books.merge(&self.log, &v);
+        self.books.merge(self.log.view(), &v);
     }
 
     /// Runs `f` as a step of its own.
@@ -51,8 +51,8 @@ impl Replica {
 
     /// The list the root map's key "l" holds.
     fn list(&self) -> Lv {
-        self.log.map_writes(None, &self.v())["l"]
-            .container(&self.log)
+        self.log.view().map_writes(None, &self.v())["l"]
+            .container(self.log.view())
             .expect("a list")
             .0
     }
@@ -94,7 +94,7 @@ impl Replica {
     /// The values the list shows.
     fn values(&self) -> Vec<i64> {
         self.log
-            .list(self.list(), &self.v())
+            .view().list(self.list(), &self.v())
             .into_iter()
             .map(|(_, v)| match v {
                 Value::Int(n) => n,
@@ -106,10 +106,10 @@ impl Replica {
     /// The items the list shows, named as every replica names them.
     fn items(&self) -> Vec<(String, u64, Value)> {
         self.log
-            .list(self.list(), &self.v())
+            .view().list(self.list(), &self.v())
             .into_iter()
             .map(|(item, v)| {
-                let e = self.log.event(item);
+                let e = self.log.view().event(item);
                 (self.log.agent_name(e.agent).to_string(), e.seq, v)
             })
             .collect()
@@ -117,12 +117,12 @@ impl Replica {
 
     /// What `other` has that this one doesn't, as a chunk of just that.
     fn pull_from(&mut self, other: &Replica) {
-        let missing = other.log.missing(&self.log.summary());
+        let missing = other.log.view().missing(&self.log.view().summary());
         if missing.is_empty() {
             return;
         }
         let mut bytes = Vec::new();
-        other.log.encode_events(&missing, &mut bytes);
+        other.log.view().encode_events(&missing, &mut bytes);
         self.log.decode_chunk(&bytes).expect("a chunk decodes");
         self.caught_up();
     }
@@ -150,7 +150,7 @@ fn a_chunk_with_a_list_reads_back_byte_for_byte() {
     let v = log.add_set(None, a, &[], "l", Value::New(ContainerKind::List));
     log.add_list_insert(v[0], a, &v, 0, vec![Value::Int(5), Value::Str("x".into())]);
     let mut bytes = Vec::new();
-    log.encode_chunk(0..log.len(), &mut bytes);
+    log.view().encode_chunk(0..log.len(), &mut bytes);
     // compression, agents, "a", 2 runs:
     //   agent 0, seq 0, no parents, set (7 << 1), "l", new (9) list (2)
     //   agent 0, seq 1, 1 parent (back 1), values with a target
@@ -167,9 +167,9 @@ fn a_chunk_with_a_list_reads_back_byte_for_byte() {
     let mut back = OpLog::<char>::new();
     assert_eq!(back.decode_chunk(&bytes), Ok(3));
     let mut again = Vec::new();
-    back.encode_chunk(0..back.len(), &mut again);
+    back.view().encode_chunk(0..back.len(), &mut again);
     assert_eq!(again, bytes);
-    assert_eq!(back.list(0, back.version()), log.list(0, log.version()));
+    assert_eq!(back.view().list(0, back.version()), log.view().list(0, log.version()));
 }
 
 #[test]
@@ -279,7 +279,7 @@ fn listed() -> Vec<u8> {
     let v = log.add_set(None, a, &[], "l", Value::New(ContainerKind::List));
     log.add_list_insert(v[0], a, &v, 0, vec![Value::Int(5)]);
     let mut bytes = Vec::new();
-    log.encode_chunk(0..log.len(), &mut bytes);
+    log.view().encode_chunk(0..log.len(), &mut bytes);
     bytes
 }
 
@@ -316,8 +316,8 @@ fn decoding_refuses_what_a_list_isnt() {
     b[22] = 1;
     let mut log = OpLog::<char>::new();
     log.decode_chunk(&b).expect("a new map in a list: a node");
-    assert_eq!(log.container_kind(1), Some(ContainerKind::Map));
-    assert!(log.is_node(1));
+    assert_eq!(log.view().container_kind(1), Some(ContainerKind::Map));
+    assert!(log.view().is_node(1));
 }
 
 #[test]
@@ -329,7 +329,7 @@ fn decoding_refuses_a_map_write_to_a_list_and_a_copy_from_elsewhere() {
     let m = log.add_set(None, a, &v, "m", Value::New(ContainerKind::Map));
     log.add_set(Some(m[0]), a, &m, "k", Value::Null);
     let mut bytes = Vec::new();
-    log.encode_chunk(0..log.len(), &mut bytes);
+    log.view().encode_chunk(0..log.len(), &mut bytes);
     // The table names the map, the chunk's event 1; name the list, its
     // event 0, instead.
     assert_eq!(&bytes[bytes.len() - 2..], [1, 2], "the table: the map");
@@ -345,7 +345,7 @@ fn decoding_refuses_a_map_write_to_a_list_and_a_copy_from_elsewhere() {
     let w = log.add_list_insert(v[0], a, &v, 0, vec![Value::Int(1)]);
     log.add_list_paste(v[0], a, &w, 1, &[w[0]]);
     let mut bytes = Vec::new();
-    log.encode_chunk(0..log.len(), &mut bytes);
+    log.view().encode_chunk(0..log.len(), &mut bytes);
     let mut back = OpLog::<char>::new();
     assert!(
         back.decode_chunk(&bytes).is_ok(),
@@ -395,7 +395,7 @@ proptest! {
         rs[0].insert(0, &[0, 1, 2]);
         // Undo starts after the setup: the list is always there.
         let r = &mut rs[0];
-        r.books.start_undo(&r.log, r.me);
+        r.books.start_undo(r.log.view(), r.me);
         let first = std::mem::replace(&mut rs[0], Replica::new("x"));
         for r in rs.iter_mut().skip(1) {
             r.pull_from(&first);

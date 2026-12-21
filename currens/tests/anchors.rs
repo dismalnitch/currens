@@ -57,7 +57,7 @@ impl Replica {
     /// Brings the document from its version to `to`, by the walk.
     fn advance(&mut self, to: &[Lv]) {
         let to = self.log.union(&self.version, to);
-        for change in self.log.changes_with(&self.version, &to, &mut self.ids) {
+        for change in self.log.view().changes_with(&self.version, &to, &mut self.ids) {
             self.anchors.apply(&change);
             change.apply(&mut self.doc);
         }
@@ -74,17 +74,17 @@ impl Replica {
 
     /// Takes in what `other` has, up to its version.
     fn sync_from(&mut self, other: &Replica) {
-        self.log.pull(&other.log);
+        self.log.pull(other.log.view());
         let theirs = self
             .log
-            .translate(&other.log, &other.version)
+            .view().translate(other.log.view(), &other.version)
             .expect("pulled");
         self.advance(&theirs);
     }
 
     /// This replica's number for `other`'s item.
     fn here(&self, other: &Replica, item: Lv) -> Lv {
-        self.log.translate(&other.log, &[item]).expect("pulled")[0]
+        self.log.view().translate(other.log.view(), &[item]).expect("pulled")[0]
     }
 }
 
@@ -199,7 +199,7 @@ fn undo_redo_undo_everywhere() {
     assert_eq!(carol.anchors.position(carols), Some(SECOND));
     // Every event is accounted for: deletes, undos, the redo, the undo.
     let undos = (0..carol.log.len())
-        .filter(|&lv| matches!(carol.log.event(lv).op, Op::Undelete { .. }))
+        .filter(|&lv| matches!(carol.log.view().event(lv).op, Op::Undelete { .. }))
         .count();
     assert_eq!(undos, 2 * SECOND_LEN);
 }

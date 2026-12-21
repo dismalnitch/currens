@@ -25,8 +25,9 @@ use std::ops::{ControlFlow, Range};
 use std::rc::Rc;
 
 use crate::blocks::{Block, Blocks, Edges, MARKER, Piece};
+use crate::oplog::Log;
 use crate::ids::Ids;
-use crate::oplog::{Kind, Lv, Op, OpLog};
+use crate::oplog::{Kind, Lv, Op};
 use crate::order::{Placed, place};
 use crate::walk::{Change, Changes};
 
@@ -134,7 +135,7 @@ enum In {
 }
 
 struct Walk<'a, T> {
-    log: &'a OpLog<T>,
+    log: Log<'a, T>,
     records: Vec<Record>,
     /// The prepare version beyond the base, as a set.
     prepared: Set,
@@ -284,7 +285,7 @@ impl<'a, T: Clone> Window<'a, T> {
     /// `ids` (found from nothing when first asked, if not given) and whose
     /// moved blocks are `blocks`.
     pub(crate) fn new(
-        log: &'a OpLog<T>,
+        log: Log<'a, T>,
         frontier: Vec<Lv>,
         ids: Option<Ids>,
         blocks: &Blocks,
@@ -337,14 +338,14 @@ impl<'a, T: Clone> Window<'a, T> {
     }
 }
 
-impl<T: Clone> OpLog<T> {
+impl<'a, T: Clone> Log<'a, T> {
     /// `changes`, by the simple walk: for testing the fast one against.
     #[doc(hidden)]
-    pub fn changes_simple(&self, from: &[Lv], to: &[Lv]) -> Vec<Change<'_, T>> {
+    pub fn changes_simple(&self, from: &[Lv], to: &[Lv]) -> Vec<Change<'a, T>> {
         self.walk_simple(from, to)
     }
 
-    fn walk_simple(&self, from: &[Lv], to: &[Lv]) -> Vec<Change<'_, T>> {
+    fn walk_simple(&self, from: &[Lv], to: &[Lv]) -> Vec<Change<'a, T>> {
         let have = self.closure(from);
         let mut want = self.closure(to);
         for (w, &h) in want.iter_mut().zip(&have) {
@@ -354,15 +355,15 @@ impl<T: Clone> OpLog<T> {
             return Vec::new();
         }
         let base = self.base_simple(&have, &want);
-        let mut walk = Walk::new(self, Some(base.clone()), BaseIds::Reference(None));
-        walk.lay_base(&crate::reference::blocks(self, &base));
+        let mut walk = Walk::new(self.view(), Some(base.clone()), BaseIds::Reference(None));
+        walk.lay_base(&crate::reference::blocks(self.view(), &base));
         // First what the document already holds past the base, to set up
         // its state, then what's new. Parents come first either way:
         // `from` holds all its events' parents.
         for lv in (0..self.len()).filter(|&lv| have[lv] && !base[lv]) {
             walk.step(lv, None);
         }
-        let mut out = Changes::new(self);
+        let mut out = Changes::new(self.view());
         for lv in (0..self.len()).filter(|&lv| want[lv] && !have[lv]) {
             walk.step(lv, Some(&mut out));
         }
@@ -406,7 +407,7 @@ impl<T: Clone> OpLog<T> {
 
 impl<'a, T: Clone> Walk<'a, T> {
     /// A walk from `base`, with nothing laid yet.
-    fn new(log: &'a OpLog<T>, base: Option<Vec<bool>>, base_ids: BaseIds) -> Self {
+    fn new(log: Log<'a, T>, base: Option<Vec<bool>>, base_ids: BaseIds) -> Self {
         Walk {
             log,
             records: Vec::new(),

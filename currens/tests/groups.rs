@@ -34,7 +34,7 @@ impl Writer {
     }
 
     fn merge(&mut self, log: &OpLog<char>, to: &[Lv]) {
-        let changes = self.books.merge(log, to);
+        let changes = self.books.merge(log.view(), to);
         self.apply(changes);
     }
 
@@ -104,7 +104,7 @@ fn a_typed_word_is_one_step() {
     assert_eq!(w.text(), "Hello world");
     assert!(!w.redo(&mut log));
     // And the reference agrees with the replica throughout.
-    assert_eq!(copies::checkout(&log, w.books.version()), w.doc);
+    assert_eq!(copies::checkout(log.view(), w.books.version()), w.doc);
 }
 
 #[test]
@@ -124,7 +124,7 @@ fn a_paste_over_a_selection_is_one_step() {
     assert!(w.undo(&mut log));
     assert_eq!(w.text(), "the big dog");
     // The same "big": its own items, back.
-    let ids = copies::identities(&log, w.books.version());
+    let ids = copies::identities(log.view(), w.books.version());
     assert_eq!(&ids[4..7], &[4, 5, 6]);
     assert!(w.redo(&mut log));
     assert_eq!(w.text(), "the small dog");
@@ -149,7 +149,7 @@ fn a_two_event_section_move_is_one_step() {
     assert_eq!(w.text(), "AaaBbbCcc");
     assert!(w.redo(&mut log));
     assert_eq!(w.text(), "CccBbbAaa");
-    assert_eq!(copies::checkout(&log, w.books.version()), w.doc);
+    assert_eq!(copies::checkout(log.view(), w.books.version()), w.doc);
 }
 
 #[test]
@@ -254,7 +254,7 @@ fn the_timeline_steps_a_group_at_a_time() {
     let timeline = log.timeline();
     let texts: Vec<String> = timeline
         .iter()
-        .map(|v| copies::checkout(&log, v).into_iter().collect())
+        .map(|v| copies::checkout(log.view(), v).into_iter().collect())
         .collect();
     // Steps in the order of their last events: B's "xy" (typed before
     // A's "de") comes first, though B ended it later. B typed it without
@@ -273,12 +273,12 @@ fn step_ends_round_trip_in_chunks() {
     w.type_at(&mut log, 2, "cd");
     // Saved with the step open...
     let mut first = Vec::new();
-    log.encode_chunk(0..log.len(), &mut first);
+    log.view().encode_chunk(0..log.len(), &mut first);
     log.end_group(w.me);
     w.type_at(&mut log, 4, "e");
     // ...and closed by the next chunk.
     let mut second = Vec::new();
-    log.encode_chunk(4..log.len(), &mut second);
+    log.view().encode_chunk(4..log.len(), &mut second);
     // Readable as they're written: each agent's step ends, by name.
     assert!(first.ends_with(br#"{"steps":{"w":[1]}}"#));
     assert!(second.ends_with(br#"{"steps":{"w":[3]}}"#));
@@ -294,7 +294,7 @@ fn step_ends_round_trip_in_chunks() {
     let p = plain.agent("p");
     plain.add_insert(p, &[], 0, "x".chars());
     let mut bytes = Vec::new();
-    plain.encode_chunk(0..1, &mut bytes);
+    plain.view().encode_chunk(0..1, &mut bytes);
     assert_eq!(bytes, [0, 1, 1, b'p', 1, 0, 0, 0, 0, 0, 1, 1, b'x']);
     // Step ends go beside the runs as JSON: a format byte (1), then the
     // JSON's length and text. One past the agent's events is refused.
@@ -359,7 +359,7 @@ fn actions() -> impl Strategy<Value = Vec<Action>> {
 fn describe(log: &OpLog<char>) -> String {
     (0..log.len())
         .map(|lv| {
-            let e = log.event(lv);
+            let e = log.view().event(lv);
             format!(
                 "{lv}: {:?} {:?} after {:?}\n",
                 log.agent_name(e.agent),
@@ -372,7 +372,7 @@ fn describe(log: &OpLog<char>) -> String {
 
 /// The items live at `v`.
 fn live(log: &OpLog<char>, v: &[Lv]) -> BTreeSet<Lv> {
-    copies::identities(log, v).into_iter().collect()
+    copies::identities(log.view(), v).into_iter().collect()
 }
 
 proptest! {
@@ -436,16 +436,16 @@ proptest! {
                         .collect();
                     let mut touched: BTreeSet<Lv> = BTreeSet::new();
                     for &lv in &made {
-                        let e = log.event(lv);
+                        let e = log.view().event(lv);
                         prop_assert_eq!(e.agent, me);
                         match e.op {
                             Op::Delete { pos } => {
-                                touched.insert(copies::identities(&log, &e.parents)[pos]);
+                                touched.insert(copies::identities(log.view(), &e.parents)[pos]);
                             }
                             Op::Undelete { target } => {
-                                let d = log.event(target);
+                                let d = log.view().event(target);
                                 let Op::Delete { pos } = d.op else { unreachable!() };
-                                touched.insert(copies::identities(&log, &d.parents)[pos]);
+                                touched.insert(copies::identities(log.view(), &d.parents)[pos]);
                             }
                             _ => {}
                         }
@@ -462,7 +462,7 @@ proptest! {
             }
             for w in &ws {
                 let v = w.books.version();
-                prop_assert_eq!(&w.doc, &copies::checkout(&log, v), "{} at {:?}\n{}", log.agent_name(w.me), v, describe(&log));
+                prop_assert_eq!(&w.doc, &copies::checkout(log.view(), v), "{} at {:?}\n{}", log.agent_name(w.me), v, describe(&log));
             }
         }
         let all = log.version().to_vec();
@@ -475,8 +475,8 @@ proptest! {
         for v in log.timeline() {
             for w in &ws {
                 let mine: Vec<u64> = (0..log.len())
-                    .filter(|&lv| log.contains(&v, lv) && log.event(lv).agent == w.me)
-                    .map(|lv| log.event(lv).seq)
+                    .filter(|&lv| log.contains(&v, lv) && log.view().event(lv).agent == w.me)
+                    .map(|lv| log.view().event(lv).seq)
                     .collect();
                 if let Some(&last) = mine.last() {
                     prop_assert!(log.steps(w.me).iter().any(|s| s.end == last + 1), "half a step at {:?}", v);
@@ -502,7 +502,7 @@ fn start_undo_leaves_the_steps_before_it() {
     let mut again = Writer::new(&mut log, "w");
     let v = log.version().to_vec();
     again.merge(&log, &v);
-    again.books.start_undo(&log, again.me);
+    again.books.start_undo(log.view(), again.me);
     assert!(!again.undo(&mut log), "the undo's step isn't undone");
     assert_eq!(again.text(), "");
     // Steps from here on are.
@@ -556,7 +556,7 @@ fn steps_bigger_than_the_books_remember_undo_and_redo() {
     for log in &logs {
         let mut books = Accountant::new();
         let mut doc = Vec::new();
-        for c in books.merge(log, log.version()) {
+        for c in books.merge(log.view(), log.version()) {
             c.apply(&mut doc);
         }
         assert_eq!(doc.iter().collect::<String>(), "four one five");

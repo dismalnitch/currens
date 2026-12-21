@@ -20,11 +20,12 @@
 use mamre::codec::{DecodeError, get_usize, put_usize};
 
 use crate::anchors::Anchors;
+use crate::oplog::Log;
 use crate::blocks::Blocks;
 use crate::ext::{Ghost, SnapshotExt};
 use crate::ids::Identities;
 use crate::follow::{Pin, Touched};
-use crate::oplog::{Copied, Lv, OpLog};
+use crate::oplog::{Copied, Lv};
 use crate::outline::{Ambiguity, Next, Outline, Policies, Policy, Section};
 use crate::recent::Recent;
 use crate::walk::Change;
@@ -140,7 +141,7 @@ impl Accountant {
     /// from their pastes' lineage, and from the deletes they undo. For
     /// saying a move happened (`mamre-text`'s `Edit::Moved`): the merge
     /// never needs it.
-    pub fn moves_among<T: Clone>(&self, log: &OpLog<T>, events: std::ops::Range<Lv>) -> Vec<Copied> {
+    pub fn moves_among<T: Clone>(&self, log: Log<'_, T>, events: std::ops::Range<Lv>) -> Vec<Copied> {
         let mut runs = log.copied(events.clone());
         let mut undone = Vec::new();
         for (first, len, run) in log.run_pieces(events) {
@@ -259,7 +260,7 @@ impl Accountant {
     /// is to ask about (#79). A paste moves nothing, so touches nothing.
     pub fn merge_noting_pins<'a, T: Clone>(
         &mut self,
-        log: &'a OpLog<T>,
+        log: Log<'a, T>,
         to: &[Lv],
     ) -> (Vec<Change<'a, T>>, Vec<Touched>) {
         let all = log.union(&self.version, to);
@@ -322,7 +323,7 @@ impl Accountant {
 
     /// Pins the ends of the ranges and comments `events` add, so they can
     /// follow moves (#85).
-    fn pin_ends<T: Clone>(&mut self, log: &OpLog<T>, events: &[Lv]) {
+    fn pin_ends<T: Clone>(&mut self, log: Log<'_, T>, events: &[Lv]) {
         for &lv in events {
             if let crate::Op::Aside(
                 crate::Aside::RangeAdd { start, end, .. }
@@ -383,7 +384,7 @@ impl Accountant {
     }
 
     /// Comment `id`'s body, at this version.
-    pub fn comment_body<T: Clone>(&self, log: &OpLog<T>, id: Lv) -> String {
+    pub fn comment_body<T: Clone>(&self, log: Log<'_, T>, id: Lv) -> String {
         log.comment_body(id, &self.version)
     }
 
@@ -394,7 +395,7 @@ impl Accountant {
 
     /// Brings the books up to everything in the current version and `to`,
     /// and returns the changes that bring the document there.
-    pub fn merge<'a, T: Clone>(&mut self, log: &'a OpLog<T>, to: &[Lv]) -> Vec<Change<'a, T>> {
+    pub fn merge<'a, T: Clone>(&mut self, log: Log<'a, T>, to: &[Lv]) -> Vec<Change<'a, T>> {
         let to = log.union(&self.version, to);
         // Ranges read from a file are rebuilt from the log first.
         // What the books hold already, for rebuilding what a file left
@@ -492,10 +493,10 @@ impl Accountant {
     /// // The user types: the document has it already.
     /// doc.insert_str(0, "hello");
     /// let v = log.add_insert(me, books.version(), 0, "hello".chars());
-    /// books.record(&log, &v);
+    /// books.record(log.view(), &v);
     /// assert_eq!(books.len(), doc.chars().count());
     /// ```
-    pub fn record<T: Clone>(&mut self, log: &OpLog<T>, to: &[Lv]) {
+    pub fn record<T: Clone>(&mut self, log: Log<'_, T>, to: &[Lv]) {
         self.merge(log, to);
     }
 
@@ -568,7 +569,7 @@ impl Accountant {
 
 /// The characters that map writes among `events` refer to (#6): what
 /// [`Value::Ref`](crate::Value::Ref) names that the text inserted.
-fn text_refs<T: Clone>(log: &OpLog<T>, events: &[Lv]) -> Vec<Lv> {
+fn text_refs<T: Clone>(log: Log<'_, T>, events: &[Lv]) -> Vec<Lv> {
     events
         .iter()
         .filter_map(|&lv| match log.write(lv) {
@@ -581,7 +582,7 @@ fn text_refs<T: Clone>(log: &OpLog<T>, events: &[Lv]) -> Vec<Lv> {
 }
 
 /// The copies pastes and moves made among `events` (sorted), in runs.
-fn copied_among<T: Clone>(log: &OpLog<T>, events: &[Lv]) -> Vec<Copied> {
+fn copied_among<T: Clone>(log: Log<'_, T>, events: &[Lv]) -> Vec<Copied> {
     ranges_of(events).into_iter().flat_map(|r| log.copied(r)).collect()
 }
 
@@ -617,6 +618,7 @@ fn minus(piece: std::ops::Range<Lv>, not: &[std::ops::Range<Lv>]) -> Vec<std::op
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::OpLog;
 
     /// The books, moved blocks and all, read back as saved.
     #[test]
@@ -626,7 +628,7 @@ mod tests {
         let v = log.add_insert(a, &[], 0, "abcdef".chars());
         let v = log.add_move(a, &v, 1..3, 5);
         let mut books = Accountant::new();
-        books.merge(&log, &v);
+        books.merge(log.view(), &v);
         books.watch(2);
         let mut bytes = Vec::new();
         books.encode(&mut bytes);
@@ -640,6 +642,7 @@ mod tests {
 #[cfg(test)]
 mod outline_tests {
     use super::*;
+    use crate::OpLog;
 
     /// The outline is in the books, and reads back as saved.
     #[test]
@@ -651,7 +654,7 @@ mod outline_tests {
         let v = log.add_mark(a, &v, 4, 1);
         let v = log.add_delete(a, &v, 4..5);
         let mut books = Accountant::new();
-        books.merge(&log, &v);
+        books.merge(log.view(), &v);
         let mut bytes = Vec::new();
         books.encode(&mut bytes);
         let mut back = Accountant::decode(&mut bytes.as_slice(), log.len()).unwrap();

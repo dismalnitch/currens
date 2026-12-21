@@ -25,9 +25,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
 use crate::anchors::Anchors;
+use crate::oplog::Log;
 use crate::follow::Moved;
 use crate::ids::Identities;
-use crate::oplog::{Aside, CommentState, Lv, Op, OpLog};
+use crate::oplog::{Aside, CommentState, Lv, Op};
 use crate::walk::Change;
 
 /// A comment, as the document shows it now.
@@ -112,7 +113,7 @@ impl Comments {
 
     /// Takes in events `events` (in order) at a document whose identities
     /// are `ids`.
-    pub(crate) fn take_in<T: Clone>(&mut self, log: &OpLog<T>, events: &[Lv], ids: &Identities) {
+    pub(crate) fn take_in<T: Clone>(&mut self, log: Log<'_, T>, events: &[Lv], ids: &Identities) {
         for &lv in events {
             match log.event(lv).op {
                 Op::Aside(Aside::CommentAdd { start, end }) => {

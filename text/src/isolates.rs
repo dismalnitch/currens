@@ -512,7 +512,7 @@ impl<M: Measure> Text<M> {
         let v = self
             .log
             .add_delete(self.me, self.books.version(), pos..pos + 1);
-        self.books.record(&self.log, &v);
+        self.books.record(self.log.view(), &v);
         self.markers.deleted(pos..pos + 1);
     }
 
@@ -520,7 +520,7 @@ impl<M: Measure> Text<M> {
         let v = self
             .log
             .add_insert(self.me, self.books.version(), pos, [piece]);
-        self.books.record(&self.log, &v);
+        self.books.record(self.log.view(), &v);
         self.markers.insert(pos, piece);
     }
 }

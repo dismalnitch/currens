@@ -86,7 +86,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
-use crate::oplog::{Lv, Op, OpLog};
+use crate::oplog::{Lv, Op};
+use crate::oplog::Log;
 use crate::order::{Placed, place};
 use crate::walk::tie_break;
 
@@ -226,7 +227,7 @@ type Redirects = (Vec<Ix>, Vec<Ix>, HashMap<Ix, (Spot, Vec<Ix>)>, Vec<Ix>);
 pub(crate) struct Unsupported;
 
 pub(crate) struct Replay<'a, T> {
-    log: &'a OpLog<T>,
+    log: Log<'a, T>,
     /// The starting document's records, in order: each item's root.
     base: Vec<Key>,
     /// The replayed events, in order, and where each is.
@@ -1060,7 +1061,7 @@ impl<'a, T: Clone> Replay<'a, T> {
 /// version is built from the one before where it can; without, from
 /// scratch every time, as the reference does.
 pub(crate) fn replay<'a, T: Clone>(
-    log: &'a OpLog<T>,
+    log: Log<'a, T>,
     base: Vec<Lv>,
     events: Vec<Lv>,
     flat: bool,
@@ -1071,7 +1072,7 @@ pub(crate) fn replay<'a, T: Clone>(
 /// As [`replay`]; with `check`, each flat step is checked against the
 /// document rebuilt from scratch.
 fn replay_checked<'a, T: Clone>(
-    log: &'a OpLog<T>,
+    log: Log<'a, T>,
     base: Vec<Lv>,
     events: Vec<Lv>,
     flat: bool,
@@ -1308,13 +1309,13 @@ impl<T: Clone> Replay<'_, T> {
 }
 
 /// The whole log, as the reference replays it.
-fn reference<T: Clone>(log: &OpLog<T>) -> Replay<'_, T> {
+fn reference<T: Clone>(log: Log<'_, T>) -> Replay<'_, T> {
     replay(log, Vec::new(), (0..log.len()).collect(), false)
         .expect("from nothing, every delete is replayed")
 }
 
 /// The document at `version`.
-pub fn checkout<T: Clone>(log: &OpLog<T>, version: &[Lv]) -> Vec<T> {
+pub fn checkout<T: Clone>(log: Log<'_, T>, version: &[Lv]) -> Vec<T> {
     let r = reference(log);
     r.rebuild(&r.at(version))
         .roots(&r)
@@ -1327,13 +1328,13 @@ pub fn checkout<T: Clone>(log: &OpLog<T>, version: &[Lv]) -> Vec<T> {
 }
 
 /// Who each item at `version` is, in order: the insert it descends from.
-pub fn identities<T: Clone>(log: &OpLog<T>, version: &[Lv]) -> Vec<Lv> {
+pub fn identities<T: Clone>(log: Log<'_, T>, version: &[Lv]) -> Vec<Lv> {
     let r = reference(log);
     r.rebuild(&r.at(version)).roots(&r)
 }
 
 /// Each item in `version` with a level that isn't 0 there, deleted or not.
-pub fn levels<T: Clone>(log: &OpLog<T>, version: &[Lv]) -> BTreeMap<Lv, u8> {
+pub fn levels<T: Clone>(log: Log<'_, T>, version: &[Lv]) -> BTreeMap<Lv, u8> {
     let r = reference(log);
     r.levels(&r.at(version))
         .into_iter()
@@ -1343,7 +1344,7 @@ pub fn levels<T: Clone>(log: &OpLog<T>, version: &[Lv]) -> BTreeMap<Lv, u8> {
 }
 
 /// Every move and mark discarded at `version`, by op.
-pub fn losses<T: Clone>(log: &OpLog<T>, version: &[Lv]) -> Vec<Loss> {
+pub fn losses<T: Clone>(log: Log<'_, T>, version: &[Lv]) -> Vec<Loss> {
     let r = reference(log);
     r.rebuild(&r.at(version)).losses
 }
@@ -1351,12 +1352,12 @@ pub fn losses<T: Clone>(log: &OpLog<T>, version: &[Lv]) -> Vec<Loss> {
 /// Whether the history has an edge tie (see the docs above): where this
 /// reference and the portals may differ.
 #[doc(hidden)]
-pub fn edge_ties<T: Clone>(log: &OpLog<T>) -> bool {
+pub fn edge_ties<T: Clone>(log: Log<'_, T>) -> bool {
     reference(log).edge_ties()
 }
 
 /// The moves inert from the start: of nothing, or to where they are.
-pub fn inert<T: Clone>(log: &OpLog<T>) -> Vec<Lv> {
+pub fn inert<T: Clone>(log: Log<'_, T>) -> Vec<Lv> {
     let r = reference(log);
     (0..log.len())
         .filter(|&lv| matches!(r.info[lv], Info::Inert))
@@ -1369,7 +1370,7 @@ pub fn inert<T: Clone>(log: &OpLog<T>) -> Vec<Lv> {
 /// other than nothing, it can read differently from the reference
 /// (mamre#61): the walk never does that.
 #[doc(hidden)]
-pub fn from_start<T: Clone>(log: &OpLog<T>, start: &[Lv], version: &[Lv]) -> Option<Vec<Lv>> {
+pub fn from_start<T: Clone>(log: Log<'_, T>, start: &[Lv], version: &[Lv]) -> Option<Vec<Lv>> {
     let base = identities(log, start);
     let events: Vec<Lv> = (0..log.len())
         .filter(|&lv| log.contains(version, lv) && !log.contains(start, lv))

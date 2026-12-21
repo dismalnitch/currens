@@ -18,7 +18,7 @@ fn moved() -> (OpLog<char>, Vec<Lv>) {
 
 fn round_trip(log: &OpLog<char>) -> OpLog<char> {
     let mut bytes = Vec::new();
-    log.encode_chunk(0..log.len(), &mut bytes);
+    log.view().encode_chunk(0..log.len(), &mut bytes);
     let mut back = OpLog::<char>::new();
     assert_eq!(back.decode_chunk(&bytes), Ok(log.len()));
     back
@@ -33,8 +33,8 @@ fn it_round_trips_in_a_chunk() {
         source: 1,
         len: 2,
     };
-    assert_eq!(log.copied(0..log.len()), [copies]);
-    assert_eq!(back.copied(0..back.len()), [copies]);
+    assert_eq!(log.view().copied(0..log.len()), [copies]);
+    assert_eq!(back.view().copied(0..back.len()), [copies]);
 }
 
 /// Sources in two writers' runs, one after another, come back as they
@@ -50,8 +50,8 @@ fn sources_in_runs_round_trip() {
     let v = log.add_delete(a, &v, 1..5);
     log.add_paste(a, &v, 0, &[1, 2, 3, 4]);
     let back = round_trip(&log);
-    assert_eq!(back.copied(0..back.len()), log.copied(0..log.len()));
-    let pairs: Vec<(Lv, Lv)> = log.copied(0..log.len()).into_iter().flat_map(Copied::pairs).collect();
+    assert_eq!(back.view().copied(0..back.len()), log.view().copied(0..log.len()));
+    let pairs: Vec<(Lv, Lv)> = log.view().copied(0..log.len()).into_iter().flat_map(Copied::pairs).collect();
     assert_eq!(pairs, [(10, 1), (11, 2), (12, 3), (13, 4)]);
 }
 
@@ -65,7 +65,7 @@ fn its_sources_can_be_another_agents() {
     let v = log.add_delete(b, &v, 1..3);
     log.add_paste(b, &v, 0, &[1, 2]);
     let back = round_trip(&log);
-    assert_eq!(back.copied(0..back.len()), log.copied(0..log.len()));
+    assert_eq!(back.view().copied(0..back.len()), log.view().copied(0..log.len()));
 }
 
 /// A moved chapter costs a few references, not its text again: the copy's
@@ -81,9 +81,9 @@ fn a_move_costs_references_not_its_text() {
     let v = log.add_delete(a, &v, 0..n);
     log.add_paste(a, &v, 1, &(0..n).collect::<Vec<_>>());
     let mut all = Vec::new();
-    log.encode_chunk(0..log.len(), &mut all);
+    log.view().encode_chunk(0..log.len(), &mut all);
     let mut text = Vec::new();
-    log.encode_chunk(0..typed, &mut text);
+    log.view().encode_chunk(0..typed, &mut text);
     assert!(text.len() > n, "the typing is its text: {}", text.len());
     // The move's delete and paste, beside it.
     let moved = all.len() - text.len();
@@ -91,7 +91,7 @@ fn a_move_costs_references_not_its_text() {
 }
 
 fn text(books: &mut Accountant, log: &OpLog<char>, to: &[Lv], doc: &mut Vec<char>) -> String {
-    for c in books.merge(log, to) {
+    for c in books.merge(log.view(), to) {
         c.apply(doc);
     }
     doc.iter().collect()
@@ -149,7 +149,7 @@ fn it_follows_after_a_load() {
     text(&mut books, &log, &v, &mut doc);
     let mut file = currens::file::create();
     let doc_now: Vec<char> = doc.clone();
-    currens::file::save(&mut file, &log, 0, doc_now, &books);
+    currens::file::save(&mut file, log.view(), 0, doc_now, &books);
     let loaded = currens::file::load::<char>(&file).unwrap();
     let snapshot = loaded.snapshot.expect("a snapshot");
     let mut books = snapshot.accountant;
@@ -176,7 +176,7 @@ fn a_big_move_is_one_run() {
     let v = log.add_delete(a, &v, 0..n);
     let first = log.len();
     let v = log.add_paste(a, &v, 1, &(0..n).collect::<Vec<_>>());
-    assert_eq!(log.copied(first..first + n).len(), 1);
+    assert_eq!(log.view().copied(first..first + n).len(), 1);
     text(&mut books, &log, &v, &mut doc);
     assert_eq!(books.follow(watched), Follow::Moved(1 + n / 2));
     assert_eq!(books.moved_from(first + n - 1), Some(n - 1));

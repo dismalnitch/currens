@@ -29,9 +29,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
 use crate::anchors::Anchors;
+use crate::oplog::Log;
 use crate::follow::Moved;
 use crate::ids::Identities;
-use crate::oplog::{Aside, Lv, Op, OpLog};
+use crate::oplog::{Aside, Lv, Op};
 use crate::walk::Change;
 
 /// A range the author defined, as the document shows it now.
@@ -94,7 +95,7 @@ impl Ranges {
 
     /// Takes in range events `events` (in order), at a document whose
     /// identities are `ids`.
-    pub(crate) fn take_in<T: Clone>(&mut self, log: &OpLog<T>, events: &[Lv], ids: &Identities) {
+    pub(crate) fn take_in<T: Clone>(&mut self, log: Log<'_, T>, events: &[Lv], ids: &Identities) {
         for &lv in events {
             match log.event(lv).op {
                 Op::Aside(Aside::RangeAdd { start, end, tag }) => {
@@ -224,7 +225,7 @@ impl Ranges {
 /// range added there, its ends, and its tag by the latest set there (`None`:
 /// removed).
 #[doc(hidden)]
-pub fn reference<T: Clone>(log: &OpLog<T>, version: &[Lv]) -> Vec<(Lv, Lv, Lv, Option<String>)> {
+pub fn reference<T: Clone>(log: Log<'_, T>, version: &[Lv]) -> Vec<(Lv, Lv, Lv, Option<String>)> {
     // Each range: its ends, its tag, what set the tag, what pinned the ends.
     let mut out: BTreeMap<Lv, (Lv, Lv, Option<String>, Lv, Lv)> = BTreeMap::new();
     let key = |e: Lv| (log.lamport(e), log.order_key(e));

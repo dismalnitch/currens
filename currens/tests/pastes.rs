@@ -4,13 +4,13 @@
 use currens::{Lv, OpLog, copies};
 
 fn text(log: &OpLog<char>) -> String {
-    copies::checkout(log, log.version()).into_iter().collect()
+    copies::checkout(log.view(), log.version()).into_iter().collect()
 }
 
 /// `log`'s events re-read from one chunk into a fresh log.
 fn round_trip(log: &OpLog<char>) -> OpLog<char> {
     let mut chunk = Vec::new();
-    log.encode_chunk(0..log.len(), &mut chunk);
+    log.view().encode_chunk(0..log.len(), &mut chunk);
     let mut other = OpLog::new();
     other.decode_chunk(&chunk).expect("a chunk we wrote reads back");
     other
@@ -19,11 +19,11 @@ fn round_trip(log: &OpLog<char>) -> OpLog<char> {
 /// Each pasted event and its source, by agent and seq.
 fn lineage(log: &OpLog<char>) -> Vec<((String, u64), (String, u64))> {
     let name = |lv: Lv| {
-        let e = log.event(lv);
+        let e = log.view().event(lv);
         (log.agent_name(e.agent).to_string(), e.seq)
     };
     let mut out: Vec<_> = (0..log.len())
-        .filter_map(|lv| log.source(lv).map(|s| (name(lv), name(s))))
+        .filter_map(|lv| log.view().source(lv).map(|s| (name(lv), name(s))))
         .collect();
     out.sort();
     out
@@ -70,9 +70,9 @@ fn a_paste_is_inserts_that_remember_their_sources() {
     let v = log.add_paste(a, &v, 6, &[0, 1, 2, 3, 4]);
     assert_eq!(text(&log), "hello hello");
     assert_eq!(v, [10]);
-    assert_eq!((0..6).map(|lv| log.source(lv)).collect::<Vec<_>>(), [None; 6]);
+    assert_eq!((0..6).map(|lv| log.view().source(lv)).collect::<Vec<_>>(), [None; 6]);
     assert_eq!(
-        (6..11).map(|lv| log.source(lv)).collect::<Vec<_>>(),
+        (6..11).map(|lv| log.view().source(lv)).collect::<Vec<_>>(),
         [Some(0), Some(1), Some(2), Some(3), Some(4)]
     );
 }
@@ -86,7 +86,7 @@ fn a_chunk_carries_a_paste_by_its_source() {
     let sources: Vec<Lv> = (0..16).collect();
     log.add_paste(a, &v, 16, &sources);
     let mut chunk = Vec::new();
-    log.encode_chunk(0..log.len(), &mut chunk);
+    log.view().encode_chunk(0..log.len(), &mut chunk);
     let once = chunk.windows(15).filter(|w| *w == b"a long sentence").count();
     assert_eq!(once, 1, "{chunk:?}");
     let other = round_trip(&log);
@@ -126,7 +126,7 @@ fn a_paste_of_deleted_text_round_trips() {
     assert_eq!(text(&other), "gone");
     assert_eq!(lineage(&other), lineage(&log));
     let mut pulled = OpLog::new();
-    pulled.pull(&log);
+    pulled.pull(log.view());
     assert_eq!(lineage(&pulled), lineage(&log));
 }
 
@@ -140,8 +140,8 @@ fn a_paste_of_what_an_earlier_chunk_brought_round_trips() {
     let typed = log.len();
     log.add_paste(b, &v, 0, &[1, 2]);
     let (mut first, mut second) = (Vec::new(), Vec::new());
-    log.encode_chunk(0..typed, &mut first);
-    log.encode_chunk(typed..log.len(), &mut second);
+    log.view().encode_chunk(0..typed, &mut first);
+    log.view().encode_chunk(typed..log.len(), &mut second);
     let mut other = OpLog::new();
     assert!(other.decode_chunk(&second).is_err(), "its source isn't here yet");
     other.decode_chunk(&first).unwrap();
@@ -162,7 +162,7 @@ fn typing_in_the_source_meanwhile_stays_out_of_the_copy() {
     let pasted = log.add_paste(b, &v, 2, &[0, 1]);
     let both = log.union(&typed, &pasted);
     assert_eq!(
-        copies::checkout(&log, &both).into_iter().collect::<String>(),
+        copies::checkout(log.view(), &both).into_iter().collect::<String>(),
         "a-bab"
     );
 }
@@ -191,7 +191,7 @@ fn a_hand_made_copy_of_deleted_text_reads() {
     let mut log = OpLog::new();
     assert_eq!(log.decode_chunk(&copy_chunk(1, &[(4, 1)])), Ok(3));
     assert_eq!(text(&log), "x");
-    assert_eq!(log.source(2), Some(0));
+    assert_eq!(log.view().source(2), Some(0));
 }
 
 #[test]

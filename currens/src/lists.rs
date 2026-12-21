@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use crate::accountant::Accountant;
+use crate::oplog::Log;
 use crate::list::Place;
 use crate::oplog::{AgentId, Lv, OpLog, RunOp};
 use crate::tree::Placed;
@@ -114,7 +115,7 @@ impl ListState {
 
     /// Takes in the log's events since last time: the lists they changed,
     /// in order, counting the lists a node moved out of and into.
-    pub fn catch_up<T: Clone>(&mut self, log: &OpLog<T>) -> Vec<Lv> {
+    pub fn catch_up<T: Clone>(&mut self, log: Log<'_, T>) -> Vec<Lv> {
         let mut touched = self.take_in(log);
         touched.append(&mut self.pending);
         touched.into_iter().collect()
@@ -122,14 +123,14 @@ impl ListState {
 
     /// [`catch_up`](Self::catch_up) for an undo or redo partway through:
     /// what changed is reported by the next `catch_up`.
-    pub(crate) fn catch_up_quietly<T: Clone>(&mut self, log: &OpLog<T>) {
+    pub(crate) fn catch_up_quietly<T: Clone>(&mut self, log: Log<'_, T>) {
         let mut touched = self.take_in(log);
         self.pending.append(&mut touched);
     }
 
     /// Takes in the log's new events, keeping the version they move on
     /// from: the lists they changed.
-    fn take_in<T: Clone>(&mut self, log: &OpLog<T>) -> BTreeSet<Lv> {
+    fn take_in<T: Clone>(&mut self, log: Log<'_, T>) -> BTreeSet<Lv> {
         if self.seen == log.len() {
             return BTreeSet::new();
         }
@@ -146,7 +147,7 @@ impl ListState {
         touched
     }
 
-    fn take_in_new<T: Clone>(&mut self, log: &OpLog<T>) -> BTreeSet<Lv> {
+    fn take_in_new<T: Clone>(&mut self, log: Log<'_, T>) -> BTreeSet<Lv> {
         let fresh = self.seen;
         let mut touched: BTreeSet<Lv> = BTreeSet::new();
         for lv in fresh..log.len() {
@@ -174,15 +175,15 @@ impl ListState {
             let kept = self.lists.get_mut(&l).expect("a list made before its events");
             let from = kept.log.len();
             log.project_list(l, &mut kept.log);
-            kept.books.merge(&kept.log, log.version());
+            kept.books.merge(kept.log.view(), log.version());
             // The undeletes it hadn't taken in: all seen, at the latest.
             let first = kept.log.graph.entries.partition_point(|e| e.end() <= from);
-            for run in (first..kept.log.ops.len()).map(|i| kept.log.run(i)).filter(|r| r.target.is_none()) {
+            for run in (first..kept.log.ops.len()).map(|i| kept.log.view().run(i)).filter(|r| r.target.is_none()) {
                 if let RunOp::Undelete { target, len } = *run.op {
                     for k in 0..len {
                         let u = run.start + k;
                         if u >= from {
-                            let place = kept.books.deleted_by(&kept.log, target + k);
+                            let place = kept.books.deleted_by(kept.log.view(), target + k);
                             log.revived(&mut kept.alive, place, u);
                         }
                     }
@@ -259,7 +260,7 @@ impl ListState {
     }
 
     /// Whether the latest events taken in are all of `log`'s.
-    pub(crate) fn caught_up<T>(&self, log: &OpLog<T>) -> bool {
+    pub(crate) fn caught_up<T>(&self, log: Log<'_, T>) -> bool {
         self.seen == log.len()
     }
 
@@ -272,7 +273,7 @@ impl ListState {
     /// The step `agent`'s next write belongs to: its first event and the
     /// version it began at. A write that `groups` (begins a group of its
     /// own) starts a new step unless it's inside a group already.
-    fn step_of<T: Clone>(log: &OpLog<T>, agent: AgentId, groups: bool) -> (Lv, Vec<Lv>) {
+    fn step_of<T: Clone>(log: Log<'_, T>, agent: AgentId, groups: bool) -> (Lv, Vec<Lv>) {
         let a = agent.index();
         let start = log.step_ends[a].last().map_or(0, |e| e + 1);
         let open = log.next_seq[a] > start && (log.in_group(agent) || !groups);
@@ -285,14 +286,14 @@ impl ListState {
     /// Notes where the step `agent`'s next write belongs to found each of
     /// `items`, for its undo: an item already noted for the step keeps
     /// what was noted, as it's from the same version.
-    fn note<T: Clone>(&mut self, log: &OpLog<T>, agent: AgentId, groups: bool, items: &[Lv]) {
+    fn note<T: Clone>(&mut self, log: Log<'_, T>, agent: AgentId, groups: bool, items: &[Lv]) {
         let (step, version) = Self::step_of(log, agent, groups);
         self.note_at(log, step, &version, items);
     }
 
     /// Notes where `items` were at `version`, for the step whose first
     /// event is `step`, where this has `version` ([`at`](Self::at)).
-    pub(crate) fn note_at<T: Clone>(&mut self, log: &OpLog<T>, step: Lv, version: &[Lv], items: &[Lv]) {
+    pub(crate) fn note_at<T: Clone>(&mut self, log: Log<'_, T>, step: Lv, version: &[Lv], items: &[Lv]) {
         for &item in items {
             if self.anchors.contains_key(&(step, item)) {
                 continue;
@@ -304,7 +305,7 @@ impl ListState {
     }
 
     /// Where `item` was at `version`, if this has `version`.
-    fn anchor_at<T: Clone>(&self, log: &OpLog<T>, item: Lv, version: &[Lv]) -> Option<Anchor> {
+    fn anchor_at<T: Clone>(&self, log: Log<'_, T>, item: Lv, version: &[Lv]) -> Option<Anchor> {
         let (lists, placed) = self.at(version)?;
         let showing = if log.is_node(item) {
             placed.get(&item).map(|at| (at.list, at.place))
@@ -360,7 +361,7 @@ impl ListState {
 /// reading the kept places instead of the history: `parents` must be the
 /// log's version, with every event taken in.
 impl ListState {
-    fn check<T>(&self, log: &OpLog<T>, parents: &[Lv]) {
+    fn check<T>(&self, log: Log<'_, T>, parents: &[Lv]) {
         assert_eq!(self.seen, log.len(), "the lists are caught up with the log");
         debug_assert_eq!(parents, log.version(), "a write at the latest version");
     }
@@ -375,21 +376,21 @@ impl ListState {
         index: usize,
         values: Vec<Value>,
     ) -> Vec<Lv> {
-        self.check(log, parents);
+        self.check(log.view(), parents);
         // The items it touches: each new one, which didn't show before
         // the step, or the node a reference to it puts here.
         let first = log.len();
         let nodes: Vec<Lv> = values
             .iter()
             .filter_map(|v| match v {
-                Value::Ref(node) if log.is_node(*node) => Some(*node),
+                Value::Ref(node) if log.view().is_node(*node) => Some(*node),
                 _ => None,
             })
             .collect();
-        self.note(log, agent, false, &nodes);
-        let (step, _) = Self::step_of(log, agent, false);
+        self.note(log.view(), agent, false, &nodes);
+        let (step, _) = Self::step_of(log.view(), agent, false);
         for (k, v) in values.iter().enumerate() {
-            if !matches!(v, Value::Ref(node) if log.is_node(*node)) {
+            if !matches!(v, Value::Ref(node) if log.view().is_node(*node)) {
                 self.anchors.entry((step, first + k)).or_insert(Anchor::Absent);
             }
         }
@@ -412,10 +413,10 @@ impl ListState {
 
     /// As [`OpLog::list_remove`].
     pub fn remove<T: Clone>(&mut self, log: &mut OpLog<T>, list: Lv, agent: AgentId, parents: &[Lv], index: usize) -> Vec<Lv> {
-        self.check(log, parents);
+        self.check(log.view(), parents);
         let item = self.shown(list).get(index).expect("an item at the index").item;
-        self.note(log, agent, log.is_node(item), &[item]);
-        if !log.is_node(item) {
+        self.note(log.view(), agent, log.view().is_node(item), &[item]);
+        if !log.view().is_node(item) {
             return log.delete_places(agent, parents, &self.places_in(list, item));
         }
         let mut places: Vec<(Lv, Place)> = Vec::new();
@@ -454,9 +455,9 @@ impl ListState {
         from: usize,
         to: usize,
     ) -> Vec<Lv> {
-        self.check(log, parents);
+        self.check(log.view(), parents);
         let shown = self.shown(list).get(from).expect("an item at the index").clone();
-        self.note(log, agent, true, &[shown.item]);
+        self.note(log.view(), agent, true, &[shown.item]);
         let pos = self.pos(list, to, Some(shown.item));
         log.begin_group(agent);
         let v = log.delete_places(agent, parents, &self.places_in(list, shown.item));
@@ -466,7 +467,7 @@ impl ListState {
     }
 
     /// As [`OpLog::can_place`].
-    pub fn can_place<T: Clone>(&self, log: &OpLog<T>, node: Lv, list: Lv) -> bool {
+    pub fn can_place<T: Clone>(&self, log: Log<'_, T>, node: Lv, list: Lv) -> bool {
         !log.would_cycle(node, list, &self.placed)
     }
 
@@ -480,9 +481,9 @@ impl ListState {
         list: Lv,
         index: usize,
     ) -> Vec<Lv> {
-        self.check(log, parents);
+        self.check(log.view(), parents);
         let at = *self.placed.get(&node).expect("a node in the tree");
-        assert!(self.can_place(log, node, list), "a node under itself");
+        assert!(self.can_place(log.view(), node, list), "a node under itself");
         if at.list == list {
             let from = self
                 .shown(list)

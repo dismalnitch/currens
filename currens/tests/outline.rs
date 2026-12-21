@@ -23,7 +23,7 @@ impl Replica {
     }
 
     fn merge(&mut self, log: &OpLog<char>, to: &[Lv]) -> Vec<Ambiguity> {
-        for c in self.books.merge(log, to) {
+        for c in self.books.merge(log.view(), to) {
             c.apply(&mut self.doc);
         }
         self.books.take_ambiguities()
@@ -242,7 +242,7 @@ fn headless_sections_are_saved_with_the_books() {
     let v = log.add_delete(a, &v, 5..6);
     r.merge(&log, &v);
     let mut file = currens::file::create();
-    currens::file::save(&mut file, &log, 0, r.doc.iter().cloned(), &r.books);
+    currens::file::save(&mut file, log.view(), 0, r.doc.iter().cloned(), &r.books);
     let loaded = currens::file::load::<char>(&file).unwrap();
     let back = loaded.snapshot.unwrap().accountant;
     assert_eq!(back.sections(), r.books.sections());
@@ -300,7 +300,7 @@ fn history(actions: &[Action]) -> (OpLog<char>, Vec<Vec<Lv>>) {
             Action::Merge(a, b) => versions[a] = log.union(&versions[a], &versions[b]),
             Action::Edit(w, edit) => {
                 let v = versions[w].clone();
-                let len = copies::checkout(&log, &v).len();
+                let len = copies::checkout(log.view(), &v).len();
                 let agent = agents[w];
                 versions[w] = match edit {
                     Edit::Insert(p, c) => log.add_insert(agent, &v, p.index(len + 1), [c]),
@@ -321,7 +321,7 @@ fn history(actions: &[Action]) -> (OpLog<char>, Vec<Vec<Lv>>) {
                         let deletes: Vec<Lv> = (0..log.len())
                             .filter(|&lv| {
                                 log.contains(&v, lv)
-                                    && matches!(log.event(lv).op, Op::Delete { .. })
+                                    && matches!(log.view().event(lv).op, Op::Delete { .. })
                             })
                             .collect();
                         if deletes.is_empty() {
@@ -347,7 +347,7 @@ fn history(actions: &[Action]) -> (OpLog<char>, Vec<Vec<Lv>>) {
 fn describe(log: &OpLog<char>) -> String {
     (0..log.len())
         .map(|lv| {
-            let e = log.event(lv);
+            let e = log.view().event(lv);
             format!("{lv}: {:?} after {:?}\n", e.op, e.parents)
         })
         .collect()
@@ -404,8 +404,8 @@ proptest! {
                 open.sort_unstable();
                 prop_assert_eq!(&open, &r.books.headless(), "open ambiguities at {:?}\n{}", r.books.version(), describe(&log));
                 let at = r.books.version().to_vec();
-                prop_assert_eq!(&r.doc, &copies::checkout(&log, &at), "text at {:?}\n{}", at, describe(&log));
-                let levels = copies::levels(&log, &at);
+                prop_assert_eq!(&r.doc, &copies::checkout(log.view(), &at), "text at {:?}\n{}", at, describe(&log));
+                let levels = copies::levels(log.view(), &at);
                 for item in 0..log.len() {
                     prop_assert_eq!(r.books.level(item), levels.get(&item).copied().unwrap_or(0), "level of {} at {:?}\n{}", item, at, describe(&log));
                 }
@@ -413,7 +413,7 @@ proptest! {
                 let sections = r.books.sections();
                 prop_assert!(sections.windows(2).all(|w| w[0].pos <= w[1].pos));
                 prop_assert!(sections.iter().all(|s| s.pos <= r.doc.len()));
-                let ids = copies::identities(&log, &at);
+                let ids = copies::identities(log.view(), &at);
                 for s in &sections {
                     if s.start == Start::Heading {
                         prop_assert_eq!(ids[s.pos], s.item);

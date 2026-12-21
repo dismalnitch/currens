@@ -49,19 +49,19 @@ fn frac(len: usize, f: u16) -> usize {
 
 /// Checks a replica's document against a fresh checkout and the reference.
 fn verify(r: &Replica) -> Result<(), String> {
-    let fresh = r.log.checkout(&r.version);
+    let fresh = r.log.view().checkout(&r.version);
     if r.doc != fresh {
         return Err(format!(
             "{}: kept {:?}, fresh checkout {fresh:?}",
             r.name, r.doc
         ));
     }
-    let slow = reference::checkout(&r.log, &r.version);
+    let slow = reference::checkout(r.log.view(), &r.version);
     if r.doc != slow {
         return Err(format!("{}: walk {:?}, reference {slow:?}", r.name, r.doc));
     }
     let kept: Vec<Lv> = (0..r.ids.len()).map(|k| r.ids.item(k)).collect();
-    let truth = reference::identities(&r.log, &r.version);
+    let truth = reference::identities(r.log.view(), &r.version);
     if kept != truth {
         return Err(format!(
             "{}: identities {kept:?}, reference {truth:?}",
@@ -95,25 +95,25 @@ fn sync(replicas: &mut [Replica], r: usize, from: usize) {
     }
     let (theirs, their_version) = (replicas[from].log.clone(), replicas[from].version.clone());
     let me = &mut replicas[r];
-    me.log.pull(&theirs);
+    me.log.pull(theirs.view());
     let theirs_here = me
         .log
-        .translate(&theirs, &their_version)
+        .view().translate(theirs.view(), &their_version)
         .expect("just pulled");
     let before = me.version.clone();
     me.version = me.log.union(&before, &theirs_here);
-    let changes = me.log.changes_with(&before, &me.version, &mut me.ids);
+    let changes = me.log.view().changes_with(&before, &me.version, &mut me.ids);
     // The fast walk and the simple one must agree change for change, not
     // just on the document they lead to; and knowing identities changes
     // nothing but the cost.
     assert_eq!(
         changes,
-        me.log.changes_simple(&before, &me.version),
+        me.log.view().changes_simple(&before, &me.version),
         "the tree walk and the list walk differ"
     );
     assert_eq!(
         changes,
-        me.log.changes(&before, &me.version),
+        me.log.view().changes(&before, &me.version),
         "identities changed the changes"
     );
     for change in changes {
@@ -171,7 +171,7 @@ fn run(replicas: usize, acts: &[Act]) -> Result<(), String> {
             Act::Fetch { r, from } => {
                 if r != from {
                     let theirs = reps[from].log.clone();
-                    reps[r].log.pull(&theirs);
+                    reps[r].log.pull(theirs.view());
                 }
                 r
             }
@@ -194,7 +194,7 @@ fn run(replicas: usize, acts: &[Act]) -> Result<(), String> {
             Act::Undo { r, pick, n } => {
                 let rep = &mut reps[r];
                 let is_delete =
-                    |log: &OpLog<u32>, lv: Lv| matches!(log.event(lv).op, Op::Delete { .. });
+                    |log: &OpLog<u32>, lv: Lv| matches!(log.view().event(lv).op, Op::Delete { .. });
                 let deletes: Vec<Lv> = (0..rep.log.len())
                     .filter(|&lv| is_delete(&rep.log, lv) && rep.log.contains(&rep.version, lv))
                     .collect();
@@ -212,13 +212,13 @@ fn run(replicas: usize, acts: &[Act]) -> Result<(), String> {
                     rep.version = rep.log.add_undelete(agent, &before, targets);
                     // The editor doesn't know where undone text goes: the
                     // walk does.
-                    let changes = rep.log.changes_with(&before, &rep.version, &mut rep.ids);
+                    let changes = rep.log.view().changes_with(&before, &rep.version, &mut rep.ids);
                     assert_eq!(
                         changes,
-                        rep.log.changes_simple(&before, &rep.version),
+                        rep.log.view().changes_simple(&before, &rep.version),
                         "the tree walk and the list walk differ on an undo"
                     );
-                    assert_eq!(changes, rep.log.changes(&before, &rep.version));
+                    assert_eq!(changes, rep.log.view().changes(&before, &rep.version));
                     for change in changes {
                         rep.anchors.apply(&change);
                         change.apply(&mut rep.doc);
@@ -288,11 +288,11 @@ fn concurrent_inserts_at_one_place() {
 
     let va = a.add_insert(alice, &base, 1, "A".chars());
     let vb = b.add_insert(bob, &base, 1, "B".chars());
-    a.pull(&b);
-    b.pull(&a);
-    let both_a = a.union(&va, &a.translate(&b, &vb).unwrap());
-    let both_b = b.union(&vb, &b.translate(&a, &va).unwrap());
-    let text = |log: &OpLog<char>, v: &[Lv]| log.checkout(v).into_iter().collect::<String>();
+    a.pull(b.view());
+    b.pull(a.view());
+    let both_a = a.union(&va, &a.view().translate(b.view(), &vb).unwrap());
+    let both_b = b.union(&vb, &b.view().translate(a.view(), &va).unwrap());
+    let text = |log: &OpLog<char>, v: &[Lv]| log.view().checkout(v).into_iter().collect::<String>();
     assert_eq!(text(&a, &both_a), "xABz");
     assert_eq!(text(&b, &both_b), "xABz");
 }
@@ -309,12 +309,12 @@ fn insert_inside_a_concurrent_delete() {
 
     let va = a.add_delete(alice, &base, 1..4); // "ho"
     let vb = b.add_insert(bob, &base, 2, "X".chars()); // "heXllo"
-    a.pull(&b);
-    let both = a.union(&va, &a.translate(&b, &vb).unwrap());
-    let text: String = a.checkout(&both).into_iter().collect();
+    a.pull(b.view());
+    let both = a.union(&va, &a.view().translate(b.view(), &vb).unwrap());
+    let text: String = a.view().checkout(&both).into_iter().collect();
     assert_eq!(text, "hXo");
     assert_eq!(
-        reference::checkout(&a, &both)
+        reference::checkout(a.view(), &both)
             .into_iter()
             .collect::<String>(),
         "hXo"
@@ -322,17 +322,17 @@ fn insert_inside_a_concurrent_delete() {
 }
 
 fn text(log: &OpLog<char>, v: &[Lv]) -> String {
-    log.checkout(v).into_iter().collect()
+    log.view().checkout(v).into_iter().collect()
 }
 
 /// The events items came from in a change list's inserts, in order, by
 /// agent and sequence number, so they compare across logs.
 fn revived(log: &OpLog<char>, from: &[Lv], to: &[Lv]) -> Vec<(String, u64)> {
     let mut out = Vec::new();
-    for change in log.changes(from, to) {
+    for change in log.view().changes(from, to) {
         if let currens::Change::Insert { items, first, .. } = change {
             for k in 0..items.len() {
-                let e = log.event(first + k);
+                let e = log.view().event(first + k);
                 out.push((log.agent_name(e.agent).to_string(), e.seq));
             }
         }
@@ -357,9 +357,9 @@ fn undo_brings_back_the_same_items() {
     // Bob had the delete; the undo reaches him later.
     let mut b: OpLog<char> = OpLog::new();
     b.agent("bob");
-    b.pull(&a);
-    let bob_gone = b.translate(&a, &gone).unwrap();
-    let bob_undone = b.translate(&a, &undone).unwrap();
+    b.pull(a.view());
+    let bob_gone = b.view().translate(a.view(), &gone).unwrap();
+    let bob_undone = b.view().translate(a.view(), &undone).unwrap();
     assert_eq!(revived(&b, &bob_gone, &bob_undone), alices);
 }
 
@@ -375,11 +375,11 @@ fn concurrent_undos_of_one_delete_agree() {
     let deletes: Vec<Lv> = (gone[0] - 2..=gone[0]).collect();
     let va = a.add_undelete(alice, &gone, deletes.clone());
     let vb = b.add_undelete(bob, &gone, deletes);
-    a.pull(&b);
-    let both = a.union(&va, &a.translate(&b, &vb).unwrap());
+    a.pull(b.view());
+    let both = a.union(&va, &a.view().translate(b.view(), &vb).unwrap());
     assert_eq!(text(&a, &both), "hello");
-    let mut doc = a.checkout(&va);
-    for change in a.changes(&va, &both) {
+    let mut doc = a.view().checkout(&va);
+    for change in a.view().changes(&va, &both) {
         change.apply(&mut doc);
     }
     assert_eq!(doc.into_iter().collect::<String>(), "hello");
@@ -396,11 +396,11 @@ fn undo_against_a_concurrent_delete() {
     let gone = a.add_delete(alice, &typed, 1..4);
     let vb = b.add_delete(bob, &typed, 3..4);
     let undone = a.add_undelete(alice, &gone, gone[0] - 2..=gone[0]);
-    a.pull(&b);
-    let both = a.union(&undone, &a.translate(&b, &vb).unwrap());
+    a.pull(b.view());
+    let both = a.union(&undone, &a.view().translate(b.view(), &vb).unwrap());
     assert_eq!(text(&a, &both), "helo");
     assert_eq!(
-        reference::checkout(&a, &both)
+        reference::checkout(a.view(), &both)
             .into_iter()
             .collect::<String>(),
         "helo"
@@ -432,7 +432,7 @@ fn undo_of_old_text_keeps_identity() {
     let gone = a.add_delete(alice, &v, 4..10);
     v = gone.clone();
     for k in 0..50 {
-        let len = a.checkout(&v).len();
+        let len = a.view().checkout(&v).len();
         v = a.add_insert(alice, &v, len, format!(" {k}").chars());
     }
     let undone = a.add_undelete(alice, &v, gone[0] - 5..=gone[0]);
@@ -442,7 +442,7 @@ fn undo_of_old_text_keeps_identity() {
     // And from nothing, as a checkout sees it.
     assert_eq!(
         text(&a, &undone),
-        reference::checkout(&a, &undone)
+        reference::checkout(a.view(), &undone)
             .into_iter()
             .collect::<String>()
     );

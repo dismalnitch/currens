@@ -29,7 +29,7 @@ impl Writer {
     }
 
     fn merge(&mut self, log: &OpLog<char>, to: &[Lv]) {
-        let changes = self.books.merge(log, to);
+        let changes = self.books.merge(log.view(), to);
         self.apply(changes);
     }
 
@@ -184,7 +184,7 @@ fn ranges_round_trip_in_chunks() {
     let v = log.set_range(a, &v, id, Some("flashback"));
     log.set_range(a, &v, id, None);
     let mut all = Vec::new();
-    log.encode_chunk(0..log.len(), &mut all);
+    log.view().encode_chunk(0..log.len(), &mut all);
     let text = String::from_utf8_lossy(&all);
     assert!(text.contains(
         r#"{"range_add":{"start":{"agent":"alice","seq":0},"end":{"agent":"alice","seq":2},"tag":"POV: Ann"}}"#
@@ -192,7 +192,7 @@ fn ranges_round_trip_in_chunks() {
     assert!(text.contains(r#"{"range_set":{"range":{"agent":"alice","seq":3},"tag":null}}"#));
     let same = |back: &OpLog<char>| {
         for lv in 0..log.len() {
-            assert_eq!(format!("{:?}", back.event(lv)), format!("{:?}", log.event(lv)));
+            assert_eq!(format!("{:?}", back.view().event(lv)), format!("{:?}", log.view().event(lv)));
         }
     };
     let mut back = OpLog::<char>::new();
@@ -200,8 +200,8 @@ fn ranges_round_trip_in_chunks() {
     same(&back);
     // Split: the range set names a range from the chunk before.
     let (mut one, mut two) = (Vec::new(), Vec::new());
-    log.encode_chunk(0..4, &mut one);
-    log.encode_chunk(4..log.len(), &mut two);
+    log.view().encode_chunk(0..4, &mut one);
+    log.view().encode_chunk(4..log.len(), &mut two);
     let mut back = OpLog::<char>::new();
     assert_eq!(back.decode_chunk(&one), Ok(4));
     assert_eq!(back.decode_chunk(&two), Ok(2));
@@ -216,7 +216,7 @@ fn a_range_naming_what_it_cant_is_refused() {
     let v = log.add_insert(a, &[], 0, "ab".chars());
     log.add_range(a, &v, 0, 1, "t");
     let mut good = Vec::new();
-    log.encode_chunk(0..log.len(), &mut good);
+    log.view().encode_chunk(0..log.len(), &mut good);
     let swap = |from: &str, to: &str| {
         // The JSON's length is one byte here, so keep it the same length.
         assert_eq!(from.len(), to.len());
@@ -273,9 +273,9 @@ fn acts() -> impl Strategy<Value = Vec<Act>> {
 type Shown = (Lv, Option<(String, std::ops::Range<usize>)>);
 
 fn naive(log: &OpLog<char>, version: &[Lv]) -> Vec<Shown> {
-    let ids = copies::identities(log, version);
+    let ids = copies::identities(log.view(), version);
     let pos = |item: Lv| ids.iter().position(|&i| i == item);
-    ranges::reference(log, version)
+    ranges::reference(log.view(), version)
         .into_iter()
         .filter_map(|(id, s, e, tag)| {
             let (s, e) = (pos(s)?, pos(e)?);
@@ -328,7 +328,7 @@ proptest! {
                     ws[w].merge(&log, &v);
                 }
                 Act::Set(_, k, t) => {
-                    let known: Vec<Lv> = ranges::reference(&log, &v).into_iter().map(|r| r.0).collect();
+                    let known: Vec<Lv> = ranges::reference(log.view(), &v).into_iter().map(|r| r.0).collect();
                     if !known.is_empty() {
                         let id = known[k.index(known.len())];
                         let tag = t.map(|t| format!("t{t}"));
@@ -355,7 +355,7 @@ proptest! {
             }
             // The replica that acted, against where its ranges' ends are.
             let at = ws[w].books.version().to_vec();
-            prop_assert_eq!(&ws[w].doc, &copies::checkout(&log, &at));
+            prop_assert_eq!(&ws[w].doc, &copies::checkout(log.view(), &at));
             for (id, want) in naive(&log, &at) {
                 let got = ws[w].books.range(id).map(|r| (r.tag, r.span));
                 prop_assert_eq!(got, want, "range {} at {:?}", id, at);
@@ -378,9 +378,9 @@ proptest! {
         prop_assert_eq!(pick(&ws[1]), pick(&ws[2]));
         // And the whole history through a chunk: the same events.
         let mut bytes = Vec::new();
-        log.encode_chunk(0..log.len(), &mut bytes);
+        log.view().encode_chunk(0..log.len(), &mut bytes);
         let mut back = OpLog::<char>::new();
         prop_assert_eq!(back.decode_chunk(&bytes), Ok(log.len()));
-        prop_assert_eq!(ranges::reference(&back, &all), ranges::reference(&log, &all));
+        prop_assert_eq!(ranges::reference(back.view(), &all), ranges::reference(log.view(), &all));
     }
 }

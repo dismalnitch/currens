@@ -120,7 +120,7 @@ impl Sequence<char> for Text {
 /// The document at the tip, in a rope: one rope edit per change.
 fn checkout(log: &OpLog<char>) -> Rope {
     let mut text = Text(Rope::new());
-    for change in log.changes(&[], log.version()) {
+    for change in log.view().changes(&[], log.version()) {
         change.apply(&mut text);
     }
     text.0
@@ -173,7 +173,7 @@ fn main() {
         });
         if let Ok(n) = std::env::var("WALKS") {
             for _ in 0..n.parse::<usize>().unwrap() {
-                std::hint::black_box(ours.changes(&[], ours.version()));
+                std::hint::black_box(ours.view().changes(&[], ours.version()));
             }
             continue;
         }
@@ -182,7 +182,7 @@ fn main() {
             // of the same trace; and back again, checked.
             let start = Instant::now();
             let mut chunk = Vec::new();
-            ours.encode_chunk(0..ours.len(), &mut chunk);
+            ours.view().encode_chunk(0..ours.len(), &mut chunk);
             let encode = start.elapsed();
             let start = Instant::now();
             let mut back: OpLog<char> = OpLog::new();
@@ -204,7 +204,7 @@ fn main() {
         }
         if std::env::var("SPLIT").is_ok() {
             let start = Instant::now();
-            let changes = ours.changes(&[], ours.version());
+            let changes = ours.view().changes(&[], ours.version());
             let walk = start.elapsed();
             let start = Instant::now();
             std::hint::black_box(checkout(&ours));

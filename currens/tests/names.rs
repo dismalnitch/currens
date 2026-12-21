@@ -12,7 +12,7 @@ fn named() -> (OpLog<char>, Vec<u8>) {
     log.add_insert(a, &[], 0, "xy".chars());
     log.end_group(a);
     let mut bytes = Vec::new();
-    log.encode_chunk(0..log.len(), &mut bytes);
+    log.view().encode_chunk(0..log.len(), &mut bytes);
     (log, bytes)
 }
 
@@ -47,7 +47,7 @@ fn an_action_rides_beside_its_step_end_and_a_user_beside_its_agent() {
     assert_eq!(back.step_history(), log.step_history());
     // And through pull.
     let mut pulled = OpLog::<char>::new();
-    pulled.pull(&back);
+    pulled.pull(back.view());
     let a = pulled.agent("a");
     assert_eq!(pulled.step_name(a, 1), back.step_name(a, 1));
     assert_eq!(pulled.user(a), Some("ana"));

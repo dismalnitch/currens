@@ -96,7 +96,7 @@ fn apart(
     edits: usize,
 ) -> (OpLog<char>, Vec<Lv>, Vec<Lv>, Vec<Vec<Lv>>) {
     let (a, b) = (log.agent("a"), log.agent("b"));
-    let len = log.checkout(v).len();
+    let len = log.view().checkout(v).len();
     let mut rng = Rng(11);
     let (mut va, mut vb) = (v.to_vec(), v.to_vec());
     let mut steps = Vec::new();
@@ -114,10 +114,10 @@ fn apart(
 /// (and so its blocks) at its own version first.
 fn merge(log: &OpLog<char>, va: &[Lv], vb: &[Lv]) -> Duration {
     let mut ids = Identities::new();
-    log.changes_with(&[], va, &mut ids);
+    log.view().changes_with(&[], va, &mut ids);
     best(3, || {
         let mut kept = ids.clone();
-        std::hint::black_box(log.changes_with(va, vb, &mut kept));
+        std::hint::black_box(log.view().changes_with(va, vb, &mut kept));
     })
 }
 
@@ -125,13 +125,13 @@ fn merge(log: &OpLog<char>, va: &[Lv], vb: &[Lv]) -> Duration {
 /// then each of its own edits recorded as it made them.
 fn merge_books(log: &OpLog<char>, v: &[Lv], steps: &[Vec<Lv>], vb: &[Lv]) -> Duration {
     let mut books = Accountant::new();
-    books.merge(log, v);
+    books.merge(log.view(), v);
     for step in steps {
-        books.record(log, step);
+        books.record(log.view(), step);
     }
     best(3, || {
         let mut kept = books.clone();
-        std::hint::black_box(kept.merge(log, vb));
+        std::hint::black_box(kept.merge(log.view(), vb));
     })
 }
 
@@ -152,7 +152,7 @@ fn main() {
         for moves in [0, 100] {
             let (log, v) = book(chars, moves);
             let checkout = best(3, || {
-                std::hint::black_box(log.checkout(&v));
+                std::hint::black_box(log.view().checkout(&v));
             });
             let (live_log, la, lb, steps) = apart(log.clone(), &v, 10);
             let live = merge(&live_log, &la, &lb);

@@ -29,6 +29,7 @@
 use mamre::codec::{Codec, DecodeError, get_frame, get_usize, put_frame, put_usize};
 
 use crate::accountant::Accountant;
+use crate::oplog::Log;
 use crate::encode::dump_chunk;
 use crate::ext::{self, SnapshotExt};
 use crate::oplog::OpLog;
@@ -82,7 +83,7 @@ pub fn create() -> Vec<u8> {
 /// Returns how many events the file now holds: the next save's `saved`.
 pub fn save<T: Clone + Codec>(
     file: &mut Vec<u8>,
-    log: &OpLog<T>,
+    log: Log<'_, T>,
     saved: usize,
     doc: impl IntoIterator<Item = T>,
     accountant: &Accountant,
@@ -112,7 +113,7 @@ pub fn save<T: Clone + Codec>(
 /// snapshot is older than its history reads the events after the snapshot
 /// again ([`Loaded::snapshot`]), so it costs those. Returns how many events
 /// the file now holds.
-pub fn save_events<T: Clone + Codec>(file: &mut Vec<u8>, log: &OpLog<T>, saved: usize) -> usize {
+pub fn save_events<T: Clone + Codec>(file: &mut Vec<u8>, log: Log<'_, T>, saved: usize) -> usize {
     if saved < log.len() {
         let mut body = Vec::new();
         log.encode_chunk(saved..log.len(), &mut body);
@@ -303,17 +304,17 @@ mod tests {
             let me = log.agent("me");
             let mut books = Accountant::new();
             let v = log.add_insert(me, &[], 0, text.chars());
-            books.merge(&log, &v);
+            books.merge(log.view(), &v);
             let doc: Vec<char> = text.chars().collect();
 
             let mut streamed = create();
-            save(&mut streamed, &log, 0, text.chars(), &books);
+            save(&mut streamed, log.view(), 0, text.chars(), &books);
 
             // As it was: the items in a Vec, written as a slice.
             let mut collected = create();
             if log.len() > 0 {
                 let mut body = Vec::new();
-                log.encode_chunk(0..log.len(), &mut body);
+                log.view().encode_chunk(0..log.len(), &mut body);
                 record(&mut collected, CHUNK, &body);
             }
             let mut body = Vec::new();
@@ -335,9 +336,9 @@ mod tests {
         let mut books = Accountant::new();
         let v = log.add_insert(a, &[], 0, "hello".chars());
         let v = log.add_delete(a, &v, 1..2);
-        books.merge(&log, &v);
+        books.merge(log.view(), &v);
         let mut file = create();
-        save(&mut file, &log, 0, "hllo".chars(), &books);
+        save(&mut file, log.view(), 0, "hllo".chars(), &books);
         let shown = dump::<char>(&file).unwrap();
         assert_eq!(shown["version"], 1);
         let records = shown["records"].as_array().unwrap();
@@ -363,9 +364,9 @@ mod tests {
         let mut books = Accountant::new();
         let v = log.add_insert(a, &[], 0, "hi ".chars());
         let v = log.add_paste(a, &v, 3, &[0, 1]);
-        books.merge(&log, &v);
+        books.merge(log.view(), &v);
         let mut file = create();
-        save(&mut file, &log, 0, "hi hi".chars(), &books);
+        save(&mut file, log.view(), 0, "hi hi".chars(), &books);
         let shown = dump::<char>(&file).unwrap();
         let runs = shown["records"][0]["runs"].as_array().unwrap().clone();
         assert_eq!(runs[0]["op"]["insert"]["items"], "hi ");
@@ -376,7 +377,7 @@ mod tests {
             ]}})
         );
         let loaded = load::<char>(&file).unwrap();
-        assert_eq!(loaded.log.source(4), Some(1));
+        assert_eq!(loaded.log.view().source(4), Some(1));
     }
 
     /// The last document reads without the history when the file ends in
@@ -387,23 +388,23 @@ mod tests {
         let a = log.agent("a");
         let mut books = Accountant::new();
         let v = log.add_insert(a, &[], 0, "hello".chars());
-        books.merge(&log, &v);
+        books.merge(log.view(), &v);
         let mut file = create();
         assert_eq!(last_document::<char>(&file), Ok(None), "no snapshot");
-        let saved = save(&mut file, &log, 0, "hello".chars(), &books);
+        let saved = save(&mut file, log.view(), 0, "hello".chars(), &books);
         let hello: Vec<char> = "hello".chars().collect();
         assert_eq!(last_document::<char>(&file), Ok(Some(hello.clone())));
 
         let v = log.add_delete(a, &v, 0..1);
-        books.merge(&log, &v);
+        books.merge(log.view(), &v);
         let whole = file.len();
-        save(&mut file, &log, saved, "ello".chars(), &books);
+        save(&mut file, log.view(), saved, "ello".chars(), &books);
         assert_eq!(last_document::<char>(&file), Ok(Some("ello".chars().collect())));
 
         // Cut off after the second save's chunk: the snapshot is behind.
         let mut chunk_only = file[..whole].to_vec();
         let mut body = Vec::new();
-        log.encode_chunk(saved..log.len(), &mut body);
+        log.view().encode_chunk(saved..log.len(), &mut body);
         record(&mut chunk_only, CHUNK, &body);
         assert_eq!(last_document::<char>(&chunk_only), Ok(None));
         // Cut off partway through the second snapshot.
@@ -418,9 +419,9 @@ mod tests {
         let a = log.agent("a");
         let mut books = Accountant::new();
         let v = log.add_insert(a, &[], 0, "hi".chars());
-        books.merge(&log, &v);
+        books.merge(log.view(), &v);
         let mut file = create();
-        save(&mut file, &log, 0, "hi".chars(), &books);
+        save(&mut file, log.view(), 0, "hi".chars(), &books);
         let last = file.len() - 1;
         file[last] ^= 1;
         let shown = dump::<char>(&file).unwrap();
@@ -436,10 +437,10 @@ mod tests {
         let a = log.agent("a");
         let mut books = Accountant::new();
         let v = log.add_insert(a, &[], 0, "hi".chars());
-        books.merge(&log, &v);
+        books.merge(log.view(), &v);
         let mut file = create();
         let mut body = Vec::new();
-        log.encode_chunk(0..log.len(), &mut body);
+        log.view().encode_chunk(0..log.len(), &mut body);
         record(&mut file, CHUNK, &body);
         let mut body = Vec::new();
         put_usize(&mut body, 2);
@@ -466,9 +467,9 @@ mod tests {
         let v = log.add_mark(a, &v, 4, 1);
         let v = log.add_delete(a, &v, 4..5);
         let mut books = Accountant::new();
-        books.merge(&log, &v);
+        books.merge(log.view(), &v);
         let mut file = create();
-        save(&mut file, &log, 0, "abcdf".chars(), &books);
+        save(&mut file, log.view(), 0, "abcdf".chars(), &books);
         let loaded = load::<char>(&file).unwrap();
         assert!(!loaded.damaged);
         let back = loaded.snapshot.unwrap().accountant;
@@ -488,10 +489,10 @@ mod tests {
         let a = log.agent("a");
         let mut books = Accountant::new();
         let v = log.add_insert(a, &[], 0, "hi".chars());
-        books.merge(&log, &v);
+        books.merge(log.view(), &v);
         let mut file = create();
         let mut body = Vec::new();
-        log.encode_chunk(0..log.len(), &mut body);
+        log.view().encode_chunk(0..log.len(), &mut body);
         record(&mut file, CHUNK, &body);
         let mut body = Vec::new();
         put_usize(&mut body, 2);

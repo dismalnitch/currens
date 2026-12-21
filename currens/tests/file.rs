@@ -48,7 +48,7 @@ fn frac(len: usize, f: u16) -> usize {
 
 /// Merges `to` in: a local edit, or what came from elsewhere.
 fn advance(rep: &mut Replica, to: &[Lv]) {
-    for change in rep.books.merge(&rep.log, to) {
+    for change in rep.books.merge(rep.log.view(), to) {
         change.apply(&mut rep.doc);
     }
 }
@@ -78,7 +78,7 @@ fn act(reps: &mut [Replica], act: &Act, next: &mut u32) {
                 .log
                 .add_insert(agent, rep.books.version(), pos, items.clone());
             rep.doc.splice(pos..pos, items);
-            rep.books.record(&rep.log, &v);
+            rep.books.record(rep.log.view(), &v);
             assert_eq!(rep.books.len(), rep.doc.len());
         }
         Act::Delete { r, a, b } => {
@@ -91,14 +91,14 @@ fn act(reps: &mut [Replica], act: &Act, next: &mut u32) {
                     .log
                     .add_delete(agent, rep.books.version(), range.clone());
                 rep.doc.drain(range);
-                rep.books.record(&rep.log, &v);
+                rep.books.record(rep.log.view(), &v);
             }
         }
         Act::Undo { r, pick } => {
             let rep = &mut reps[r];
             let deletes: Vec<Lv> = (0..rep.log.len())
                 .filter(|&lv| {
-                    matches!(rep.log.event(lv).op, Op::Delete { .. })
+                    matches!(rep.log.view().event(lv).op, Op::Delete { .. })
                         && rep.log.contains(rep.books.version(), lv)
                 })
                 .collect();
@@ -113,10 +113,10 @@ fn act(reps: &mut [Replica], act: &Act, next: &mut u32) {
             if r != from {
                 let theirs = reps[from].clone();
                 let rep = &mut reps[r];
-                rep.log.pull(&theirs.log);
+                rep.log.pull(theirs.log.view());
                 let v = rep
                     .log
-                    .translate(&theirs.log, theirs.books.version())
+                    .view().translate(theirs.log.view(), theirs.books.version())
                     .unwrap();
                 advance(rep, &v);
             }
@@ -153,12 +153,12 @@ type Events = Vec<((String, u64), Vec<(String, u64)>, String)>;
 
 fn events(log: &OpLog<char>) -> Events {
     let stable = |lv: Lv| {
-        let e = log.event(lv);
+        let e = log.view().event(lv);
         (log.agent_name(e.agent).to_string(), e.seq)
     };
     (0..log.len())
         .map(|lv| {
-            let e = log.event(lv);
+            let e = log.view().event(lv);
             let mut parents: Vec<_> = e.parents.iter().map(|&p| stable(p)).collect();
             parents.sort();
             let op = match e.op {
@@ -222,7 +222,7 @@ fn run(acts: &[Act]) -> (Vec<u8>, Vec<(usize, usize, State, Events)>) {
         act(&mut reps, a, &mut next);
         if let Act::Save = a {
             let r = &reps[0];
-            saved = file::save(&mut bytes, &r.log, saved, r.doc.iter().copied(), &r.books);
+            saved = file::save(&mut bytes, r.log.view(), saved, r.doc.iter().copied(), &r.books);
             saves.push((
                 bytes.len(),
                 saved,
@@ -253,7 +253,7 @@ proptest! {
         prop_assert_eq!(&events(&loaded.log), log_events, "the same events, numbered the same");
         let got = loaded_state(&loaded).unwrap();
         prop_assert_eq!(&got, want);
-        prop_assert_eq!(loaded.log.checkout(&got.version), got.doc);
+        prop_assert_eq!(loaded.log.view().checkout(&got.version), got.doc);
     }
 
     /// Cut off at any byte, a file loads as far as it was good: every save
@@ -310,15 +310,15 @@ proptest! {
         // pulled from a log holding just that prefix.
         let k = split.index(full.len() + 1);
         let mut prefix_bytes = Vec::new();
-        full.encode_chunk(0..k, &mut prefix_bytes);
+        full.view().encode_chunk(0..k, &mut prefix_bytes);
         let mut behind: OpLog<char> = OpLog::new();
         behind.agent("someone else");
         behind.decode_chunk(&prefix_bytes).unwrap();
         let mut pulled = behind.clone();
-        pulled.pull(&full);
+        pulled.pull(full.view());
 
         let mut chunk = Vec::new();
-        full.encode_chunk(k..full.len(), &mut chunk);
+        full.view().encode_chunk(k..full.len(), &mut chunk);
         prop_assert_eq!(behind.decode_chunk(&chunk).unwrap(), full.len() - k);
         prop_assert_eq!(events(&behind), events(&pulled));
         prop_assert_eq!(behind.decode_chunk(&chunk).unwrap(), 0, "again: nothing new");
@@ -344,7 +344,7 @@ fn a_chunk_needs_what_came_before() {
     let v = a.add_insert(alice, &[], 0, "hello".chars());
     a.add_insert(alice, &v, 5, " world".chars());
     let mut chunk = Vec::new();
-    a.encode_chunk(5..a.len(), &mut chunk);
+    a.view().encode_chunk(5..a.len(), &mut chunk);
     let mut empty: OpLog<char> = OpLog::new();
     assert!(empty.decode_chunk(&chunk).is_err());
     assert!(empty.is_empty(), "nothing added");

@@ -119,7 +119,7 @@ pub use list::Place;
 pub use lists::ListState;
 pub use map::Written;
 pub use graph::Graph;
-pub use oplog::{AgentId, Aside, CommentState, Copied, Event, Lv, Op, OpLog};
+pub use oplog::{AgentId, Aside, CommentState, Copied, Event, Log, Lv, Op, OpLog};
 pub use outline::{Ambiguity, Next, Policies, Policy, Resolution, Section, Start};
 pub use ranges::AuthorRange;
 pub use tree::Placed;

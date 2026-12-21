@@ -27,6 +27,7 @@
 use std::collections::HashMap;
 
 use crate::oplog::{Lv, OpLog, RunOp};
+use crate::oplog::Log;
 use crate::value::{ContainerKind, Value};
 
 /// Where a tree puts a node (#71): its list, and the place in it.
@@ -37,6 +38,48 @@ pub struct Placed {
 }
 
 impl<T: Clone> OpLog<T> {
+
+
+
+
+
+
+
+    /// Moves `node` to index `index` of the items `list` shows at
+    /// `parents`, as `agent` (#71). Within the list it's in, as
+    /// [`list_move`](Self::list_move) (`index` counting the list without
+    /// it); to another, a reference to it put there, its old place left
+    /// alive, hidden. Panics if it would make the node its own ancestor
+    /// ([`can_place`](Self::can_place)) or the node isn't in the tree.
+    /// Returns the version after.
+    pub fn tree_move(
+        &mut self,
+        node: Lv,
+        agent: crate::AgentId,
+        parents: &[Lv],
+        list: Lv,
+        index: usize,
+    ) -> Vec<Lv> {
+        let placed = self.view().placement(parents);
+        let at = *placed.get(&node).expect("a node in the tree");
+        assert!(
+            !self.view().would_cycle(node, list, &placed),
+            "a node under itself"
+        );
+        if at.list == list {
+            let from = self
+                .view().list_places(list, parents)
+                .iter()
+                .filter(|p| p.shown)
+                .position(|p| p.place == at.place)
+                .expect("a node shows where it's placed");
+            return self.list_move(list, agent, parents, from, index);
+        }
+        self.list_insert(list, agent, parents, index, vec![Value::Ref(node)])
+    }
+}
+
+impl<'a, T: Clone> Log<'a, T> {
     /// Every list in the document at `version`, in the order made.
     pub(crate) fn lists(&self, version: &[Lv]) -> Vec<Lv> {
         let seen = self.closure(version);
@@ -128,38 +171,5 @@ impl<T: Clone> OpLog<T> {
     /// among its own, or its descendants'.
     pub fn can_place(&self, node: Lv, list: Lv, version: &[Lv]) -> bool {
         !self.would_cycle(node, list, &self.placement(version))
-    }
-
-    /// Moves `node` to index `index` of the items `list` shows at
-    /// `parents`, as `agent` (#71). Within the list it's in, as
-    /// [`list_move`](Self::list_move) (`index` counting the list without
-    /// it); to another, a reference to it put there, its old place left
-    /// alive, hidden. Panics if it would make the node its own ancestor
-    /// ([`can_place`](Self::can_place)) or the node isn't in the tree.
-    /// Returns the version after.
-    pub fn tree_move(
-        &mut self,
-        node: Lv,
-        agent: crate::AgentId,
-        parents: &[Lv],
-        list: Lv,
-        index: usize,
-    ) -> Vec<Lv> {
-        let placed = self.placement(parents);
-        let at = *placed.get(&node).expect("a node in the tree");
-        assert!(
-            !self.would_cycle(node, list, &placed),
-            "a node under itself"
-        );
-        if at.list == list {
-            let from = self
-                .list_places(list, parents)
-                .iter()
-                .filter(|p| p.shown)
-                .position(|p| p.place == at.place)
-                .expect("a node shows where it's placed");
-            return self.list_move(list, agent, parents, from, index);
-        }
-        self.list_insert(list, agent, parents, index, vec![Value::Ref(node)])
     }
 }

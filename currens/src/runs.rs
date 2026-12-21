@@ -37,7 +37,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use crate::copies::{Loss, origins_loop};
-use crate::oplog::{Lv, Op, OpLog};
+use crate::oplog::Log;
+use crate::oplog::{Lv, Op};
 use crate::walk::tie_break;
 
 /// An item's key: see `copies.rs`.
@@ -485,7 +486,7 @@ struct Redirects {
 pub(crate) use crate::copies::Unsupported;
 
 pub(crate) struct Replay<'a, T> {
-    log: &'a OpLog<T>,
+    log: Log<'a, T>,
     /// The starting document, as runs of roots.
     /// The starting document's items: their keys, one run in order, and
     /// who each is (first key, first root, how many).
@@ -1664,7 +1665,7 @@ impl View {
 /// A replay of `events` from the document whose items are `base`, as
 /// runs of roots: see `copies::replay`.
 pub(crate) fn replay<'a, T: Clone>(
-    log: &'a OpLog<T>,
+    log: Log<'a, T>,
     base: Vec<Keys>,
     events: Vec<Lv>,
     flat: bool,
@@ -1673,7 +1674,7 @@ pub(crate) fn replay<'a, T: Clone>(
 }
 
 fn replay_checked<'a, T: Clone>(
-    log: &'a OpLog<T>,
+    log: Log<'a, T>,
     roots: Vec<Keys>,
     events: Vec<Lv>,
     flat: bool,
@@ -1991,7 +1992,7 @@ impl<T: Clone> Replay<'_, T> {
 /// flatly, each flat step checked against a rebuild: for testing against
 /// the reference.
 #[doc(hidden)]
-pub fn from_start<T: Clone>(log: &OpLog<T>, start: &[Lv], version: &[Lv]) -> Option<Vec<Lv>> {
+pub fn from_start<T: Clone>(log: Log<'_, T>, start: &[Lv], version: &[Lv]) -> Option<Vec<Lv>> {
     let mut base: Vec<Keys> = Vec::new();
     for root in crate::copies::identities(log, start) {
         push_run(&mut base, root..root + 1);

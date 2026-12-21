@@ -19,7 +19,8 @@ use mamre::codec::{
     put_varint,
 };
 
-use crate::oplog::{Lv, OpLog};
+use crate::oplog::Lv;
+use crate::oplog::Log;
 
 /// What replicas send each other.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,7 +111,7 @@ impl Codec for Summary {
     }
 }
 
-impl<T> OpLog<T> {
+impl<'a, T> Log<'a, T> {
     /// What this log has: how many events of each agent.
     pub fn summary(&self) -> Summary {
         Summary {

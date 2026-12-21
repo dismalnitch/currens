@@ -32,7 +32,7 @@ impl Replica {
 
     fn catch_up(&mut self) {
         let to = self.log.version().to_vec();
-        for c in self.books.merge(&self.log, &to) {
+        for c in self.books.merge(self.log.view(), &to) {
             c.apply(&mut self.doc);
         }
     }
@@ -95,7 +95,7 @@ impl Replica {
     /// Everything `other` has that this one doesn't, by a chunk.
     fn pull_from(&mut self, other: &Replica) {
         let mut bytes = Vec::new();
-        other.log.encode_chunk(0..other.log.len(), &mut bytes);
+        other.log.view().encode_chunk(0..other.log.len(), &mut bytes);
         self.log.decode_chunk(&bytes).expect("a chunk decodes");
         self.catch_up();
     }
@@ -105,21 +105,21 @@ impl Replica {
     }
 
     fn text(&self, text: Lv) -> String {
-        self.log.text_in(text, &self.v()).into_iter().collect()
+        self.log.view().text_in(text, &self.v()).into_iter().collect()
     }
 
     fn map(&self, map: Option<Lv>) -> BTreeMap<String, Value> {
-        self.log.map(map, &self.v())
+        self.log.view().map(map, &self.v())
     }
 
     /// The container the key holds in `map`, if any.
     fn held(&self, map: Option<Lv>, key: &str) -> Option<(Lv, ContainerKind)> {
-        self.log.map_writes(map, &self.v()).get(key)?.container(&self.log)
+        self.log.view().map_writes(map, &self.v()).get(key)?.container(self.log.view())
     }
 
     /// An event as other replicas know it: its agent's name and seq.
     fn stable(&self, lv: Lv) -> (String, u64) {
-        let e = self.log.event(lv);
+        let e = self.log.view().event(lv);
         (self.log.agent_name(e.agent).to_string(), e.seq)
     }
 
@@ -138,7 +138,7 @@ fn a_document_has_a_root_map_beside_its_text() {
     a.set(None, "title", Value::Str("The Start".into()));
     a.set(None, "words", Value::Int(2));
     assert_eq!(a.root(), "chapter one");
-    assert_eq!(a.log.checkout(&a.v()), "chapter one".chars().collect::<Vec<_>>());
+    assert_eq!(a.log.view().checkout(&a.v()), "chapter one".chars().collect::<Vec<_>>());
     assert_eq!(
         a.map(None),
         BTreeMap::from([
@@ -149,7 +149,7 @@ fn a_document_has_a_root_map_beside_its_text() {
     a.remove(None, "words");
     assert_eq!(a.map(None).len(), 1);
     // A removed key is still reported, holding nothing.
-    assert_eq!(a.log.map_writes(None, &a.v())["words"].value, None);
+    assert_eq!(a.log.view().map_writes(None, &a.v())["words"].value, None);
 }
 
 #[test]
@@ -159,7 +159,7 @@ fn a_text_only_document_is_written_as_before() {
     let mut a = Replica::new("a");
     a.type_root(0, "x");
     let mut bytes = Vec::new();
-    a.log.encode_chunk(0..1, &mut bytes);
+    a.log.view().encode_chunk(0..1, &mut bytes);
     assert_eq!(bytes, [0, 1, 1, b'a', 1, 0, 0, 0, 0, 0, 1, 1, b'x']);
 }
 
@@ -228,17 +228,17 @@ fn the_latest_write_wins_and_the_ones_it_beat_are_reported() {
     a.pull_from(&b);
     b.pull_from(&a);
     assert_eq!(a.map(None), b.map(None), "the same winner everywhere");
-    let wa = &a.log.map_writes(None, &a.v())["title"];
+    let wa = &a.log.view().map_writes(None, &a.v())["title"];
     assert_eq!(wa.also.len(), 1, "the losing write is reported, the one both saw isn't");
     let loser = a.stable(wa.also[0]);
     let winner = a.stable(wa.by);
     assert_ne!(loser, winner);
-    let wb = &b.log.map_writes(None, &b.v())["title"];
+    let wb = &b.log.view().map_writes(None, &b.v())["title"];
     assert_eq!(b.stable(wb.by), winner);
     assert_eq!(b.stable(wb.also[0]), loser);
     // A later write that saw both reports nothing.
     a.set(None, "title", Value::Str("settled".into()));
-    assert!(a.log.map_writes(None, &a.v())["title"].also.is_empty());
+    assert!(a.log.view().map_writes(None, &a.v())["title"].also.is_empty());
 }
 
 #[test]
@@ -273,7 +273,7 @@ fn containers_sync_save_and_load() {
     let half = a.log.len();
     a.type_in(note, 5, " second");
     let mut bytes = Vec::new();
-    a.log.encode_chunk(half..a.log.len(), &mut bytes);
+    a.log.view().encode_chunk(half..a.log.len(), &mut bytes);
     b.log.decode_chunk(&bytes).unwrap();
     b.catch_up();
     let bn = b.local(&a.stable(note));
@@ -281,13 +281,13 @@ fn containers_sync_save_and_load() {
     assert_eq!(b.root(), "root");
     // A file holds it all.
     let mut file = currens::file::create();
-    currens::file::save(&mut file, &a.log, 0, a.doc.iter().copied(), &a.books);
+    currens::file::save(&mut file, a.log.view(), 0, a.doc.iter().copied(), &a.books);
     let Ok(loaded) = currens::file::load::<char>(&file) else {
         panic!("it loads")
     };
     assert_eq!(loaded.snapshot.expect("a snapshot").doc, a.doc);
-    assert_eq!(loaded.log.text_in(note, loaded.log.version()), "first second".chars().collect::<Vec<_>>());
-    assert_eq!(loaded.log.map(None, loaded.log.version()), a.map(None));
+    assert_eq!(loaded.log.view().text_in(note, loaded.log.version()), "first second".chars().collect::<Vec<_>>());
+    assert_eq!(loaded.log.view().map(None, loaded.log.version()), a.map(None));
 }
 
 #[test]
@@ -357,7 +357,7 @@ fn undo_leaves_a_key_someone_else_wrote_since() {
 /// The chunk of `log`'s events from `from` on.
 fn chunk(log: &OpLog<char>, from: Lv) -> Vec<u8> {
     let mut out = Vec::new();
-    log.encode_chunk(from..log.len(), &mut out);
+    log.view().encode_chunk(from..log.len(), &mut out);
     out
 }
 
@@ -386,7 +386,7 @@ fn a_chunk_with_a_container_reads_back_byte_for_byte() {
     let mut back = OpLog::<char>::new();
     assert_eq!(back.decode_chunk(&bytes), Ok(2));
     assert_eq!(chunk(&back, 0), bytes);
-    assert_eq!(back.text_in(0, back.version()), log.text_in(0, log.version()));
+    assert_eq!(back.view().text_in(0, back.version()), log.view().text_in(0, log.version()));
 }
 
 fn refused(bytes: &[u8]) -> String {
@@ -520,8 +520,8 @@ impl Replica {
         let mut out = Vec::new();
         let mut maps = vec![None];
         while let Some(m) = maps.pop() {
-            for w in self.log.map_writes(m, &self.v()).values() {
-                match w.container(&self.log) {
+            for w in self.log.view().map_writes(m, &self.v()).values() {
+                match w.container(self.log.view()) {
                     Some((c, ContainerKind::Map)) => {
                         maps.push(Some(c));
                         if kind == ContainerKind::Map {
@@ -549,12 +549,12 @@ impl Replica {
         };
         let mut maps = vec![(None, "root map".to_string())];
         while let Some((m, name)) = maps.pop() {
-            for (key, w) in self.log.map_writes(m, &self.v()) {
+            for (key, w) in self.log.view().map_writes(m, &self.v()) {
                 let by = self.stable(w.by);
                 let also: Vec<_> = w.also.iter().map(|&l| self.stable(l)).collect();
                 let value = w.value.as_ref().map(stable_value);
                 out.push(format!("{name} {key} = {value:?} by {by:?}, also {also:?}"));
-                match w.container(&self.log) {
+                match w.container(self.log.view()) {
                     Some((c, ContainerKind::Map)) => maps.push((Some(c), format!("map {:?}", self.stable(c)))),
                     Some((c, ContainerKind::Text)) => {
                         out.push(format!("text {:?} = {:?}", self.stable(c), self.text(c)))
@@ -595,7 +595,7 @@ proptest! {
                     let texts = r.shown(ContainerKind::Text);
                     if !texts.is_empty() {
                         let text = texts[t.index(texts.len())];
-                        let len = r.log.text_in(text, &r.v()).len();
+                        let len = r.log.view().text_in(text, &r.v()).len();
                         r.log.begin_group(r.me);
                         r.type_in(text, p.index(len + 1), &c.to_string());
                         r.log.end_group(r.me);
@@ -606,7 +606,7 @@ proptest! {
                     let texts = r.shown(ContainerKind::Text);
                     if !texts.is_empty() {
                         let text = texts[t.index(texts.len())];
-                        let len = r.log.text_in(text, &r.v()).len();
+                        let len = r.log.view().text_in(text, &r.v()).len();
                         if len > 0 {
                             let at = p.index(len);
                             r.log.begin_group(r.me);
@@ -645,7 +645,7 @@ proptest! {
                     r.type_root(p.index(r.doc.len() + 1), &c.to_string());
                     if !texts.is_empty() {
                         let text = texts[t.index(texts.len())];
-                        let len = r.log.text_in(text, &r.v()).len();
+                        let len = r.log.view().text_in(text, &r.v()).len();
                         r.type_in(text, p.index(len + 1), &c.to_string());
                     }
                     r.set(None, keys[k as usize], Value::Str(c.to_string()));
@@ -670,7 +670,7 @@ proptest! {
                 Act::Sync(..) => {}
             }
             for r in &rs {
-                prop_assert_eq!(&r.doc, &r.log.checkout(&r.v()), "the changes make the log's root text");
+                prop_assert_eq!(&r.doc, &r.log.view().checkout(&r.v()), "the changes make the log's root text");
             }
         }
         // Everyone gets everything.

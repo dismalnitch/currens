@@ -670,7 +670,7 @@ impl<M: Measure> Text<M> {
     /// Brings the text and books up to `to` (everything in the history,
     /// after a local event the CRDT decides the effect of), noting edits.
     fn catch_up(&mut self, to: &[Lv]) -> Vec<Edit> {
-        let changes = self.books.merge(&self.log, to);
+        let changes = self.books.merge(self.log.view(), to);
         apply(&mut self.rope, &mut self.markers, &self.books, &changes)
     }
 
@@ -678,7 +678,7 @@ impl<M: Measure> Text<M> {
     /// merged yet: the moves among them, undone or redone, are hinted
     /// ([`Edit::Moved`]).
     fn catch_up_hinting(&mut self, fresh: Lv, to: &[Lv]) -> Vec<Edit> {
-        let runs = self.books.moves_among(&self.log, fresh..self.log.len());
+        let runs = self.books.moves_among(self.log.view(), fresh..self.log.len());
         let sides: Vec<Range<Lv>> = runs.iter().flat_map(|&r| sides(r)).collect();
         let before = self.bytes_shown(&sides);
         let mut edits = self.catch_up(to);
@@ -708,7 +708,7 @@ impl<M: Measure> Text<M> {
     /// The bytes inserts `items` hold.
     fn item_bytes(&self, items: Range<Lv>) -> usize {
         items
-            .map(|x| match self.log.event(x).op {
+            .map(|x| match self.log.view().event(x).op {
                 currens::Op::Insert {
                     item: Piece::Char(c),
                     ..
@@ -831,7 +831,7 @@ impl<M: Measure> Text<M> {
         }
         let last = (self.group_from..self.log.len())
             .rev()
-            .find(|&lv| self.log.event(lv).agent == self.me);
+            .find(|&lv| self.log.view().event(lv).agent == self.me);
         Changes {
             send: last.map(|lv| self.message(lv..lv + 1)),
             ..Changes::default()
@@ -869,14 +869,14 @@ impl<M: Measure> Text<M> {
     /// The action of the step [`undo`](Self::undo) would undo next, if it
     /// has one: for an undo menu's "Undo Add highlight".
     pub fn undo_action(&self) -> Option<Action> {
-        let seqs = self.books.next_undo(&self.log, self.me)?;
+        let seqs = self.books.next_undo(self.log.view(), self.me)?;
         self.log.step_name(self.me, seqs.end - 1).cloned()
     }
 
     /// The action of the step [`redo`](Self::redo) would redo next, if it
     /// has one.
     pub fn redo_action(&self) -> Option<Action> {
-        let seqs = self.books.next_redo(&self.log, self.me)?;
+        let seqs = self.books.next_redo(self.log.view(), self.me)?;
         self.log.step_name(self.me, seqs.end - 1).cloned()
     }
 
@@ -947,7 +947,7 @@ impl<M: Measure> Text<M> {
     /// force at its first edit. Local, as the stacks are: never saved or
     /// sent.
     pub fn set_scope(&mut self, scope: Option<&str>) {
-        self.books.set_scope(&self.log, self.me, scope);
+        self.books.set_scope(self.log.view(), self.me, scope);
     }
 
     /// Undoes this writer's latest step in `scope` that isn't undone, as
@@ -981,25 +981,25 @@ impl<M: Measure> Text<M> {
 
     /// Whether [`undo_in`](Self::undo_in) has a step to undo in `scope`.
     pub fn can_undo_in(&self, scope: &str) -> bool {
-        self.books.next_undo_in(&self.log, self.me, Some(scope)).is_some()
+        self.books.next_undo_in(self.log.view(), self.me, Some(scope)).is_some()
     }
 
     /// Whether [`redo_in`](Self::redo_in) has a step to redo in `scope`.
     pub fn can_redo_in(&self, scope: &str) -> bool {
-        self.books.next_redo_in(&self.log, self.me, Some(scope)).is_some()
+        self.books.next_redo_in(self.log.view(), self.me, Some(scope)).is_some()
     }
 
     /// The action of the step [`undo_in`](Self::undo_in) would undo next in
     /// `scope`, if it has one.
     pub fn undo_action_in(&self, scope: &str) -> Option<Action> {
-        let seqs = self.books.next_undo_in(&self.log, self.me, Some(scope))?;
+        let seqs = self.books.next_undo_in(self.log.view(), self.me, Some(scope))?;
         self.log.step_name(self.me, seqs.end - 1).cloned()
     }
 
     /// The action of the step [`redo_in`](Self::redo_in) would redo next in
     /// `scope`, if it has one.
     pub fn redo_action_in(&self, scope: &str) -> Option<Action> {
-        let seqs = self.books.next_redo_in(&self.log, self.me, Some(scope))?;
+        let seqs = self.books.next_redo_in(self.log.view(), self.me, Some(scope))?;
         self.log.step_name(self.me, seqs.end - 1).cloned()
     }
 
@@ -1007,7 +1007,7 @@ impl<M: Measure> Text<M> {
     /// is undone by [`undo_in`](Self::undo_in). For a history that holds
     /// only what's done after it starts (a page's, from when it's shown).
     pub fn start_undo_in(&mut self, scope: &str) {
-        self.books.start_undo_in(&self.log, self.me, Some(scope));
+        self.books.start_undo_in(self.log.view(), self.me, Some(scope));
     }
 
     /// Puts `text` in at byte `at`. Where an isolate starts or ends
@@ -1040,7 +1040,7 @@ impl<M: Measure> Text<M> {
             pos,
             text.chars().map(Piece::Char),
         );
-        self.books.record(&self.log, &v);
+        self.books.record(self.log.view(), &v);
         vec![Edit::Insert {
             at,
             text: text.to_owned(),
@@ -1095,7 +1095,7 @@ impl<M: Measure> Text<M> {
             let v = self
                 .log
                 .add_delete(self.me, self.books.version(), run.clone());
-            self.books.record(&self.log, &v);
+            self.books.record(self.log.view(), &v);
             isolates |= !self.markers.deleted(run).is_empty();
         }
         self.rope.remove(range.clone());
@@ -1246,7 +1246,7 @@ impl<M: Measure> Text<M> {
             .log
             .add_paste(self.me, self.books.version(), at, &sources);
         edits.extend(self.catch_up(&v));
-        let runs = self.log.copied(first..first + items.len());
+        let runs = self.log.view().copied(first..first + items.len());
         for &(k, level) in &marks {
             let v = self
                 .log
@@ -1609,7 +1609,7 @@ impl<M: Measure> Text<M> {
     /// A message saying what this replica has: send it to another, and it
     /// answers with what this one is missing (and asks for what it is).
     pub fn hello(&self) -> Vec<u8> {
-        Message::Summary(self.log.summary()).encode()
+        Message::Summary(self.log.view().summary()).encode()
     }
 
     /// Takes a message from another replica: brings the text up to date
@@ -1621,17 +1621,17 @@ impl<M: Measure> Text<M> {
         let mut out = Received::default();
         match message {
             Message::Summary(theirs) => {
-                let mut missing = self.log.missing(&theirs);
+                let mut missing = self.log.view().missing(&theirs);
                 // And each writer's last step end, which nothing else
                 // would bring if its message was lost (#84).
-                missing.extend(self.log.repairs(&theirs));
+                missing.extend(self.log.view().repairs(&theirs));
                 missing.sort_by_key(|s| s.start);
                 if !missing.is_empty() {
                     let mut chunk = Vec::new();
-                    self.log.encode_events(&missing, &mut chunk);
+                    self.log.view().encode_events(&missing, &mut chunk);
                     out.reply.push(Message::Events(chunk).encode());
                 }
-                if !self.log.summary().covers(&theirs) {
+                if !self.log.view().summary().covers(&theirs) {
                     out.reply.push(self.hello());
                 }
             }
@@ -1657,7 +1657,7 @@ impl<M: Measure> Text<M> {
             self.saved = 0;
         }
         let doc = self.markers.pieces(self.rope.chars());
-        self.saved = file::save(file, &self.log, self.saved, doc, &self.books);
+        self.saved = file::save(file, self.log.view(), self.saved, doc, &self.books);
         self.in_file = true;
     }
 
@@ -1677,9 +1677,9 @@ impl<M: Measure> Text<M> {
         }
         if snapshot {
             let doc = self.markers.pieces(self.rope.chars());
-            self.saved = file::save(&mut out, &self.log, self.saved, doc, &self.books);
+            self.saved = file::save(&mut out, self.log.view(), self.saved, doc, &self.books);
         } else {
-            self.saved = file::save_events(&mut out, &self.log, self.saved);
+            self.saved = file::save_events(&mut out, self.log.view(), self.saved);
         }
         out
     }
@@ -1730,7 +1730,7 @@ impl<M: Measure> Text<M> {
         let _ = text.elsewhere(0);
         text.saved = text.log.len();
         text.in_file = true;
-        text.books.start_undo(&text.log, me);
+        text.books.start_undo(text.log.view(), me);
         Ok((text, loaded_good))
     }
 }

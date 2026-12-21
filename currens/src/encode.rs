@@ -113,6 +113,7 @@ use mamre::codec::{
 };
 
 use crate::ext::{self, AsideJson, ChunkExt, Named};
+use crate::oplog::Log;
 use crate::fast::{FastMap, FastSet};
 use crate::oplog::{AgentId, Aside, Kind, Lv, Op, OpLog, RunOp, normalize};
 use crate::value::{ContainerKind, Value};
@@ -299,6 +300,123 @@ impl Seqs {
 }
 
 impl<T: Clone + Codec> OpLog<T> {
+
+
+
+
+
+
+
+
+
+    /// Adds the events of a chunk (one [`encode_chunk`](Self::encode_chunk)
+    /// wrote) that this log doesn't have yet. Returns how many were new.
+    ///
+    /// Everything is checked first: if the chunk is malformed, or refers
+    /// to events this log doesn't have, nothing is added.
+    pub fn decode_chunk(&mut self, mut bytes: &[u8]) -> Result<usize, DecodeError> {
+        let input = &mut bytes;
+        let (names, runs, table, side) = parse_chunk::<T>(input)?;
+        let steps = get_steps(&side, &names)?;
+        // A name (#84) is for a step end the chunk carries.
+        let mut labels: Vec<(usize, u64, crate::Action)> = Vec::new();
+        for (agent, named) in &side.labels {
+            let a = names
+                .iter()
+                .position(|n| n == agent)
+                .ok_or(DecodeError::Invalid("a step's name for an agent the chunk doesn't name"))?;
+            let ends = steps.iter().find(|(x, _)| *x == a).map(|(_, e)| e.as_slice()).unwrap_or(&[]);
+            for (&end, name) in named {
+                if !ends.contains(&end) {
+                    return Err(DecodeError::Invalid("a step's name for an end the chunk doesn't carry"));
+                }
+                labels.push((a, end, name.clone()));
+            }
+        }
+        // Who an agent writes for (#84), for an agent the chunk names.
+        for agent in side.agents.keys() {
+            if !names.contains(agent) {
+                return Err(DecodeError::Invalid("a user for an agent the chunk doesn't name"));
+            }
+        }
+        let mut planner = Planner::new(self.view(), &names, table);
+        let mut planned = Vec::new();
+        for run in runs {
+            planned.extend(planner.plan_run(run)?);
+        }
+        // A step ends at an event this log has, or the chunk brings.
+        for (agent, ends) in &steps {
+            if ends.iter().any(|&e| e >= planner.next_seq[*agent]) {
+                return Err(DecodeError::Invalid("a step end past the agent's events"));
+            }
+        }
+        let next = planner.next;
+        let added = next - self.len();
+        self.apply(&names, planned);
+        debug_assert_eq!(self.len(), next, "planned numbering");
+        for (agent, ends) in steps {
+            let id = self.agent(&names[agent]);
+            self.step_ends[id.index()].extend(ends);
+        }
+        for (agent, end, name) in labels {
+            let id = self.agent(&names[agent]);
+            // Set when the step was made, never changed: the first wins.
+            self.step_names[id.index()].entry(end).or_insert(name);
+        }
+        for (agent, about) in &side.agents {
+            let id = self.agent(agent);
+            self.set_user(id, &about.user);
+        }
+        Ok(added)
+    }
+
+    /// Adds a chunk's planned runs, everything checked.
+    fn apply(&mut self, names: &[String], planned: Vec<PlannedRun<T>>) {
+        let ids: Vec<AgentId> = names.iter().map(|n| self.agent(n)).collect();
+        for PlannedRun {
+            agent,
+            seq,
+            parents,
+            target,
+            op,
+        } in planned
+        {
+            match op {
+                PlannedOp::Run(op) => {
+                    self.push_run(target, ids[agent], seq, normalize(parents), op);
+                }
+                PlannedOp::Undos(ops) => {
+                    let mut parents = parents;
+                    for (k, op) in ops.into_iter().enumerate() {
+                        let lv = self.add_event(ids[agent], seq + k as u64, &parents, op);
+                        parents = vec![lv];
+                    }
+                }
+                PlannedOp::Copy { pos, sources } => {
+                    // The sources are earlier, so here by now.
+                    let op = if target.is_some() {
+                        let values = sources
+                            .iter()
+                            .map(|&s| self.view().list_value(s).expect("a list's insert").clone())
+                            .collect();
+                        RunOp::Values { pos, values }
+                    } else {
+                        RunOp::Insert {
+                            pos,
+                            items: sources.iter().map(|&s| self.view().item(s)).collect(),
+                        }
+                    };
+                    let first = self.push_run(target, ids[agent], seq, normalize(parents), op);
+                    for (k, s) in sources.into_iter().enumerate() {
+                        self.note_source(first + k, s);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<'a, T: Clone + Codec> Log<'a, T> {
     /// Appends the events in `events` (in this log's order) as a chunk.
     /// Events before `events.start` are referred to by agent and sequence
     /// number, so whoever reads it needs to have them already.
@@ -325,7 +443,7 @@ impl<T: Clone + Codec> OpLog<T> {
         self.put_agents(out, &agents.agents);
         put_usize(out, pieces.len());
         let writer = Writer {
-            log: self,
+            log: self.view(),
             spans: &spans,
             agents: &agents,
             containers: &containers,
@@ -524,118 +642,12 @@ impl<T: Clone + Codec> OpLog<T> {
             vec![first - 1]
         }
     }
-
-    /// Adds the events of a chunk (one [`encode_chunk`](Self::encode_chunk)
-    /// wrote) that this log doesn't have yet. Returns how many were new.
-    ///
-    /// Everything is checked first: if the chunk is malformed, or refers
-    /// to events this log doesn't have, nothing is added.
-    pub fn decode_chunk(&mut self, mut bytes: &[u8]) -> Result<usize, DecodeError> {
-        let input = &mut bytes;
-        let (names, runs, table, side) = parse_chunk::<T>(input)?;
-        let steps = get_steps(&side, &names)?;
-        // A name (#84) is for a step end the chunk carries.
-        let mut labels: Vec<(usize, u64, crate::Action)> = Vec::new();
-        for (agent, named) in &side.labels {
-            let a = names
-                .iter()
-                .position(|n| n == agent)
-                .ok_or(DecodeError::Invalid("a step's name for an agent the chunk doesn't name"))?;
-            let ends = steps.iter().find(|(x, _)| *x == a).map(|(_, e)| e.as_slice()).unwrap_or(&[]);
-            for (&end, name) in named {
-                if !ends.contains(&end) {
-                    return Err(DecodeError::Invalid("a step's name for an end the chunk doesn't carry"));
-                }
-                labels.push((a, end, name.clone()));
-            }
-        }
-        // Who an agent writes for (#84), for an agent the chunk names.
-        for agent in side.agents.keys() {
-            if !names.contains(agent) {
-                return Err(DecodeError::Invalid("a user for an agent the chunk doesn't name"));
-            }
-        }
-        let mut planner = Planner::new(self, &names, table);
-        let mut planned = Vec::new();
-        for run in runs {
-            planned.extend(planner.plan_run(run)?);
-        }
-        // A step ends at an event this log has, or the chunk brings.
-        for (agent, ends) in &steps {
-            if ends.iter().any(|&e| e >= planner.next_seq[*agent]) {
-                return Err(DecodeError::Invalid("a step end past the agent's events"));
-            }
-        }
-        let next = planner.next;
-        let added = next - self.len();
-        self.apply(&names, planned);
-        debug_assert_eq!(self.len(), next, "planned numbering");
-        for (agent, ends) in steps {
-            let id = self.agent(&names[agent]);
-            self.step_ends[id.index()].extend(ends);
-        }
-        for (agent, end, name) in labels {
-            let id = self.agent(&names[agent]);
-            // Set when the step was made, never changed: the first wins.
-            self.step_names[id.index()].entry(end).or_insert(name);
-        }
-        for (agent, about) in &side.agents {
-            let id = self.agent(agent);
-            self.set_user(id, &about.user);
-        }
-        Ok(added)
-    }
-
-    /// Adds a chunk's planned runs, everything checked.
-    fn apply(&mut self, names: &[String], planned: Vec<PlannedRun<T>>) {
-        let ids: Vec<AgentId> = names.iter().map(|n| self.agent(n)).collect();
-        for PlannedRun {
-            agent,
-            seq,
-            parents,
-            target,
-            op,
-        } in planned
-        {
-            match op {
-                PlannedOp::Run(op) => {
-                    self.push_run(target, ids[agent], seq, normalize(parents), op);
-                }
-                PlannedOp::Undos(ops) => {
-                    let mut parents = parents;
-                    for (k, op) in ops.into_iter().enumerate() {
-                        let lv = self.add_event(ids[agent], seq + k as u64, &parents, op);
-                        parents = vec![lv];
-                    }
-                }
-                PlannedOp::Copy { pos, sources } => {
-                    // The sources are earlier, so here by now.
-                    let op = if target.is_some() {
-                        let values = sources
-                            .iter()
-                            .map(|&s| self.list_value(s).expect("a list's insert").clone())
-                            .collect();
-                        RunOp::Values { pos, values }
-                    } else {
-                        RunOp::Insert {
-                            pos,
-                            items: sources.iter().map(|&s| self.item(s)).collect(),
-                        }
-                    };
-                    let first = self.push_run(target, ids[agent], seq, normalize(parents), op);
-                    for (k, s) in sources.into_iter().enumerate() {
-                        self.note_source(first + k, s);
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Writes a chunk's runs: the log, the events the chunk carries, and the
 /// agents it names.
 struct Writer<'a, T> {
-    log: &'a OpLog<T>,
+    log: Log<'a, T>,
     spans: &'a Spans,
     agents: &'a AgentTable,
     containers: &'a ContainerTable,
@@ -909,7 +921,7 @@ struct PlannedRun<T> {
 /// has already (a prefix of each agent's), the numbers the new ones get,
 /// and their parents.
 struct Planner<'a, T> {
-    log: &'a OpLog<T>,
+    log: Log<'a, T>,
     /// The log's agent for each name, if it has one.
     agents: Vec<Option<AgentId>>,
     /// Each agent's next seq in the log before this chunk.
@@ -946,7 +958,7 @@ struct Planner<'a, T> {
 }
 
 impl<'a, T: Clone> Planner<'a, T> {
-    fn new(log: &'a OpLog<T>, names: &'a [String], table: Vec<TableRef>) -> Self {
+    fn new(log: Log<'a, T>, names: &'a [String], table: Vec<TableRef>) -> Self {
         let agents: Vec<Option<AgentId>> = names.iter().map(|n| log.agent_by_name(n)).collect();
         let have: Vec<u64> = agents
             .iter()
@@ -1838,7 +1850,7 @@ mod tests {
         let a = log.agent("a");
         log.add_insert(a, &[], 0, "x".chars());
         let mut out = Vec::new();
-        log.encode_chunk(0..1, &mut out);
+        log.view().encode_chunk(0..1, &mut out);
         // compression, agents, "a", runs, agent, seq, parents, tag, pos, count, "x"
         assert_eq!(out, [0, 1, 1, b'a', 1, 0, 0, 0, 0, 0, 1, 1, b'x']);
         out
@@ -1954,22 +1966,22 @@ mod move_tests {
         let v = log.add_move(a, &v, 1..3, 5);
         log.add_insert(a, &v, 0, "x".chars());
         let mut bytes = Vec::new();
-        log.encode_chunk(0..log.len(), &mut bytes);
+        log.view().encode_chunk(0..log.len(), &mut bytes);
         let mut back = OpLog::<char>::new();
         assert_eq!(back.decode_chunk(&bytes), Ok(log.len()));
         for lv in 0..log.len() {
             assert_eq!(
-                format!("{:?}", back.event(lv)),
-                format!("{:?}", log.event(lv))
+                format!("{:?}", back.view().event(lv)),
+                format!("{:?}", log.view().event(lv))
             );
         }
-        assert_eq!(back.checkout(back.version()), log.checkout(log.version()));
+        assert_eq!(back.view().checkout(back.version()), log.view().checkout(log.version()));
     }
 }
 
 #[cfg(test)]
 mod golden {
-    use crate::oplog::{Lv, OpLog};
+    use crate::oplog::{Log, Lv, OpLog};
 
     /// Two agents, concurrent, every kind of event, and runs split by
     /// spans: the chunks for all of it, and for spans with gaps in.
@@ -1990,7 +2002,7 @@ mod golden {
         log
     }
 
-    fn chunk(log: &OpLog<char>, spans: &[std::ops::Range<Lv>]) -> Vec<u8> {
+    fn chunk(log: Log<'_, char>, spans: &[std::ops::Range<Lv>]) -> Vec<u8> {
         let mut out = Vec::new();
         log.encode_events(spans, &mut out);
         out
@@ -2003,14 +2015,14 @@ mod golden {
         let log = log();
         let n = log.len();
         let mut all = Vec::new();
-        log.encode_chunk(0..n, &mut all);
-        let gaps = chunk(&log, &[3..9, 12..15, n - 2..n]);
+        log.view().encode_chunk(0..n, &mut all);
+        let gaps = chunk(log.view(), &[3..9, 12..15, n - 2..n]);
         assert_eq!(all, ALL);
         assert_eq!(gaps, GAPS);
         // And they read back as the same events.
         let mut back = OpLog::<char>::new();
         assert_eq!(back.decode_chunk(&all), Ok(n));
-        assert_eq!(back.checkout(back.version()), log.checkout(log.version()));
+        assert_eq!(back.view().checkout(back.version()), log.view().checkout(log.version()));
     }
 
     #[rustfmt::skip]

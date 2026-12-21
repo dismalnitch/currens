@@ -14,7 +14,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use crate::ids::Ids;
-use crate::oplog::{Lv, OpLog};
+use crate::oplog::Log;
+use crate::oplog::Lv;
 use crate::runs::{self, Positions};
 use crate::walk::Changes;
 
@@ -40,7 +41,7 @@ impl Window {
     }
 
     /// Hands out the window's changes.
-    pub(crate) fn close<'a, T: Clone>(self, log: &'a OpLog<T>, out: &mut Changes<'a, T>) {
+    pub(crate) fn close<'a, T: Clone>(self, log: Log<'a, T>, out: &mut Changes<'a, T>) {
         let mut events: Vec<Lv> = self.events.iter().map(|&(lv, _)| lv).collect();
         events.sort_unstable();
         let had: HashSet<Lv> = self
@@ -114,7 +115,7 @@ fn expand(runs: &[Range<Lv>]) -> Vec<Lv> {
 #[cfg(all(debug_assertions, not(feature = "perf")))]
 #[allow(clippy::too_many_arguments)]
 fn check<T: Clone>(
-    log: &OpLog<T>,
+    log: Log<'_, T>,
     base: &[Range<Lv>],
     events: &[Lv],
     had: &HashSet<Lv>,
@@ -163,7 +164,7 @@ fn check<T: Clone>(
 /// `deletes` says which delete took each item that goes.
 fn diff<'a, T: Clone>(
     out: &mut Changes<'a, T>,
-    log: &'a OpLog<T>,
+    log: Log<'a, T>,
     r: &runs::Replay<'a, T>,
     cur: Vec<Range<Lv>>,
     want: &[Range<Lv>],
