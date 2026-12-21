@@ -142,6 +142,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "unicode-bidi",
 ]
 
 [[package]]
@@ -277,25 +278,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a8cbbb2831780bc3b9c15a41f5b49222ef756b6730a95f3decfdd15903eb5a3"
 dependencies = [
  "twox-hash",
-]
-
-[[package]]
-name = "mamre-diamond"
-version = "0.1.0"
-dependencies = [
- "diamond-types",
- "meitar",
- "proptest",
-]
-
-[[package]]
-name = "mamre-text"
-version = "0.1.0"
-dependencies = [
- "currens",
- "meitar",
- "proptest",
- "unicode-bidi",
 ]
 
 [[package]]
