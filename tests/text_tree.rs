@@ -3,15 +3,15 @@
 //! the latest wins; a move that would put a node under itself is skipped
 //! everywhere; a delete is a move to the trash.
 
-use currens::text::{Changes, Held, MapId, Parent, Text, TextError, TreeId, Value};
+use currens::text::{Changes, Held, MapId, Parent, Doc, TextError, TreeId, Value};
 
-fn send(made: &Changes, to: &mut Text) -> Changes {
+fn send(made: &Changes, to: &mut Doc) -> Changes {
     to.receive(made.send.as_ref().expect("something to send"))
         .unwrap()
         .changes
 }
 
-fn talk(a: &mut Text, b: &mut Text) {
+fn talk(a: &mut Doc, b: &mut Doc) {
     let mut to_b = vec![a.hello()];
     let mut to_a = vec![b.hello()];
     while !to_a.is_empty() || !to_b.is_empty() {
@@ -24,7 +24,7 @@ fn talk(a: &mut Text, b: &mut Text) {
     }
 }
 
-fn tree_of(t: &Text) -> TreeId {
+fn tree_of(t: &Doc) -> TreeId {
     match t.get(MapId::ROOT, "tree") {
         Some(Held::Tree(tr)) => tr,
         other => panic!("the tree is {other:?}"),
@@ -32,7 +32,7 @@ fn tree_of(t: &Text) -> TreeId {
 }
 
 /// A node's name.
-fn name(t: &Text, node: MapId) -> String {
+fn name(t: &Doc, node: MapId) -> String {
     match t.get(node, "name") {
         Some(Held::Value(Value::Str(s))) => s,
         other => panic!("{other:?}"),
@@ -40,7 +40,7 @@ fn name(t: &Text, node: MapId) -> String {
 }
 
 /// The tree under `parent`, as names: `a(b c) d`.
-fn outline_under(t: &Text, tree: TreeId, parent: Parent) -> String {
+fn outline_under(t: &Doc, tree: TreeId, parent: Parent) -> String {
     let mut out = Vec::new();
     for m in t.children(tree, parent).unwrap() {
         let mut s = name(t, m);
@@ -53,12 +53,12 @@ fn outline_under(t: &Text, tree: TreeId, parent: Parent) -> String {
     out.join(" ")
 }
 
-fn outline(t: &Text) -> String {
+fn outline(t: &Doc) -> String {
     outline_under(t, tree_of(t), Parent::Root)
 }
 
 /// A node named `n` last under `parent`.
-fn node(t: &mut Text, parent: Parent, n: &str) -> MapId {
+fn node(t: &mut Doc, parent: Parent, n: &str) -> MapId {
     let tree = tree_of(t);
     t.begin_group();
     let len = t.children(tree, parent).unwrap().len();
@@ -69,7 +69,7 @@ fn node(t: &mut Text, parent: Parent, n: &str) -> MapId {
 }
 
 /// The node named `n`, anywhere in the tree.
-fn named(t: &Text, n: &str) -> MapId {
+fn named(t: &Doc, n: &str) -> MapId {
     let tree = tree_of(t);
     let mut todo = vec![Parent::Root];
     while let Some(p) = todo.pop() {
@@ -84,8 +84,8 @@ fn named(t: &Text, n: &str) -> MapId {
 }
 
 /// A document with roots `a` and `b`, and `c` under `a`.
-fn abc() -> (Text, [MapId; 3]) {
-    let mut t = Text::new("w");
+fn abc() -> (Doc, [MapId; 3]) {
+    let mut t = Doc::new("w");
     let _ = t.set_tree(MapId::ROOT, "tree").unwrap();
     let a = node(&mut t, Parent::Root, "a");
     let b = node(&mut t, Parent::Root, "b");
@@ -94,8 +94,8 @@ fn abc() -> (Text, [MapId; 3]) {
 }
 
 /// Another replica with what `t` has.
-fn other(t: &mut Text) -> Text {
-    let mut u = Text::new("u");
+fn other(t: &mut Doc) -> Doc {
+    let mut u = Doc::new("u");
     talk(t, &mut u);
     u
 }
@@ -203,7 +203,7 @@ fn undo_puts_a_moved_node_back_and_redo_moves_it_again() {
 
 #[test]
 fn undo_of_a_move_puts_the_node_back_among_its_old_neighbours() {
-    let mut t = Text::new("w");
+    let mut t = Doc::new("w");
     let _ = t.set_tree(MapId::ROOT, "tree").unwrap();
     for n in ["a", "b", "c", "d"] {
         node(&mut t, Parent::Root, n);
@@ -288,7 +288,7 @@ fn a_tree_survives_a_file() {
     let _ = t.move_node(c, Parent::Node(b), 0).unwrap();
     let mut file = Vec::new();
     t.save(&mut file);
-    let mut u = Text::open("u", &file).unwrap();
+    let mut u = Doc::open("u", &file).unwrap();
     assert_eq!(outline(&u), outline(&t));
     // And edits on: a node made after opening.
     let ub = named(&u, "b");
@@ -301,9 +301,9 @@ fn a_tree_survives_a_file() {
 /// replica, and an undo and redo of a node's create keep its stamp.
 #[test]
 fn made_at_orders_nodes_as_made_through_undo_and_redo() {
-    let mut a = Text::new("a");
+    let mut a = Doc::new("a");
     let (tree, _) = a.set_tree(MapId::ROOT, "tree").unwrap();
-    let mut b = Text::new("b");
+    let mut b = Doc::new("b");
     let (x, _) = a.create_node(tree, Parent::Root, 0).unwrap();
     talk(&mut a, &mut b);
     let was = a.made_at(x).unwrap();
@@ -359,14 +359,14 @@ fn act() -> impl Strategy<Value = Act> {
 }
 
 struct Replica {
-    t: Text,
+    t: Doc,
     /// The tree's shape, kept from what calls return: reread when one says
     /// the tree or a map changed.
     copy: Option<String>,
 }
 
 /// Every node in the tree now, parents before children.
-fn nodes(t: &Text) -> Vec<MapId> {
+fn nodes(t: &Doc) -> Vec<MapId> {
     let tree = tree_of(t);
     let mut out: Vec<MapId> = t.children(tree, Parent::Root).unwrap();
     let mut i = 0;
@@ -380,8 +380,8 @@ fn nodes(t: &Text) -> Vec<MapId> {
 /// The tree, by its nodes' names (the order they were made in): the same on
 /// every replica, whose ids differ. A node whose name hasn't come yet shows
 /// as `?`.
-fn shape(t: &Text) -> String {
-    fn under(t: &Text, tree: TreeId, p: Parent) -> String {
+fn shape(t: &Doc) -> String {
+    fn under(t: &Doc, tree: TreeId, p: Parent) -> String {
         let mut out = String::from("[");
         for m in t.children(tree, p).unwrap() {
             let n = match t.get(m, "name") {
@@ -426,13 +426,13 @@ proptest! {
     #[test]
     fn trees_converge_over_a_bad_network(acts in prop::collection::vec(act(), 1..120)) {
         // The tree, made once, before anyone's undo starts.
-        let mut first = Text::new("setup");
+        let mut first = Doc::new("setup");
         let _ = first.set_tree(MapId::ROOT, "tree").unwrap();
         let mut file = Vec::new();
         first.save(&mut file);
         let mut rs: Vec<Replica> = Vec::new();
         for w in ["a", "b", "c"] {
-            rs.push(Replica { t: Text::open(w, &file).unwrap(), copy: None });
+            rs.push(Replica { t: Doc::open(w, &file).unwrap(), copy: None });
         }
         let mut wire: Vec<(usize, usize, Vec<u8>)> = Vec::new();
         let mut made = 0;
@@ -444,7 +444,7 @@ proptest! {
             }
         };
         // The top, or one of the nodes.
-        let parent_of = |t: &Text, k: usize| {
+        let parent_of = |t: &Doc, k: usize| {
             let ns = nodes(t);
             match k % (ns.len() + 1) {
                 0 => Parent::Root,
@@ -552,6 +552,6 @@ proptest! {
         prop_assert_eq!(shape(&rs[0].t), shape(&rs[2].t));
         let mut file = Vec::new();
         rs[0].t.save(&mut file);
-        prop_assert_eq!(shape(&Text::open("d", &file).unwrap()), shape(&rs[0].t));
+        prop_assert_eq!(shape(&Doc::open("d", &file).unwrap()), shape(&rs[0].t));
     }
 }

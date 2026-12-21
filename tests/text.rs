@@ -5,19 +5,19 @@
 //! only from the edits the replica hands back, as an editor's layout
 //! would be. It must always read as the text does.
 
-use currens::text::{Anchor, BadMessage, Edit, Text, TextError};
+use currens::text::{Anchor, BadMessage, Edit, Doc, TextError};
 use proptest::prelude::*;
 
 /// A replica and its editor's copy of the text.
 struct Replica {
-    text: Text,
+    text: Doc,
     editor: String,
 }
 
 impl Replica {
     fn new(name: &str) -> Self {
         Replica {
-            text: Text::new(name),
+            text: Doc::new(name),
             editor: String::new(),
         }
     }
@@ -28,7 +28,7 @@ impl Replica {
         }
         assert_eq!(
             self.editor,
-            self.text.to_string(),
+            self.text.content().map_or(String::new(), |t| t.to_string()),
             "the edits are the text's"
         );
     }
@@ -69,12 +69,12 @@ fn sync(a: &mut Replica, b: &mut Replica) {
         for m in std::mem::take(&mut to_b) {
             let got = b.text.receive(&m).unwrap();
             to_a.extend(got.reply);
-            b.apply(got.changes.edits);
+            b.apply(got.changes.content);
         }
         for m in std::mem::take(&mut to_a) {
             let got = a.text.receive(&m).unwrap();
             to_b.extend(got.reply);
-            a.apply(got.changes.edits);
+            a.apply(got.changes.content);
         }
     }
     panic!("they kept talking");
@@ -90,7 +90,7 @@ fn hearing_losses(r: &mut Replica, edits: Vec<Edit>) -> Vec<Vec<String>> {
         }
         apply(&mut r.editor, &edit);
     }
-    assert_eq!(r.editor, r.text.to_string(), "the edits are the text's");
+    assert_eq!(r.editor, r.text.content().unwrap().to_string(), "the edits are the text's");
     heard
 }
 
@@ -103,12 +103,12 @@ fn sync_hearing(a: &mut Replica, b: &mut Replica) -> (Vec<Vec<String>>, Vec<Vec<
         for m in std::mem::take(&mut to_b) {
             let got = b.text.receive(&m).unwrap();
             to_a.extend(got.reply);
-            heard_b.extend(hearing_losses(b, got.changes.edits));
+            heard_b.extend(hearing_losses(b, got.changes.content));
         }
         for m in std::mem::take(&mut to_a) {
             let got = a.text.receive(&m).unwrap();
             to_b.extend(got.reply);
-            heard_a.extend(hearing_losses(a, got.changes.edits));
+            heard_a.extend(hearing_losses(a, got.changes.content));
         }
     }
     (heard_a, heard_b)
@@ -120,16 +120,16 @@ fn sync_hearing(a: &mut Replica, b: &mut Replica) -> (Vec<Vec<String>>, Vec<Vec<
 #[test]
 fn crossing_moves_keep_both() {
     let (mut a, mut b) = (Replica::new("a"), Replica::new("b"));
-    let e = a.text.insert(0, "AAA.BBB.CCC.DDD.").unwrap();
-    a.apply(e.edits);
+    let e = a.text.content_mut().insert(0, "AAA.BBB.CCC.DDD.").unwrap();
+    a.apply(e.content);
     sync(&mut a, &mut b);
-    let e = a.text.move_text(0..12, 16).unwrap();
-    a.apply(e.edits);
-    let e = b.text.move_text(8..16, 0).unwrap();
-    b.apply(e.edits);
+    let e = a.text.content_mut().move_text(0..12, 16).unwrap();
+    a.apply(e.content);
+    let e = b.text.content_mut().move_text(8..16, 0).unwrap();
+    b.apply(e.content);
     let (heard_a, heard_b) = sync_hearing(&mut a, &mut b);
-    assert_eq!(a.text.to_string(), "CCC.DDD.AAA.BBB.CCC.");
-    assert_eq!(b.text.to_string(), a.text.to_string());
+    assert_eq!(a.text.content().unwrap().to_string(), "CCC.DDD.AAA.BBB.CCC.");
+    assert_eq!(b.text.content().unwrap().to_string(), a.text.content().unwrap().to_string());
     assert!(heard_a.is_empty() && heard_b.is_empty(), "nothing lost");
 }
 
@@ -138,15 +138,15 @@ fn crossing_moves_keep_both() {
 #[test]
 fn a_dropped_section_mark_says_where_it_is() {
     let (mut a, mut b) = (Replica::new("a"), Replica::new("b"));
-    let e = a.text.insert(0, "Title\nText").unwrap();
-    a.apply(e.edits);
+    let e = a.text.content_mut().insert(0, "Title\nText").unwrap();
+    a.apply(e.content);
     sync(&mut a, &mut b);
-    let (_, e) = a.text.mark_section(0, 1).unwrap();
-    a.apply(e.edits);
-    let (_, e) = b.text.mark_section(0, 2).unwrap();
-    b.apply(e.edits);
+    let (_, e) = a.text.content_mut().mark_section(0, 1).unwrap();
+    a.apply(e.content);
+    let (_, e) = b.text.content_mut().mark_section(0, 2).unwrap();
+    b.apply(e.content);
     let (heard_a, heard_b) = sync_hearing(&mut a, &mut b);
-    assert_eq!(a.text.sections(), b.text.sections());
+    assert_eq!(a.text.content().unwrap().sections(), b.text.content().unwrap().sections());
     let all: Vec<_> = heard_a.iter().chain(&heard_b).collect();
     assert!(!all.is_empty(), "someone hears the loss");
     for heard in all {
@@ -157,53 +157,53 @@ fn a_dropped_section_mark_says_where_it_is() {
 #[test]
 fn edits_are_in_bytes() {
     let mut r = Replica::new("me");
-    let e = r.text.insert(0, "héllo").unwrap();
-    r.apply(e.edits);
-    let e = r.text.insert(6, " wörld 🦀").unwrap();
-    r.apply(e.edits);
-    assert_eq!(r.text.to_string(), "héllo wörld 🦀");
-    let e = r.text.replace(1..3, "e").unwrap();
-    r.apply(e.edits);
-    assert_eq!(r.text.to_string(), "hello wörld 🦀");
+    let e = r.text.content_mut().insert(0, "héllo").unwrap();
+    r.apply(e.content);
+    let e = r.text.content_mut().insert(6, " wörld 🦀").unwrap();
+    r.apply(e.content);
+    assert_eq!(r.text.content().unwrap().to_string(), "héllo wörld 🦀");
+    let e = r.text.content_mut().replace(1..3, "e").unwrap();
+    r.apply(e.content);
+    assert_eq!(r.text.content().unwrap().to_string(), "hello wörld 🦀");
     assert_eq!(
-        r.text.insert(8, "x"),
+        r.text.content_mut().insert(8, "x"),
         Err(TextError::NotCharBoundary { at: 8 }),
         "inside ö"
     );
     assert_eq!(
-        r.text.delete(13..15),
+        r.text.content_mut().delete(13..15),
         Err(TextError::NotCharBoundary { at: 15 })
     );
-    let len = r.text.len();
+    let len = r.text.content().unwrap().len();
     assert_eq!(
-        r.text.insert(len + 1, "x"),
+        r.text.content_mut().insert(len + 1, "x"),
         Err(TextError::OutOfBounds { at: len + 1, len })
     );
     assert_eq!(
-        r.text.to_string(),
+        r.text.content().unwrap().to_string(),
         "hello wörld 🦀",
         "a refused edit changes nothing"
     );
-    let e = r.text.move_text(0..6, len).unwrap();
-    r.apply(e.edits);
-    assert_eq!(r.text.to_string(), "wörld 🦀hello ");
+    let e = r.text.content_mut().move_text(0..6, len).unwrap();
+    r.apply(e.content);
+    assert_eq!(r.text.content().unwrap().to_string(), "wörld 🦀hello ");
 }
 
 #[test]
 fn two_writers_meet() {
     let (mut a, mut b) = (Replica::new("a"), Replica::new("b"));
-    let e = a.text.insert(0, "the cat sat").unwrap();
-    a.apply(e.edits);
+    let e = a.text.content_mut().insert(0, "the cat sat").unwrap();
+    a.apply(e.content);
     sync(&mut a, &mut b);
-    assert_eq!(b.text.to_string(), "the cat sat");
+    assert_eq!(b.text.content().unwrap().to_string(), "the cat sat");
     // At once: a renames the cat, b adds where it sat.
-    let e = a.text.replace(4..7, "dog").unwrap();
-    a.apply(e.edits);
-    let e = b.text.insert(11, " on the mat").unwrap();
-    b.apply(e.edits);
+    let e = a.text.content_mut().replace(4..7, "dog").unwrap();
+    a.apply(e.content);
+    let e = b.text.content_mut().insert(11, " on the mat").unwrap();
+    b.apply(e.content);
     sync(&mut a, &mut b);
-    assert_eq!(a.text.to_string(), "the dog sat on the mat");
-    assert_eq!(b.text.to_string(), a.text.to_string());
+    assert_eq!(a.text.content().unwrap().to_string(), "the dog sat on the mat");
+    assert_eq!(b.text.content().unwrap().to_string(), a.text.content().unwrap().to_string());
 }
 
 /// Two blocks moved into each other while a third writer moves something
@@ -213,22 +213,22 @@ fn two_writers_meet() {
 #[test]
 fn moves_into_each_other_beside_a_third() {
     let mut rs = [Replica::new("a"), Replica::new("b"), Replica::new("c")];
-    let e = rs[0].text.insert(0, "AAAA.BBBB.CC.").unwrap();
-    rs[0].apply(e.edits);
+    let e = rs[0].text.content_mut().insert(0, "AAAA.BBBB.CC.").unwrap();
+    rs[0].apply(e.content);
     let [a, b, c] = &mut rs;
     sync(a, b);
     sync(a, c);
-    let e = a.text.move_text(0..5, 7).unwrap();
-    a.apply(e.edits);
-    let e = b.text.move_text(5..10, 2).unwrap();
-    b.apply(e.edits);
-    let e = c.text.move_text(10..13, 0).unwrap();
-    c.apply(e.edits);
+    let e = a.text.content_mut().move_text(0..5, 7).unwrap();
+    a.apply(e.content);
+    let e = b.text.content_mut().move_text(5..10, 2).unwrap();
+    b.apply(e.content);
+    let e = c.text.content_mut().move_text(10..13, 0).unwrap();
+    c.apply(e.content);
     sync(a, b);
     sync(b, c);
     sync(a, c);
     for r in [&a, &b, &c] {
-        assert_eq!(r.text.to_string(), "CC.BBBB.AAAA.");
+        assert_eq!(r.text.content().unwrap().to_string(), "CC.BBBB.AAAA.");
     }
 }
 
@@ -238,92 +238,92 @@ fn moves_into_each_other_beside_a_third() {
 #[test]
 fn typing_in_a_moved_paragraph_stays_where_it_was() {
     let (mut a, mut b) = (Replica::new("a"), Replica::new("b"));
-    let e = a.text.insert(0, "One.\nTwo.\n").unwrap();
-    a.apply(e.edits);
+    let e = a.text.content_mut().insert(0, "One.\nTwo.\n").unwrap();
+    a.apply(e.content);
     sync(&mut a, &mut b);
-    let e = a.text.move_text(5..10, 0).unwrap();
-    a.apply(e.edits);
-    assert_eq!(a.text.to_string(), "Two.\nOne.\n");
-    let e = b.text.insert(8, "!!").unwrap();
-    b.apply(e.edits);
-    assert_eq!(b.text.to_string(), "One.\nTwo!!.\n");
+    let e = a.text.content_mut().move_text(5..10, 0).unwrap();
+    a.apply(e.content);
+    assert_eq!(a.text.content().unwrap().to_string(), "Two.\nOne.\n");
+    let e = b.text.content_mut().insert(8, "!!").unwrap();
+    b.apply(e.content);
+    assert_eq!(b.text.content().unwrap().to_string(), "One.\nTwo!!.\n");
     sync(&mut a, &mut b);
-    assert_eq!(a.text.to_string(), "Two.\nOne.\n!!");
-    assert_eq!(b.text.to_string(), a.text.to_string());
+    assert_eq!(a.text.content().unwrap().to_string(), "Two.\nOne.\n!!");
+    assert_eq!(b.text.content().unwrap().to_string(), a.text.content().unwrap().to_string());
 }
 
 #[test]
 fn anchors_stay_put() {
     let (mut a, mut b) = (Replica::new("a"), Replica::new("b"));
-    let e = a.text.insert(0, "abcdef").unwrap();
-    a.apply(e.edits);
+    let e = a.text.content_mut().insert(0, "abcdef").unwrap();
+    a.apply(e.content);
     sync(&mut a, &mut b);
     // a's caret between "c" and "d"; a selection end at the end.
-    let caret: Anchor = a.text.anchor(3).unwrap();
-    let end = a.text.anchor(6).unwrap();
-    let start = a.text.anchor(0).unwrap();
-    let e = b.text.insert(0, "XYZ").unwrap();
-    b.apply(e.edits);
-    let e = b.text.move_text(3..6, 9).unwrap();
-    b.apply(e.edits);
+    let caret: Anchor = a.text.content_mut().anchor(3).unwrap();
+    let end = a.text.content_mut().anchor(6).unwrap();
+    let start = a.text.content_mut().anchor(0).unwrap();
+    let e = b.text.content_mut().insert(0, "XYZ").unwrap();
+    b.apply(e.content);
+    let e = b.text.content_mut().move_text(3..6, 9).unwrap();
+    b.apply(e.content);
     sync(&mut a, &mut b);
-    assert_eq!(a.text.to_string(), "XYZdefabc");
+    assert_eq!(a.text.content().unwrap().to_string(), "XYZdefabc");
     assert_eq!(
-        a.text.position(&caret),
+        a.text.content().unwrap().position(&caret),
         Some(3),
         "before d, wherever it went"
     );
-    assert_eq!(a.text.position(&end), Some(6), "after f");
+    assert_eq!(a.text.content().unwrap().position(&end), Some(6), "after f");
     // b deletes "d": the caret goes to just after "c".
-    let e = b.text.delete(3..4).unwrap();
-    b.apply(e.edits);
+    let e = b.text.content_mut().delete(3..4).unwrap();
+    b.apply(e.content);
     sync(&mut a, &mut b);
-    assert_eq!(a.text.to_string(), "XYZefabc");
-    assert_eq!(a.text.position(&caret), Some(8), "after c, at the end");
-    assert_eq!(a.text.position(&start), Some(5), "before a");
-    a.text.release(caret);
-    a.text.release(end);
-    a.text.release(start);
+    assert_eq!(a.text.content().unwrap().to_string(), "XYZefabc");
+    assert_eq!(a.text.content().unwrap().position(&caret), Some(8), "after c, at the end");
+    assert_eq!(a.text.content().unwrap().position(&start), Some(5), "before a");
+    a.text.content_mut().release(caret);
+    a.text.content_mut().release(end);
+    a.text.content_mut().release(start);
 }
 
 #[test]
 fn sections_are_marks() {
     let (mut a, mut b) = (Replica::new("a"), Replica::new("b"));
-    let e = a.text.insert(0, "Intro\nbody\nMore\nend\n").unwrap();
-    a.apply(e.edits);
-    let (intro, e) = a.text.mark_section(0, 1).unwrap();
-    a.apply(e.edits);
-    let (more, e) = a.text.mark_section(11, 1).unwrap();
-    a.apply(e.edits);
-    assert_eq!(a.text.section_range(intro), Some(0..11));
-    assert_eq!(a.text.section_range(more), Some(11..20));
+    let e = a.text.content_mut().insert(0, "Intro\nbody\nMore\nend\n").unwrap();
+    a.apply(e.content);
+    let (intro, e) = a.text.content_mut().mark_section(0, 1).unwrap();
+    a.apply(e.content);
+    let (more, e) = a.text.content_mut().mark_section(11, 1).unwrap();
+    a.apply(e.content);
+    assert_eq!(a.text.content().unwrap().section_range(intro), Some(0..11));
+    assert_eq!(a.text.content().unwrap().section_range(more), Some(11..20));
     sync(&mut a, &mut b);
-    let levels: Vec<(usize, u8)> = b.text.sections().iter().map(|s| (s.at, s.level)).collect();
+    let levels: Vec<(usize, u8)> = b.text.content().unwrap().sections().iter().map(|s| (s.at, s.level)).collect();
     assert_eq!(levels, vec![(0, 1), (11, 1)]);
     // b moves "More" to the top; a's ids still name the same sections.
-    let more_there = b.text.sections()[1].id;
-    let e = b.text.move_section(more_there, 0).unwrap();
-    b.apply(e.edits);
+    let more_there = b.text.content().unwrap().sections()[1].id;
+    let e = b.text.content_mut().move_section(more_there, 0).unwrap();
+    b.apply(e.content);
     sync(&mut a, &mut b);
-    assert_eq!(a.text.to_string(), "More\nend\nIntro\nbody\n");
-    assert_eq!(a.text.section_range(more), Some(0..9));
-    assert_eq!(a.text.section_range(intro), Some(9..20));
+    assert_eq!(a.text.content().unwrap().to_string(), "More\nend\nIntro\nbody\n");
+    assert_eq!(a.text.content().unwrap().section_range(more), Some(0..9));
+    assert_eq!(a.text.content().unwrap().section_range(intro), Some(9..20));
 }
 
 /// A section marked elsewhere arrives as an edit.
 #[test]
 fn a_remote_section_arrives_as_an_edit() {
     let (mut a, mut b) = (Replica::new("a"), Replica::new("b"));
-    let e = a.text.insert(0, "Title\ntext").unwrap();
-    a.apply(e.edits);
+    let e = a.text.content_mut().insert(0, "Title\ntext").unwrap();
+    a.apply(e.content);
     sync(&mut a, &mut b);
-    let _ = a.text.mark_section(0, 2).unwrap();
+    let _ = a.text.content_mut().mark_section(0, 2).unwrap();
     let got = b
         .text
         .receive(&a.text.receive(&b.text.hello()).unwrap().reply[0])
         .unwrap();
     assert!(
-        got.changes.edits.iter().any(|e| matches!(
+        got.changes.content.iter().any(|e| matches!(
             e,
             Edit::Section {
                 at: Some(0),
@@ -332,56 +332,56 @@ fn a_remote_section_arrives_as_an_edit() {
             }
         )),
         "{:?}",
-        got.changes.edits
+        got.changes.content
     );
 }
 
 #[test]
 fn a_bad_message_changes_nothing() {
     let mut a = Replica::new("a");
-    let e = a.text.insert(0, "hi").unwrap();
-    a.apply(e.edits);
+    let e = a.text.content_mut().insert(0, "hi").unwrap();
+    a.apply(e.content);
     let mut m = a.text.hello();
     m[2] ^= 0xff;
     assert_eq!(a.text.receive(&m), Err(BadMessage));
     assert_eq!(a.text.receive(b"nonsense"), Err(BadMessage));
-    assert_eq!(a.text.to_string(), "hi");
+    assert_eq!(a.text.content().unwrap().to_string(), "hi");
 }
 
 #[test]
 fn files_keep_everything() {
     let (mut a, mut b) = (Replica::new("a"), Replica::new("b"));
-    let e = a.text.insert(0, "first draft").unwrap();
-    a.apply(e.edits);
+    let e = a.text.content_mut().insert(0, "first draft").unwrap();
+    a.apply(e.content);
     let mut file = Vec::new();
     a.text.save(&mut file);
-    let e = a.text.replace(0..5, "second").unwrap();
-    a.apply(e.edits);
-    let (title, _) = a.text.mark_section(0, 1).unwrap();
+    let e = a.text.content_mut().replace(0..5, "second").unwrap();
+    a.apply(e.content);
+    let (title, _) = a.text.content_mut().mark_section(0, 1).unwrap();
     a.text.save(&mut file);
     // Opened again, on another day: the text, its sections, its history.
     let mut again = Replica::new("a");
-    again.text = Text::open("a", &file).unwrap();
-    again.editor = again.text.to_string();
-    assert_eq!(again.text.to_string(), "second draft");
-    assert_eq!(again.text.sections().len(), 1);
-    assert_eq!(again.text.section_range(title), Some(0..12));
+    again.text = Doc::open("a", &file).unwrap();
+    again.editor = again.text.content().unwrap().to_string();
+    assert_eq!(again.text.content().unwrap().to_string(), "second draft");
+    assert_eq!(again.text.content().unwrap().sections().len(), 1);
+    assert_eq!(again.text.content().unwrap().section_range(title), Some(0..12));
     // And it syncs, with all of it.
     sync(&mut again, &mut b);
-    assert_eq!(b.text.to_string(), "second draft");
-    let e = again.text.insert(12, "!").unwrap();
-    again.apply(e.edits);
+    assert_eq!(b.text.content().unwrap().to_string(), "second draft");
+    let e = again.text.content_mut().insert(12, "!").unwrap();
+    again.apply(e.content);
     again.text.save(&mut file);
-    assert_eq!(Text::open("a", &file).unwrap().to_string(), "second draft!");
-    assert!(Text::open("a", b"not a file").is_err());
+    assert_eq!(Doc::open("a", &file).unwrap().content().unwrap().to_string(), "second draft!");
+    assert!(Doc::open("a", b"not a file").is_err());
     // The text alone reads from the last save, without the history; a
     // replica that merged the other's edits writes one that reads too.
-    assert_eq!(Text::saved_text(&file).as_deref(), Some("second draft!"));
+    assert_eq!(Doc::saved_content(&file).as_deref(), Some("second draft!"));
     sync(&mut again, &mut b);
     let mut theirs = Vec::new();
     b.text.save(&mut theirs);
-    assert_eq!(Text::saved_text(&theirs), Some(b.text.to_string()));
-    assert_eq!(Text::saved_text(b"not a file"), None);
+    assert_eq!(Doc::saved_content(&theirs), Some(b.text.content().unwrap().to_string()));
+    assert_eq!(Doc::saved_content(b"not a file"), None);
 }
 
 // ---- Many writers, a bad network ----
@@ -481,27 +481,27 @@ fn converge<I: Pick>(acts: Vec<Act<I>>) -> Result<(), TestCaseError> {
                     let bs = boundaries(&rs[r].editor);
                     bs[p.pick(bs.len())]
                 };
-                let e = rs[r].text.insert(at, &t).unwrap();
-                rs[r].apply(e.edits);
+                let e = rs[r].text.content_mut().insert(at, &t).unwrap();
+                rs[r].apply(e.content);
             }
             Act::Delete(r, a, b) => {
                 let bs = boundaries(&rs[r].editor);
                 let (a, b) = (bs[a.pick(bs.len())], bs[b.pick(bs.len())]);
-                let e = rs[r].text.delete(a.min(b)..a.max(b)).unwrap();
-                rs[r].apply(e.edits);
+                let e = rs[r].text.content_mut().delete(a.min(b)..a.max(b)).unwrap();
+                rs[r].apply(e.content);
             }
             Act::Move(r, a, b, t) => {
                 let bs = boundaries(&rs[r].editor);
                 let (a, b, t) = (bs[a.pick(bs.len())], bs[b.pick(bs.len())], bs[t.pick(bs.len())]);
-                let e = rs[r].text.move_text(a.min(b)..a.max(b), t).unwrap();
-                rs[r].apply(e.edits);
+                let e = rs[r].text.content_mut().move_text(a.min(b)..a.max(b), t).unwrap();
+                rs[r].apply(e.content);
             }
             Act::Mark(r, p, level) => {
                 let bs = boundaries(&rs[r].editor);
                 if bs.len() > 1 {
                     let at = bs[p.pick(bs.len() - 1)];
-                    let (_, e) = rs[r].text.mark_section(at, level).unwrap();
-                    rs[r].apply(e.edits);
+                    let (_, e) = rs[r].text.content_mut().mark_section(at, level).unwrap();
+                    rs[r].apply(e.content);
                 }
             }
             Act::Hello(a, b) if a != b => wire.push((b, rs[a].text.hello())),
@@ -511,7 +511,7 @@ fn converge<I: Pick>(acts: Vec<Act<I>>) -> Result<(), TestCaseError> {
                 let (to, m) = if keep { wire[k].clone() } else { wire.remove(k) };
                 // Who it's from isn't on the wire: answers go to everyone.
                 let got = rs[to].text.receive(&m).unwrap();
-                rs[to].apply(got.changes.edits);
+                rs[to].apply(got.changes.content);
                 for reply in got.reply {
                     for other in (0..3).filter(|&o| o != to) {
                         wire.push((other, reply.clone()));
@@ -540,7 +540,7 @@ fn converge<I: Pick>(acts: Vec<Act<I>>) -> Result<(), TestCaseError> {
             }
         }
     }
-    let texts: Vec<String> = rs.iter().map(|r| r.text.to_string()).collect();
+    let texts: Vec<String> = rs.iter().map(|r| r.text.content().map_or(String::new(), |c| c.to_string())).collect();
     prop_assert_eq!(&texts[0], &texts[1]);
     prop_assert_eq!(&texts[1], &texts[2]);
     let sections: Vec<Vec<(usize, u8)>> = rs
@@ -549,7 +549,8 @@ fn converge<I: Pick>(acts: Vec<Act<I>>) -> Result<(), TestCaseError> {
         // showed a heading before it went keeps no place for it.
         .map(|r| {
             r.text
-                .sections()
+                .content()
+                .map_or(Vec::new(), |c| c.sections())
                 .iter()
                 .filter(|s| s.start == currens::Start::Heading)
                 .map(|s| (s.at, s.level))
@@ -637,10 +638,10 @@ proptest! {
 #[test]
 fn one_hello_is_enough() {
     let (mut a, mut b) = (Replica::new("a"), Replica::new("b"));
-    let e = a.text.insert(0, "from a").unwrap();
-    a.apply(e.edits);
-    let e = b.text.insert(0, "from b ").unwrap();
-    b.apply(e.edits);
+    let e = a.text.content_mut().insert(0, "from a").unwrap();
+    a.apply(e.content);
+    let e = b.text.content_mut().insert(0, "from b ").unwrap();
+    b.apply(e.content);
     // Only a speaks first; everything after is answers.
     let mut to_b = vec![a.text.hello()];
     let mut to_a: Vec<Vec<u8>> = Vec::new();
@@ -648,16 +649,16 @@ fn one_hello_is_enough() {
         for m in std::mem::take(&mut to_b) {
             let got = b.text.receive(&m).unwrap();
             to_a.extend(got.reply);
-            b.apply(got.changes.edits);
+            b.apply(got.changes.content);
         }
         for m in std::mem::take(&mut to_a) {
             let got = a.text.receive(&m).unwrap();
             to_b.extend(got.reply);
-            a.apply(got.changes.edits);
+            a.apply(got.changes.content);
         }
     }
-    assert_eq!(a.text.to_string(), b.text.to_string());
-    assert!(a.text.to_string().contains("from a") && a.text.to_string().contains("from b"));
+    assert_eq!(a.text.content().unwrap().to_string(), b.text.content().unwrap().to_string());
+    assert!(a.text.content().unwrap().to_string().contains("from a") && a.text.content().unwrap().to_string().contains("from b"));
 }
 
 /// A message that arrives before what it builds on changes nothing, and
@@ -665,24 +666,24 @@ fn one_hello_is_enough() {
 #[test]
 fn an_early_message_asks_again() {
     let (mut a, mut b) = (Replica::new("a"), Replica::new("b"));
-    let e = a.text.insert(0, "one").unwrap();
-    a.apply(e.edits);
+    let e = a.text.content_mut().insert(0, "one").unwrap();
+    a.apply(e.content);
     let first = a.text.receive(&b.text.hello()).unwrap().reply;
-    let e = a.text.insert(3, " two").unwrap();
-    a.apply(e.edits);
+    let e = a.text.content_mut().insert(3, " two").unwrap();
+    a.apply(e.content);
     // What b would have been missing had it got the first: just " two".
     let mut c = Replica::new("c");
     let got = c.text.receive(&first[0]).unwrap();
-    c.apply(got.changes.edits);
+    c.apply(got.changes.content);
     let second = a.text.receive(&c.text.hello()).unwrap().reply;
     // b gets the second before the first.
     let got = b.text.receive(&second[0]).unwrap();
-    assert!(got.changes.edits.is_empty());
+    assert!(got.changes.content.is_empty());
     assert_eq!(got.reply.len(), 1, "it asks again");
     let answer = a.text.receive(&got.reply[0]).unwrap();
     let got = b.text.receive(&answer.reply[0]).unwrap();
-    b.apply(got.changes.edits);
-    assert_eq!(b.text.to_string(), "one two");
+    b.apply(got.changes.content);
+    assert_eq!(b.text.content().unwrap().to_string(), "one two");
 }
 
 /// The editor's outline, kept only from the edits, agrees with the text's.
@@ -690,19 +691,19 @@ fn an_early_message_asks_again() {
 fn section_edits_keep_an_outline() {
     use std::collections::BTreeMap;
     let (mut a, mut b) = (Replica::new("a"), Replica::new("b"));
-    let e = a.text.insert(0, "A\nB\nC\n").unwrap();
-    a.apply(e.edits);
+    let e = a.text.content_mut().insert(0, "A\nB\nC\n").unwrap();
+    a.apply(e.content);
     sync(&mut a, &mut b);
     let mut outline: BTreeMap<currens::text::SectionId, u8> = BTreeMap::new();
     for (at, level) in [(0, 1), (2, 2), (4, 1), (2, 0)] {
-        let (_, edits) = a.text.mark_section(at, level).unwrap();
-        a.apply(edits.edits);
+        let (_, edits) = a.text.content_mut().mark_section(at, level).unwrap();
+        a.apply(edits.content);
     }
     let got = b
         .text
         .receive(&a.text.receive(&b.text.hello()).unwrap().reply[0])
         .unwrap();
-    for e in &got.changes.edits {
+    for e in &got.changes.content {
         if let Edit::Section { section, level, .. } = e {
             if *level == 0 {
                 outline.remove(section);
@@ -711,8 +712,8 @@ fn section_edits_keep_an_outline() {
             }
         }
     }
-    b.apply(got.changes.edits);
-    let want: BTreeMap<_, _> = b.text.sections().iter().map(|s| (s.id, s.level)).collect();
+    b.apply(got.changes.content);
+    let want: BTreeMap<_, _> = b.text.content().unwrap().sections().iter().map(|s| (s.id, s.level)).collect();
     assert_eq!(outline, want);
     assert_eq!(want.len(), 2);
 }
@@ -724,7 +725,7 @@ fn section_edits_keep_an_outline() {
 /// isolate.
 #[test]
 fn a_move_and_an_insert_at_once() {
-    fn talk(a: &mut Text, b: &mut Text) {
+    fn talk(a: &mut Doc, b: &mut Doc) {
         let mut to_b = vec![a.hello()];
         let mut to_a = vec![b.hello()];
         while !to_a.is_empty() || !to_b.is_empty() {
@@ -738,20 +739,20 @@ fn a_move_and_an_insert_at_once() {
             to_a = next_a;
         }
     }
-    let mut a = Text::new("me");
-    let _ = a.insert(0, ", בגaaaaaaבגaaaa23aa, bca, aaaבג, aaa")
+    let mut a = Doc::new("me");
+    let _ = a.content_mut().insert(0, ", בגaaaaaaבגaaaa23aa, bca, aaaבג, aaa")
         .unwrap();
-    let mut b = Text::new("you");
+    let mut b = Doc::new("you");
     talk(&mut a, &mut b);
-    let _ = b.delete(20..28).unwrap();
-    let _ = b.insert(0, " ").unwrap();
-    let _ = b.insert(15, "]").unwrap();
-    let _ = b.insert(0, "[").unwrap();
-    let _ = b.insert(0, "12").unwrap();
+    let _ = b.content_mut().delete(20..28).unwrap();
+    let _ = b.content_mut().insert(0, " ").unwrap();
+    let _ = b.content_mut().insert(15, "]").unwrap();
+    let _ = b.content_mut().insert(0, "[").unwrap();
+    let _ = b.content_mut().insert(0, "12").unwrap();
     talk(&mut a, &mut b);
-    assert_eq!(a.to_string(), "12[ , בגaaaaaaב]גaaaaa, aaaבג, aaa");
-    let _ = a.move_text(0..19, 21).unwrap();
-    let _ = b.insert(18, " ").unwrap();
+    assert_eq!(a.content().unwrap().to_string(), "12[ , בגaaaaaaב]גaaaaa, aaaבג, aaa");
+    let _ = a.content_mut().move_text(0..19, 21).unwrap();
+    let _ = b.content_mut().insert(18, " ").unwrap();
     talk(&mut a, &mut b);
-    assert_eq!(a.to_string(), b.to_string());
+    assert_eq!(a.content().unwrap().to_string(), b.content().unwrap().to_string());
 }

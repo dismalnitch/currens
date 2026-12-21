@@ -2,7 +2,7 @@
 //! edits, moves, section marks and merges, every count and seek matches a
 //! naive recount of the text.
 
-use currens::text::{Text, Unit, Units};
+use currens::text::{Doc, TextRef, Unit, Units};
 use proptest::prelude::*;
 
 const UNITS: [Unit; 5] = [
@@ -19,7 +19,7 @@ fn boundaries(s: &str) -> Vec<usize> {
 }
 
 /// Checks every count and seek `text` answers against `unit.ranges`.
-fn check(text: &Text<Units>) -> Result<(), TestCaseError> {
+fn check(text: TextRef<Units>) -> Result<(), TestCaseError> {
     let s = text.to_string();
     let bs = boundaries(&s);
     for unit in UNITS {
@@ -133,7 +133,7 @@ fn acts() -> impl Strategy<Value = Vec<Act>> {
 }
 
 /// Brings `b` up to everything `a` has.
-fn sync(rs: &mut [Text<Units>], a: usize, b: usize) {
+fn sync(rs: &mut [Doc<Units>], a: usize, b: usize) {
     if a == b {
         return;
     }
@@ -158,31 +158,31 @@ proptest! {
 
     #[test]
     fn counts_and_seeks_match_a_recount(acts in acts()) {
-        let mut rs: Vec<Text<Units>> = ["a", "b", "c"].iter().map(|n| Text::with_measure(n)).collect();
+        let mut rs: Vec<Doc<Units>> = ["a", "b", "c"].iter().map(|n| Doc::with_measure(n)).collect();
         for act in acts {
             let touched = match act {
                 Act::Insert(r, p, t) => {
-                    let at = *p.get(&boundaries(&rs[r].to_string()));
-                    let _ = rs[r].insert(at, &t).unwrap();
+                    let at = *p.get(&boundaries(&rs[r].content().map_or(String::new(), |c| c.to_string())));
+                    let _ = rs[r].content_mut().insert(at, &t).unwrap();
                     r
                 }
                 Act::Delete(r, a, b) => {
-                    let bs = boundaries(&rs[r].to_string());
+                    let bs = boundaries(&rs[r].content().map_or(String::new(), |c| c.to_string()));
                     let (a, b) = (*a.get(&bs), *b.get(&bs));
-                    let _ = rs[r].delete(a.min(b)..a.max(b)).unwrap();
+                    let _ = rs[r].content_mut().delete(a.min(b)..a.max(b)).unwrap();
                     r
                 }
                 Act::Move(r, a, b, t) => {
-                    let bs = boundaries(&rs[r].to_string());
+                    let bs = boundaries(&rs[r].content().map_or(String::new(), |c| c.to_string()));
                     let (a, b, t) = (*a.get(&bs), *b.get(&bs), *t.get(&bs));
-                    let _ = rs[r].move_text(a.min(b)..a.max(b), t).unwrap();
+                    let _ = rs[r].content_mut().move_text(a.min(b)..a.max(b), t).unwrap();
                     r
                 }
                 Act::Mark(r, p, level) => {
-                    let bs = boundaries(&rs[r].to_string());
+                    let bs = boundaries(&rs[r].content().map_or(String::new(), |c| c.to_string()));
                     if bs.len() > 1 {
                         let at = *p.get(&bs[..bs.len() - 1]);
-                        let _ = rs[r].mark_section(at, level).unwrap();
+                        let _ = rs[r].content_mut().mark_section(at, level).unwrap();
                     }
                     r
                 }
@@ -191,30 +191,32 @@ proptest! {
                     b
                 }
             };
-            check(&rs[touched])?;
+            if let Some(t) = rs[touched].content() {
+                check(t)?;
+            }
         }
     }
 }
 
 #[test]
 fn a_chapter_word_count() {
-    let mut t: Text<Units> = Text::with_measure("me");
-    let _ = t.insert(
+    let mut t: Doc<Units> = Doc::with_measure("me");
+    let _ = t.content_mut().insert(
         0,
         "One\nthe first words. More here.\nTwo\nsecond chapter, four words\n",
     )
     .unwrap();
-    let (one, _) = t.mark_section(0, 1).unwrap();
-    let two_at = t.to_string().find("Two").unwrap();
-    let (two, _) = t.mark_section(two_at, 1).unwrap();
-    assert_eq!(t.section_count(one, Unit::Word), Some(6));
-    assert_eq!(t.section_count(two, Unit::Word), Some(5));
+    let (one, _) = t.content_mut().mark_section(0, 1).unwrap();
+    let two_at = t.content().map_or(String::new(), |c| c.to_string()).find("Two").unwrap();
+    let (two, _) = t.content_mut().mark_section(two_at, 1).unwrap();
+    assert_eq!(t.content().unwrap().section_count(one, Unit::Word), Some(6));
+    assert_eq!(t.content().unwrap().section_count(two, Unit::Word), Some(5));
     // A sentence runs across a single newline: "One / the first words."
-    assert_eq!(t.section_count(one, Unit::Sentence), Some(2));
-    assert_eq!(t.section_counts(Unit::Word), vec![(one, 6), (two, 5)]);
+    assert_eq!(t.content().unwrap().section_count(one, Unit::Sentence), Some(2));
+    assert_eq!(t.content().unwrap().section_counts(Unit::Word), vec![(one, 6), (two, 5)]);
     // "The 2nd sentence after here", and the start of this paragraph.
-    let here = t.to_string().find("first").unwrap();
-    let more = t.to_string().find("More").unwrap();
-    assert_eq!(t.next_start(here, Unit::Sentence, 1).unwrap(), Some(more));
-    assert_eq!(t.start_of(more + 2, Unit::Word).unwrap(), Some(more));
+    let here = t.content().map_or(String::new(), |c| c.to_string()).find("first").unwrap();
+    let more = t.content().map_or(String::new(), |c| c.to_string()).find("More").unwrap();
+    assert_eq!(t.content().unwrap().next_start(here, Unit::Sentence, 1).unwrap(), Some(more));
+    assert_eq!(t.content().unwrap().start_of(more + 2, Unit::Word).unwrap(), Some(more));
 }

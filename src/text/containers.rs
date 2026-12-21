@@ -8,24 +8,19 @@
 //! currens calls nothing back: the caller holds the answer when it needs it,
 //! and passes it on.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Range;
+use crate::{ContainerKind, Lv, TreeParent, Value};
+use meitar::Measure;
 
-use crate::sync::Message;
-use crate::{Accountant, ContainerKind, Lv, TreeParent, Value};
-use meitar::{Measure, Plain, Rope};
-
-use crate::text::piece::Piece;
-use crate::text::{Edit, Text, TextError, apply, isolates};
+use crate::text::{Doc, Edit, TextError};
 
 /// A text of the document's own, apart from the text itself: one a map
-/// key made ([`Text::set_text`]). The same through every edit and merge.
-/// Only meaningful to the [`Text`] it came from and its replicas.
+/// key made ([`Doc::set_text`]). The same through every edit and merge.
+/// Only meaningful to the [`Doc`] it came from and its replicas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TextId(pub(crate) Lv);
 
 /// A map in the document: the root map every document has
-/// ([`MapId::ROOT`]), or one a map key made ([`Text::set_map`]).
+/// ([`MapId::ROOT`]), or one a map key made ([`Doc::set_map`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MapId(pub(crate) Option<Lv>);
 
@@ -50,12 +45,12 @@ pub enum Held {
 }
 
 /// A list in the document (#82): values in order, each item shown once
-/// however it's moved. One a map key made ([`Text::set_list`]).
+/// however it's moved. One a map key made ([`Doc::set_list`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ListId(pub(crate) Lv);
 
 /// A tree in the document (#71, currens#115): nodes, each a map of fields,
-/// moved under one another. One a map key made ([`Text::set_tree`]).
+/// moved under one another. One a map key made ([`Doc::set_tree`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TreeId(pub(crate) Lv);
 
@@ -101,22 +96,23 @@ pub struct Also {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[must_use = "it says what changed, to redraw, and holds the message to send to other replicas"]
 pub struct Changes {
-    /// What changed in the text, in order.
-    pub edits: Vec<Edit>,
+    /// What changed in the content, in order: each edit as the content
+    /// was just before it.
+    pub content: Vec<Edit>,
     /// The document's other texts that changed, each with its edits in
-    /// order, in bytes, as for the text.
+    /// order, as for the content.
     pub texts: Vec<(TextId, Vec<Edit>)>,
     /// The maps that had keys written, each with those keys, sorted: reread
-    /// them ([`Text::get`]). A write that lost to a later one is listed
+    /// them ([`Doc::get`]). A write that lost to a later one is listed
     /// too, since who also set a key changed.
     pub maps: Vec<(MapId, Vec<String>)>,
-    /// The lists that changed, in order: reread them ([`Text::list`]).
+    /// The lists that changed, in order: reread them ([`Doc::list`]).
     pub lists: Vec<ListId>,
     /// The trees that changed, in order: reread them
-    /// ([`Text::children`]).
+    /// ([`Doc::children`]).
     pub trees: Vec<TreeId>,
     /// For an edit made here: its new events, as a message for every other
-    /// replica (as [`Text::receive`] reads). Any replica that has
+    /// replica (as [`Doc::receive`] reads). Any replica that has
     /// everything else this one has is level with it once it reads this.
     /// `None` if nothing new was made, and after a merge.
     pub send: Option<Vec<u8>>,
@@ -125,7 +121,7 @@ pub struct Changes {
 impl Changes {
     /// Whether nothing changed and there's nothing to send.
     pub fn is_empty(&self) -> bool {
-        self.edits.is_empty()
+        self.content.is_empty()
             && self.texts.is_empty()
             && self.maps.is_empty()
             && self.lists.is_empty()
@@ -134,141 +130,7 @@ impl Changes {
     }
 }
 
-/// A text container's own replica: its text and books, kept caught up
-/// with the log as the root text is.
-pub(crate) struct Inner {
-    rope: Rope<Plain>,
-    /// Always empty: a text container holds characters only.
-    markers: isolates::Markers,
-    pub(crate) books: Accountant,
-}
-
-impl Inner {
-    fn new() -> Self {
-        Inner {
-            rope: Rope::new(),
-            markers: isolates::Markers::default(),
-            books: Accountant::new(),
-        }
-    }
-}
-
-fn check_at<N: Measure>(rope: &Rope<N>, at: usize) -> Result<(), TextError> {
-    if at > rope.len() {
-        return Err(TextError::OutOfBounds {
-            at,
-            len: rope.len(),
-        });
-    }
-    if !rope.is_char_boundary(at) {
-        return Err(TextError::NotCharBoundary { at });
-    }
-    Ok(())
-}
-
-fn check_range<N: Measure>(rope: &Rope<N>, range: &Range<usize>) -> Result<(), TextError> {
-    if range.start > range.end || range.end > rope.len() {
-        return Err(TextError::RangeOutOfBounds {
-            start: range.start,
-            end: range.end,
-            len: rope.len(),
-        });
-    }
-    check_at(rope, range.start)?;
-    check_at(rope, range.end)
-}
-
-impl<M: Measure> Text<M> {
-    /// What changed from event `fresh` on (all new since), with the text's
-    /// `edits`, and for a `local` edit, the message to send.
-    pub(crate) fn changes(&mut self, fresh: Lv, edits: Vec<Edit>, local: bool) -> Changes {
-        let (texts, maps, lists, trees) = self.elsewhere(fresh);
-        let len = self.log.len();
-        let send = (local && len > fresh).then(|| self.message(fresh..len));
-        Changes {
-            edits,
-            texts,
-            maps,
-            lists,
-            trees,
-            send,
-        }
-    }
-
-    /// Events `events` as a message.
-    pub(crate) fn message(&self, events: Range<Lv>) -> Vec<u8> {
-        let mut chunk = Vec::new();
-        self.log.view().encode_chunk(events, &mut chunk);
-        Message::Events(chunk).encode()
-    }
-
-    /// Brings the text containers up to the log, for events from `fresh`
-    /// on: what changed in each, and the keys written in each map.
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn elsewhere(
-        &mut self,
-        fresh: Lv,
-    ) -> (Vec<(TextId, Vec<Edit>)>, Vec<(MapId, Vec<String>)>, Vec<ListId>, Vec<TreeId>) {
-        let mut dirty: BTreeSet<Lv> = BTreeSet::new();
-        let mut maps: BTreeMap<Option<Lv>, BTreeSet<String>> = BTreeMap::new();
-        for lv in fresh..self.log.len() {
-            if let Some((map, key, value)) = self.log.view().write(lv) {
-                maps.entry(map).or_default().insert(key.to_string());
-                if let Some(Value::New(ContainerKind::Text)) = value {
-                    self.texts.entry(lv).or_insert_with(Inner::new);
-                }
-            } else if let Some(t) = self.log.view().target(lv)
-                && self.log.view().container_kind(t) == Some(ContainerKind::Text)
-            {
-                dirty.insert(t);
-            }
-        }
-        self.maps.catch_up(self.log.view());
-        // The lists events changed, and those a node (#71) moved out of or
-        // into, whichever list the events were in.
-        let lists = self.lists.catch_up(self.log.view());
-        // The trees the new events moved in, or made: the writes here took
-        // in their own already, so read them from the events.
-        self.trees.catch_up(self.log.view());
-        let mut trees: BTreeSet<Lv> = BTreeSet::new();
-        for lv in fresh..self.log.len() {
-            let log = self.log.view();
-            if let Some(tree) = log.moved_in(lv) {
-                trees.insert(tree);
-            } else if let Some((_, _, Some(Value::New(ContainerKind::Tree)))) = log.write(lv) {
-                trees.insert(lv);
-            }
-        }
-        let mut texts = Vec::new();
-        for t in dirty {
-            let log = self.log.view().view_of(t);
-            let inner = self.texts.entry(t).or_insert_with(Inner::new);
-            let changes = inner.books.merge(log.view(), self.log.version());
-            let edits = apply(&mut inner.rope, &mut inner.markers, &inner.books, &changes);
-            if !edits.is_empty() {
-                texts.push((TextId(t), edits));
-            }
-        }
-        let maps = maps
-            .into_iter()
-            .map(|(m, keys)| (MapId(m), keys.into_iter().collect()))
-            .collect();
-        (texts, maps, lists.into_iter().map(ListId).collect(), trees.into_iter().map(TreeId).collect())
-    }
-
-    /// Runs `f`, which makes events in the log, as a step (see
-    /// [`stepped`](Self::stepped)): the root text and the containers
-    /// caught up with them, and what changed.
-    pub(crate) fn write<R>(
-        &mut self,
-        f: impl FnOnce(&mut Self) -> Result<(R, Vec<Lv>), TextError>,
-    ) -> Result<(R, Changes), TextError> {
-        let fresh = self.log.len();
-        let (r, v) = self.stepped(f)?;
-        let edits = self.catch_up(&v);
-        Ok((r, self.changes(fresh, edits, true)))
-    }
-
+impl<M: Measure> Doc<M> {
     fn check_map(&self, map: MapId) -> Result<(), TextError> {
         match map.0 {
             Some(m) if self.log.view().container_kind(m) != Some(ContainerKind::Map) => {
@@ -276,10 +138,6 @@ impl<M: Measure> Text<M> {
             }
             _ => Ok(()),
         }
-    }
-
-    fn inner(&self, text: TextId) -> Result<&Inner, TextError> {
-        self.texts.get(&text.0).ok_or(TextError::NoSuchText(text))
     }
 
     fn held(&self, value: Value, by: Lv) -> Held {
@@ -328,7 +186,7 @@ impl<M: Measure> Text<M> {
     }
 
     /// Sets `key` in `map` to a new, empty text of its own: its id, to edit
-    /// it with [`insert_into`](Self::insert_into). Two writers making one
+    /// it through [`text_mut`](Self::text_mut). Two writers making one
     /// key's text at once make two: the latest shows, and the other keeps
     /// its text, under its id.
     pub fn set_text(&mut self, map: MapId, key: &str) -> Result<(TextId, Changes), TextError> {
@@ -646,51 +504,10 @@ impl<M: Measure> Text<M> {
             .collect()
     }
 
-    /// Text `text`, as it is now: `None` if it isn't one of this
-    /// document's.
-    pub fn text_of(&self, text: TextId) -> Option<&Rope<Plain>> {
-        Some(&self.texts.get(&text.0)?.rope)
-    }
-
-    /// Puts `s` in at byte `at` of text `text`. A step of its own, as any
-    /// edit is, and one undo with the rest of a group it's in.
-    pub fn insert_into(&mut self, text: TextId, at: usize, s: &str) -> Result<Changes, TextError> {
-        let inner = self.inner(text)?;
-        check_at(&inner.rope, at)?;
-        let pos = inner.rope.offset_to_char(at);
-        self.write(|t| {
-            let v = t.log.add_insert(
-                Some(text.0),
-                t.me,
-                t.books.version(),
-                pos,
-                s.chars().map(Piece::Char),
-            );
-            Ok(((), v))
-        })
-        .map(|(_, c)| c)
-    }
-
-    /// Takes the bytes in `range` out of text `text`.
-    pub fn delete_from(&mut self, text: TextId, range: Range<usize>) -> Result<Changes, TextError> {
-        let inner = self.inner(text)?;
-        check_range(&inner.rope, &range)?;
-        if range.is_empty() {
-            return Ok(Changes::default());
-        }
-        let chars = inner.rope.offset_to_char(range.start)..inner.rope.offset_to_char(range.end);
-        self.write(|t| {
-            Ok((
-                (),
-                t.log.add_delete(Some(text.0), t.me, t.books.version(), chars),
-            ))
-        })
-        .map(|(_, c)| c)
-    }
 }
 
 /// When something was made, comparably on every replica (see
-/// [`Text::made_at`]): ordered by Lamport time, then by writer and seq.
+/// [`Doc::made_at`]): ordered by Lamport time, then by writer and seq.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Stamp {
     pub lamport: u64,

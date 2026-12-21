@@ -12,11 +12,11 @@
 //! nodes in its `columns` list. Two people adding columns and ink at once
 //! both keep theirs, and their edits to one column's text merge.
 
-use currens::text::{Action, Held, ListId, MapId, Text, TextId, Value};
+use currens::text::{Action, Held, ListId, MapId, Doc, TextId, Value};
 
 /// Postillae's `Workspace`, as far as notepads go, over a `Text`.
 struct Workspace {
-    t: Text,
+    t: Doc,
     me: String,
     clock: i64,
 }
@@ -25,7 +25,7 @@ impl Workspace {
     /// A new workspace: its notepads' root list, made once, here. `me` is
     /// this device's writer, for user `user` (#84).
     fn create(me: &str, user: &str) -> Self {
-        let mut t = Text::new_for(me, user);
+        let mut t = Doc::new_for(me, user);
         let _ = t.set_list(MapId::ROOT, "notepads").unwrap();
         Workspace {
             t,
@@ -37,7 +37,7 @@ impl Workspace {
     /// Another device's copy of a workspace, from its file.
     fn open(me: &str, user: &str, file: &[u8]) -> Self {
         Workspace {
-            t: Text::open_for(me, user, file).unwrap(),
+            t: Doc::open_for(me, user, file).unwrap(),
             me: me.into(),
             clock: 0,
         }
@@ -151,7 +151,7 @@ impl Workspace {
             .unwrap();
         let _ = self.t.set(node, "created_at", Value::Int(now)).unwrap();
         let (body, _) = self.t.set_text(node, "body").unwrap();
-        let _ = self.t.insert_into(body, 0, "\n").unwrap();
+        let _ = self.t.text_mut(body).unwrap().insert(0, "\n").unwrap();
         node
     }
 
@@ -167,7 +167,7 @@ impl Workspace {
     }
 
     fn column_body(&self, id: MapId) -> String {
-        self.t.text_of(self.body(id)).unwrap().to_string()
+        self.t.text(self.body(id)).unwrap().to_string()
     }
 
     /// Replaces a column's text by the change between, so edits made at
@@ -187,10 +187,10 @@ impl Workspace {
             .take_while(|(a, b)| a == b)
             .count();
         self.t.begin_group_named(Action::new("column.edit"));
-        let _ = self.t.delete_from(body, head..old.len() - tail).unwrap();
+        let _ = self.t.text_mut(body).unwrap().delete(head..old.len() - tail).unwrap();
         let _ = self
             .t
-            .insert_into(body, head, &text[head..text.len() - tail])
+            .text_mut(body).unwrap().insert(head, &text[head..text.len() - tail])
             .unwrap();
         let _ = self.t.end_group();
     }

@@ -71,6 +71,7 @@ mod accountant;
 mod action;
 mod anchors;
 mod comments;
+mod doc;
 pub mod codec;
 pub mod container;
 // Kept in the books' format until it's cleaned out (#20): always empty.
@@ -120,6 +121,7 @@ pub use undo::Kept;
 pub use serde_json;
 pub use anchors::Anchors;
 pub use comments::Comment;
+pub use doc::Doc;
 pub use follow::{Follow, Pin, Touch, Touched};
 pub use ids::Identities;
 pub use list::Place;

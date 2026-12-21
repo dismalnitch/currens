@@ -3,7 +3,7 @@
 //! offsets. Each is a seek in the rope's tree, O(log n) whatever the count,
 //! so they're the base for vim motions with counts (`3)`, `500}`).
 //!
-//! The text's measure must count the unit: a `Text<Units>` counts every
+//! The text's measure must count the unit: a `Doc<Units>` counts every
 //! [`Unit`] but markdown's sections. Asking a text for a unit its measure
 //! doesn't count panics, as asking its rope does.
 //!
@@ -15,17 +15,17 @@ use std::ops::Range;
 
 use meitar::{Measure, Unit};
 
-use crate::text::{SectionId, Text, TextError};
+use crate::text::{SectionId, TextError, TextRef};
 
-impl<M: Measure> Text<M> {
+impl<M: Measure> TextRef<'_, M> {
     /// How many of `unit` the text holds.
     pub fn count(&self, unit: Unit) -> usize {
-        self.rope.count(unit)
+        self.st().rope.count(unit)
     }
 
     /// How many of `unit` start in `range`.
     pub fn count_in(&self, range: Range<usize>, unit: Unit) -> Result<usize, TextError> {
-        self.check_range(&range)?;
+        self.st().check_range(&range)?;
         Ok(self.starts_in(range, unit))
     }
 
@@ -34,7 +34,7 @@ impl<M: Measure> Text<M> {
             if at == self.len() {
                 self.count(unit)
             } else {
-                self.rope.units_before(at, unit)
+                self.st().rope.units_before(at, unit)
             }
         };
         before(range.end) - before(range.start)
@@ -50,36 +50,36 @@ impl<M: Measure> Text<M> {
     /// How many of `unit` start before byte `at`: the number of the unit
     /// at or after it.
     pub fn units_before(&self, at: usize, unit: Unit) -> Result<usize, TextError> {
-        self.check_at(at)?;
+        self.st().check_at(at)?;
         Ok(if at == self.len() {
             self.count(unit)
         } else {
-            self.rope.units_before(at, unit)
+            self.st().rope.units_before(at, unit)
         })
     }
 
     /// Where unit `n` starts, if there are that many.
     pub fn unit_start(&self, n: usize, unit: Unit) -> Option<usize> {
-        self.rope.unit_start(n, unit)
+        self.st().rope.unit_start(n, unit)
     }
 
     /// Where unit `n` ends (just past it), if there are that many.
     pub fn unit_end(&self, n: usize, unit: Unit) -> Option<usize> {
-        self.rope.unit_end(n, unit)
+        self.st().rope.unit_end(n, unit)
     }
 
     /// Where unit `n` starts and ends, if there are that many.
     pub fn unit_range(&self, n: usize, unit: Unit) -> Option<Range<usize>> {
-        self.rope.unit_range(n, unit)
+        self.st().rope.unit_range(n, unit)
     }
 
     /// The unit holding byte `at`, if any: none between words, say.
     pub fn unit_at(&self, at: usize, unit: Unit) -> Result<Option<usize>, TextError> {
-        self.check_at(at)?;
+        self.st().check_at(at)?;
         Ok(if at == self.len() {
             None
         } else {
-            self.rope.unit_at(at, unit)
+            self.st().rope.unit_at(at, unit)
         })
     }
 

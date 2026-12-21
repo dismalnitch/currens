@@ -6,7 +6,7 @@
 
 use std::time::Instant;
 
-use currens::text::{Edit, Text};
+use currens::text::{Edit, Doc};
 
 fn book() -> String {
     let mut out = String::new();
@@ -28,8 +28,8 @@ fn book() -> String {
 
 fn main() {
     let text = book();
-    let mut t = Text::new("bench");
-    let _ = t.insert(0, &text).unwrap();
+    let mut t = Doc::new("bench");
+    let _ = t.content_mut().insert(0, &text).unwrap();
     // Edited elsewhere: a word in three paragraphs, a new paragraph, and
     // chapter 10 moved to the end.
     let mut edited = text
@@ -47,9 +47,9 @@ fn main() {
     edited.replace_range(ch10..ch11, "");
     edited.push_str(&chapter);
     let start = Instant::now();
-    let edits = t.reconcile(&edited).edits;
+    let edits = t.content_mut().reconcile(&edited).content;
     let took = start.elapsed();
-    assert_eq!(t.to_string(), edited);
+    assert_eq!(t.content().unwrap().to_string(), edited);
     // A move is a delete and then an insert of as much text, hinted as
     // one (#68).
     let moved: usize = edits

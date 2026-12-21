@@ -1320,6 +1320,17 @@ impl<T: Clone> OpLog<T> {
     }
 }
 
+impl<T: Clone> OpLog<T> {
+    /// Text `text` as its own history: the content's (`None`) is the log
+    /// itself, a text container's its [`view_of`](Log::view_of).
+    pub fn text_view(&self, text: Option<Lv>) -> Log<'_, T> {
+        match text {
+            Some(c) => self.view().view_of(c),
+            None => self.view(),
+        }
+    }
+}
+
 impl<'a, T: Clone> Log<'a, T> {
     /// Text container `text` as the root text is read (#69): its events
     /// are the text's, every other is [`Op::Elsewhere`], with the same

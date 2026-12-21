@@ -9,14 +9,14 @@
 //! whatever its script; nothing re-reads the characters to decide.
 //!
 //! Where a marker sits, one byte offset is more than one place in the
-//! sequence: just inside the isolate, or just outside. [`Text::insert`]
+//! sequence: just inside the isolate, or just outside. [`TextMut::insert`]
 //! puts text outside every isolate that only starts or ends there;
-//! [`Text::insert_in`] says which one it goes in. That choice costs
+//! [`TextMut::insert_in`] says which one it goes in. That choice costs
 //! nothing in the history: it's which side of a marker the text went.
 //!
 //! currens has no opinion about which stretches should be isolates. An
 //! editor finds them (by Unicode's bidirectional algorithm, say, or by
-//! what the writer does) and marks them with [`Text::mark_isolate`].
+//! what the writer does) and marks them with [`TextMut::mark_isolate`].
 //!
 //! # What's rough
 //!
@@ -28,7 +28,7 @@
 //!   shown, and its markers stay.
 //! - Two isolates made at the same time over part of the same text cross.
 //!   The one that opens first is shown; the other is lost
-//!   ([`Text::lost_isolates`]) until an editor does something about it.
+//!   ([`TextRef::lost_isolates`]) until an editor does something about it.
 //! - Text moved out of no isolate into one takes that one's direction:
 //!   currens doesn't know what direction a paragraph gives its text.
 //! - Nothing stops an isolate running over a line end.
@@ -40,7 +40,8 @@ use std::ops::Range;
 use meitar::Measure;
 
 use crate::text::piece::Piece;
-use crate::text::{Changes, Edit, Text, TextError};
+use crate::Lv;
+use crate::text::{Changes, Doc, Edit, TextError, TextMut, TextRef};
 
 /// Which way text runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -362,11 +363,11 @@ fn new_id(writer: &str, events: usize) -> u64 {
     hash
 }
 
-impl<M: Measure> Text<M> {
+impl<M: Measure> TextRef<'_, M> {
     /// The isolates the text shows, in order of where they start, each
     /// before the ones nested in it.
     pub fn isolates(&self) -> Vec<Isolate> {
-        self.as_isolates(self.markers.shown())
+        self.as_isolates(self.st().markers.shown())
     }
 
     /// The isolates that aren't shown because they cross another: made
@@ -374,26 +375,28 @@ impl<M: Measure> Text<M> {
     /// opening after it. Each is where its markers are, with the isolate
     /// it crosses as its `parent`. An editor that hears
     /// [`Edit::Isolates`] can look here, and tell its writer, mark the
-    /// text again, or [`remove_isolate`](Self::remove_isolate) what's
+    /// text again, or [`remove_isolate`](TextMut::remove_isolate) what's
     /// left.
     pub fn lost_isolates(&self) -> Vec<Isolate> {
-        self.as_isolates(self.markers.lost())
+        self.as_isolates(self.st().markers.lost())
     }
 
     fn as_isolates(&self, shown: Vec<Shown>) -> Vec<Isolate> {
-        let byte = |pos: usize| self.rope.char_to_offset(self.markers.to_char(pos));
+        let st = self.st();
         shown
             .into_iter()
             .map(|s| Isolate {
                 id: IsolateId(s.id),
-                range: byte(s.open)..byte(s.close),
+                range: st.byte_of(s.open)..st.byte_of(s.close),
                 direction: s.direction,
                 parent: s.parent.map(IsolateId),
             })
             .filter(|i| !i.range.is_empty())
             .collect()
     }
+}
 
+impl<M: Measure> TextMut<'_, M> {
     /// Makes the text in `range` an isolate set in `direction`: the same
     /// one on every replica from now on. If the range is exactly an
     /// isolate's already, that isolate is set in `direction` instead, and
@@ -407,28 +410,55 @@ impl<M: Measure> Text<M> {
         range: Range<usize>,
         direction: Direction,
     ) -> Result<(IsolateId, Changes), TextError> {
-        self.local(|t| t.mark_isolate_step(range, direction))
+        let t = self.text;
+        self.doc.local(t, |d| d.mark_isolate_step(t, range, direction))
     }
 
+    /// Makes isolate `id` no isolate: its text stays, in whatever it was
+    /// nested in. A lost one ([`lost_isolates`](TextRef::lost_isolates))
+    /// can be removed too.
+    pub fn remove_isolate(&mut self, id: IsolateId) -> Result<Changes, TextError> {
+        let t = self.text;
+        self.doc.local_edits(t, |d| d.remove_isolate_step(t, id))
+    }
+
+    /// Puts `text` in at byte `at`, inside isolate `isolate` and no
+    /// deeper: at its very start or end, where [`insert`](Self::insert)
+    /// would put it outside. [`TextError::NoSuchIsolate`] if the isolate
+    /// doesn't reach `at`.
+    pub fn insert_in(
+        &mut self,
+        at: usize,
+        text: &str,
+        isolate: IsolateId,
+    ) -> Result<Changes, TextError> {
+        let t = self.text;
+        self.doc.local_edits(t, |d| d.insert_in_step(t, at, text, isolate))
+    }
+}
+
+impl<M: Measure> Doc<M> {
     fn mark_isolate_step(
         &mut self,
+        t: Option<Lv>,
         range: Range<usize>,
         direction: Direction,
     ) -> Result<(IsolateId, Vec<Edit>), TextError> {
-        self.check_range(&range)?;
+        let st = self.st(t);
+        st.check_range(&range)?;
         if range.is_empty() {
             return Err(TextError::RangeOutOfBounds {
                 start: range.start,
                 end: range.end,
-                len: self.len(),
+                len: st.rope.len(),
             });
         }
-        let chars = self.chars(&range);
+        let chars = st.chars(&range);
         // Just before its first character, and just after its last.
-        let open = self.markers.last_at(chars.start);
-        let close = self.markers.first_at(chars.end);
+        let open = st.markers.last_at(chars.start);
+        let close = st.markers.first_at(chars.end);
         let taken = |pos: usize| open <= pos && pos < close;
-        let shown = self.markers.shown();
+        let shown = st.markers.shown();
         if shown.iter().any(|s| taken(s.open) != taken(s.close)) {
             return Err(TextError::CrossesIsolate);
         }
@@ -442,85 +472,67 @@ impl<M: Measure> Text<M> {
             }
             // A marker says its direction for good: a new one goes in its
             // place, with its id.
-            self.take_marker(same.open);
-            self.put_marker(same.open, Piece::Open(direction, same.id));
+            self.take_marker(t, same.open);
+            self.put_marker(t, same.open, Piece::Open(direction, same.id));
             return Ok((IsolateId(same.id), vec![Edit::Isolates]));
         }
         Ok((
-            IsolateId(self.wrap(open..close, direction)),
+            IsolateId(self.wrap(t, open..close, direction)),
             vec![Edit::Isolates],
         ))
     }
 
-    /// Makes isolate `id` no isolate: its text stays, in whatever it was
-    /// nested in. A lost one ([`lost_isolates`](Self::lost_isolates)) can
-    /// be removed too.
-    pub fn remove_isolate(&mut self, id: IsolateId) -> Result<Changes, TextError> {
-        self.local_edits(|t| t.remove_isolate_step(id))
-    }
-
-    fn remove_isolate_step(&mut self, id: IsolateId) -> Result<Vec<Edit>, TextError> {
-        let (shown, lost) = (self.markers.shown(), self.markers.lost());
+    fn remove_isolate_step(&mut self, t: Option<Lv>, id: IsolateId) -> Result<Vec<Edit>, TextError> {
+        let markers = &self.st(t).markers;
+        let (shown, lost) = (markers.shown(), markers.lost());
         let s = shown
             .iter()
             .chain(&lost)
             .find(|s| s.id == id.0)
             .ok_or(TextError::NoSuchIsolate(id))?;
-        self.take_marker(s.close);
-        self.take_marker(s.open);
+        self.take_marker(t, s.close);
+        self.take_marker(t, s.open);
         Ok(vec![Edit::Isolates])
-    }
-
-    /// Puts `text` in at byte `at`, inside isolate `isolate` and no
-    /// deeper: at its very start or end, where [`insert`](Self::insert)
-    /// would put it outside. [`TextError::NoSuchIsolate`] if the isolate
-    /// doesn't reach `at`.
-    pub fn insert_in(
-        &mut self,
-        at: usize,
-        text: &str,
-        isolate: IsolateId,
-    ) -> Result<Changes, TextError> {
-        self.local_edits(|t| t.insert_in_step(at, text, isolate))
     }
 
     fn insert_in_step(
         &mut self,
+        t: Option<Lv>,
         at: usize,
         text: &str,
         isolate: IsolateId,
     ) -> Result<Vec<Edit>, TextError> {
-        self.check_at(at)?;
-        let c = self.rope.offset_to_char(at);
-        let pos = self
+        let st = self.st(t);
+        st.check_at(at)?;
+        let c = st.rope.offset_to_char(at);
+        let pos = st
             .markers
             .place(c, Some(isolate.0))
             .ok_or(TextError::NoSuchIsolate(isolate))?;
-        Ok(self.insert_at(pos, at, text))
+        Ok(self.insert_at(t, pos, at, text))
     }
 
-    /// Makes the items in `items` a new isolate. Returns its id.
-    pub(crate) fn wrap(&mut self, items: Range<usize>, direction: Direction) -> u64 {
+    /// Makes the items in `items` of text `t` a new isolate. Returns its
+    /// id.
+    pub(crate) fn wrap(&mut self, t: Option<Lv>, items: Range<usize>, direction: Direction) -> u64 {
         let id = new_id(self.log.agent_name(self.me), self.log.len());
         // The close first, so the open's position is still good.
-        self.put_marker(items.end, Piece::Close(id));
-        self.put_marker(items.start, Piece::Open(direction, id));
+        self.put_marker(t, items.end, Piece::Close(id));
+        self.put_marker(t, items.start, Piece::Open(direction, id));
         id
     }
 
-    fn take_marker(&mut self, pos: usize) {
-        let v = self
-            .log
-            .add_delete(None, self.me, self.books.version(), pos..pos + 1);
-        self.books.record(self.log.view(), &v);
-        self.markers.deleted(pos..pos + 1);
+    fn take_marker(&mut self, t: Option<Lv>, pos: usize) {
+        let (st, log, me) = self.parts(t);
+        let v = log.add_delete(t, me, &log.version().to_vec(), pos..pos + 1);
+        st.books.record(log.text_view(t), &v);
+        st.markers.deleted(pos..pos + 1);
     }
 
-    fn put_marker(&mut self, pos: usize, piece: Piece) {
-        let v = self
-            .log
-            .add_insert(None, self.me, self.books.version(), pos, [piece]);
-        self.books.record(self.log.view(), &v);
-        self.markers.insert(pos, piece);
+    fn put_marker(&mut self, t: Option<Lv>, pos: usize, piece: Piece) {
+        let (st, log, me) = self.parts(t);
+        let v = log.add_insert(t, me, &log.version().to_vec(), pos, [piece]);
+        st.books.record(log.text_view(t), &v);
+        st.markers.insert(pos, piece);
     }
 }

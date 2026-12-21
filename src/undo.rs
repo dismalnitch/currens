@@ -507,7 +507,7 @@ impl Accountant {
         let added: HashSet<Lv> = evs
             .iter()
             .copied()
-            .filter(|&e| matches!(own(log, text).event(e).op, Op::Aside(Aside::RangeAdd { .. })))
+            .filter(|&e| matches!(log.text_view(text).event(e).op, Op::Aside(Aside::RangeAdd { .. })))
             .collect();
         let mut sets: Vec<(Lv, Lv)> = Vec::new();
         // Comments: the step's own taken back; its states put back.
@@ -520,12 +520,12 @@ impl Accountant {
         let commented: HashSet<Lv> = evs
             .iter()
             .copied()
-            .filter(|&e| matches!(own(log, text).event(e).op, Op::Aside(Aside::CommentAdd { .. })))
+            .filter(|&e| matches!(log.text_view(text).event(e).op, Op::Aside(Aside::CommentAdd { .. })))
             .collect();
         // What the step's undeletes brought back, read all at once.
         let undeleted: Vec<Lv> = evs
             .iter()
-                        .filter_map(|&e| match own(log, text).op(e) {
+                        .filter_map(|&e| match log.text_view(text).op(e) {
                 Op::Undelete { target } => Some(target),
                 _ => None,
             })
@@ -533,10 +533,10 @@ impl Accountant {
         let brought: HashMap<Lv, Lv> = undeleted
             .iter()
             .copied()
-            .zip(self.deleted_by_each(own(log, text), &undeleted))
+            .zip(self.deleted_by_each(log.text_view(text), &undeleted))
             .collect();
         for &e in evs {
-            match own(log, text).event(e).op {
+            match log.text_view(text).event(e).op {
                 Op::Insert { .. } => {
                     to_delete.insert(e);
                 }
@@ -548,20 +548,20 @@ impl Accountant {
                 Op::Move { .. } | Op::Undo { .. } => {
                     let mut x = e;
                     let mut hops = 0;
-                    while let Op::Undo { target } = own(log, text).event(x).op
+                    while let Op::Undo { target } = log.text_view(text).event(x).op
                         && in_step.contains(&target)
                     {
                         x = target;
                         hops += 1;
                     }
-                    if !(own(log, text).kind(x) == Kind::Move && hops % 2 == 1) {
+                    if !(log.text_view(text).kind(x) == Kind::Move && hops % 2 == 1) {
                         to_undo.push(e);
                     }
                 }
                 Op::Undelete { target } => {
                     to_delete.insert(brought[&target]);
                 }
-                Op::Mark { .. } => marks.push((e, own(log, text).event(e).parents)),
+                Op::Mark { .. } => marks.push((e, log.text_view(text).event(e).parents)),
                 Op::Aside(Aside::RangeAdd { .. }) => {
                     if self.ranges.tag(e).is_some_and(|t| t.is_some()) {
                         ranges.push((e, None));
@@ -603,7 +603,7 @@ impl Accountant {
         // An item that's deleted now (a move's original, #68) gets its
         // mark back once the undo below has revived it.
         let mut revived_marks = Vec::new();
-        for (item, level) in self.old_levels(own(log, text), evs, &marks) {
+        for (item, level) in self.old_levels(log.text_view(text), evs, &marks) {
             match self.identities().positions(&[item].into()).first() {
                 Some(&(_, pos)) => v = log.add_mark(text, agent, &v, pos, level),
                 None => revived_marks.push((item, level)),
@@ -632,7 +632,7 @@ impl Accountant {
         }
         if !revived_marks.is_empty() {
             let items: BTreeSet<Lv> = revived_marks.iter().map(|&(item, _)| item).collect();
-            let at: HashMap<Lv, usize> = self.shown_after(own(log, text), &v, &items).into_iter().collect();
+            let at: HashMap<Lv, usize> = self.shown_after(log.text_view(text), &v, &items).into_iter().collect();
             for (item, level) in revived_marks {
                 if let Some(&pos) = at.get(&item) {
                     v = log.add_mark(text, agent, &v, pos, level);
@@ -643,7 +643,7 @@ impl Accountant {
         // books there.
         if !sets.is_empty() || !states.is_empty() || !repins.is_empty() {
             let mut before = Accountant::new();
-            before.merge(own(log, text), &own(log, text).event(evs[0]).parents);
+            before.merge(log.text_view(text), &log.text_view(text).event(evs[0]).parents);
             for (range, _) in sets {
                 ranges.push((range, before.ranges.tag(range).flatten()));
             }
@@ -939,10 +939,3 @@ pub(crate) fn reverse_text<T: Clone>(
     v
 }
 
-/// Text `text` of `log` (`None`: the content) as its own history.
-fn own<T: Clone>(log: &OpLog<T>, text: Option<Lv>) -> Log<'_, T> {
-    match text {
-        Some(c) => log.view().view_of(c),
-        None => log.view(),
-    }
-}

@@ -1,10 +1,10 @@
 //! Maps (#70) on `Text`: the latest write wins, the writes it beat are
 //! reported, and undo puts back what a key held.
 
-use currens::text::{Also, Changes, Held, MapId, Text, Value};
+use currens::text::{Also, Changes, Held, MapId, Doc, Value};
 use proptest::prelude::*;
 
-fn talk(a: &mut Text, b: &mut Text) {
+fn talk(a: &mut Doc, b: &mut Doc) {
     let mut to_b = vec![a.hello()];
     let mut to_a = vec![b.hello()];
     while !to_a.is_empty() || !to_b.is_empty() {
@@ -23,8 +23,8 @@ fn int(n: i64) -> Option<Held> {
 
 #[test]
 fn the_latest_write_wins_and_the_one_it_beat_is_reported() {
-    let mut a = Text::new("ana");
-    let mut b = Text::new("kat");
+    let mut a = Doc::new("ana");
+    let mut b = Doc::new("kat");
     let _ = a.set(MapId::ROOT, "goal", Value::Int(1)).unwrap();
     let _ = b.set(MapId::ROOT, "goal", Value::Int(2)).unwrap();
     talk(&mut a, &mut b);
@@ -42,8 +42,8 @@ fn the_latest_write_wins_and_the_one_it_beat_is_reported() {
 
 #[test]
 fn a_write_made_after_seeing_another_replaces_it() {
-    let mut a = Text::new("ana");
-    let mut b = Text::new("kat");
+    let mut a = Doc::new("ana");
+    let mut b = Doc::new("kat");
     let _ = a.set(MapId::ROOT, "goal", Value::Int(1)).unwrap();
     talk(&mut a, &mut b);
     let _ = b.set(MapId::ROOT, "goal", Value::Int(2)).unwrap();
@@ -58,13 +58,13 @@ fn a_write_made_after_seeing_another_replaces_it() {
 
 #[test]
 fn a_removal_and_a_text_can_lose_too() {
-    let mut a = Text::new("ana");
-    let mut b = Text::new("kat");
+    let mut a = Doc::new("ana");
+    let mut b = Doc::new("kat");
     let _ = a.set(MapId::ROOT, "k", Value::Int(1)).unwrap();
     talk(&mut a, &mut b);
     let _ = a.remove(MapId::ROOT, "k").unwrap();
     let (note, _) = b.set_text(MapId::ROOT, "k").unwrap();
-    let _ = b.insert_into(note, 0, "kat's").unwrap();
+    let _ = b.text_mut(note).unwrap().insert(0, "kat's").unwrap();
     talk(&mut a, &mut b);
     let w = b.written(MapId::ROOT, "k").unwrap();
     assert_eq!(w.also.len(), 1);
@@ -81,14 +81,14 @@ fn a_removal_and_a_text_can_lose_too() {
         assert_eq!(w.value, None);
         // The text that lost keeps its text, under its id.
         assert_eq!(w.also[0].value, Some(Held::Text(note)));
-        assert_eq!(b.text_of(note).unwrap().to_string(), "kat's");
+        assert_eq!(b.text(note).unwrap().to_string(), "kat's");
     }
 }
 
 #[test]
 fn undo_puts_back_what_a_key_held() {
-    let mut a = Text::new("ana");
-    let mut b = Text::new("kat");
+    let mut a = Doc::new("ana");
+    let mut b = Doc::new("kat");
     let (meta, _) = a.set_map(MapId::ROOT, "meta").unwrap();
     let _ = a.set(meta, "title", Value::Str("Draft".into())).unwrap();
     let _ = a.set(meta, "title", Value::Str("Final".into())).unwrap();
@@ -157,7 +157,7 @@ fn act() -> impl Strategy<Value = Act> {
 const KEYS: [&str; 4] = ["title", "kind", "goal", "body"];
 
 /// The maps the document reaches, from the root map.
-fn maps(t: &Text) -> Vec<MapId> {
+fn maps(t: &Doc) -> Vec<MapId> {
     let mut out = vec![MapId::ROOT];
     let mut i = 0;
     while i < out.len() {
@@ -175,20 +175,20 @@ fn maps(t: &Text) -> Vec<MapId> {
 
 /// Every key's write, its writer and what it beat, by key paths: the same
 /// on every replica that has seen the same, though ids differ.
-fn render(t: &Text) -> String {
-    fn held(t: &Text, h: &Option<Held>, depth: usize, out: &mut String) {
+fn render(t: &Doc) -> String {
+    fn held(t: &Doc, h: &Option<Held>, depth: usize, out: &mut String) {
         match h {
             None => out.push_str("none"),
             Some(Held::Value(v)) => out.push_str(&format!("{v:?}")),
             Some(Held::Text(id)) => {
-                out.push_str(&format!("{:?}", t.text_of(*id).unwrap().to_string()))
+                out.push_str(&format!("{:?}", t.text(*id).unwrap().to_string()))
             }
             Some(Held::Map(m)) => map(t, *m, depth + 1, out),
             Some(Held::List(l)) => out.push_str(&format!("{:?}", t.list(*l).unwrap().len())),
             Some(Held::Tree(tr)) => out.push_str(&format!("tree {:?}", t.children(*tr, currens::text::Parent::Root).unwrap().len())),
         }
     }
-    fn map(t: &Text, m: MapId, depth: usize, out: &mut String) {
+    fn map(t: &Doc, m: MapId, depth: usize, out: &mut String) {
         assert!(depth < 20, "a map inside itself");
         out.push('{');
         for k in KEYS {
@@ -216,7 +216,7 @@ fn wire_out(wire: &mut Vec<(usize, usize, Vec<u8>)>, w: usize, c: &Changes) {
     }
 }
 
-fn set(t: &mut Text, map: MapId, key: &str, v: u8) -> Changes {
+fn set(t: &mut Doc, map: MapId, key: &str, v: u8) -> Changes {
     match v % 8 {
         0 => t.set_text(map, key).unwrap().1,
         1 => t.set_map(map, key).unwrap().1,
@@ -230,7 +230,7 @@ proptest! {
 
     #[test]
     fn maps_converge_over_a_bad_network(acts in prop::collection::vec(act(), 1..150)) {
-        let mut ts: Vec<Text> = ["ana", "kat", "bo"].iter().map(|w| Text::new(w)).collect();
+        let mut ts: Vec<Doc> = ["ana", "kat", "bo"].iter().map(|w| Doc::new(w)).collect();
         let mut wire: Vec<(usize, usize, Vec<u8>)> = Vec::new();
         for a in acts {
             match a {
@@ -328,7 +328,7 @@ proptest! {
 /// step, so undo takes back the step before it (#103, ledger #5).
 #[test]
 fn setting_the_same_value_is_no_step() {
-    let mut t = Text::new("a");
+    let mut t = Doc::new("a");
     assert!(!t.set(MapId::ROOT, "k", Value::Int(1)).unwrap().is_empty());
     assert!(!t.set(MapId::ROOT, "k", Value::Int(2)).unwrap().is_empty());
     assert!(t.set(MapId::ROOT, "k", Value::Int(2)).unwrap().is_empty());

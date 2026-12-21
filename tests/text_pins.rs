@@ -2,16 +2,16 @@
 //! a span, added, removed and restored as events in the one log, and undone
 //! in the same history as typing.
 
-use currens::text::{Action, Changes, Held, ListId, MapId, Text, TextError, Value};
+use currens::text::{Action, Changes, Held, ListId, MapId, Doc, TextError, Value};
 use proptest::prelude::*;
 
-fn send(made: &Changes, to: &mut Text) -> Changes {
+fn send(made: &Changes, to: &mut Doc) -> Changes {
     to.receive(made.send.as_ref().expect("something to send"))
         .unwrap()
         .changes
 }
 
-fn talk(a: &mut Text, b: &mut Text) {
+fn talk(a: &mut Doc, b: &mut Doc) {
     let mut to_b = vec![a.hello()];
     let mut to_a = vec![b.hello()];
     while !to_a.is_empty() || !to_b.is_empty() {
@@ -24,7 +24,7 @@ fn talk(a: &mut Text, b: &mut Text) {
     }
 }
 
-fn ink(t: &Text) -> ListId {
+fn ink(t: &Doc) -> ListId {
     match t.get(MapId::ROOT, "ink") {
         Some(Held::List(l)) => l,
         other => panic!("ink holds {other:?}"),
@@ -32,7 +32,7 @@ fn ink(t: &Text) -> ListId {
 }
 
 /// A stroke's number, its own field.
-fn n(t: &Text, pin: MapId) -> i64 {
+fn n(t: &Doc, pin: MapId) -> i64 {
     match t.get(pin, "n") {
         Some(Held::Value(Value::Int(n))) => n,
         other => panic!("n holds {other:?}"),
@@ -41,9 +41,9 @@ fn n(t: &Text, pin: MapId) -> i64 {
 
 /// The strokes in the ink, in order: each one's number, and the text it's
 /// pinned to (`None`: hidden).
-fn strokes(t: &Text) -> Vec<(i64, Option<String>)> {
-    let s = t.to_string();
-    t.pins(ink(t))
+fn strokes(t: &Doc) -> Vec<(i64, Option<String>)> {
+    let s = t.content().unwrap().to_string();
+    t.content().unwrap().pins(ink(t))
         .unwrap()
         .into_iter()
         .map(|p| (n(t, p.id), p.span.map(|r| s[r].to_string())))
@@ -54,9 +54,9 @@ fn shown(n: i64, s: &str) -> (i64, Option<String>) {
     (n, Some(s.to_string()))
 }
 
-fn stroke(t: &mut Text, span: std::ops::Range<usize>, k: i64) -> (MapId, Changes) {
+fn stroke(t: &mut Doc, span: std::ops::Range<usize>, k: i64) -> (MapId, Changes) {
     let set = ink(t);
-    t.pin(
+    t.content_mut().pin(
         set,
         span,
         vec![
@@ -69,10 +69,10 @@ fn stroke(t: &mut Text, span: std::ops::Range<usize>, k: i64) -> (MapId, Changes
 
 /// A replica with "one two three\n" and an ink set, and another level
 /// with it.
-fn two() -> (Text, Text) {
-    let mut a = Text::new("a");
-    let mut b = Text::new("b");
-    let _ = a.insert(0, "one two three\n").unwrap();
+fn two() -> (Doc, Doc) {
+    let mut a = Doc::new("a");
+    let mut b = Doc::new("b");
+    let _ = a.content_mut().insert(0, "one two three\n").unwrap();
     let _ = a.set_list(MapId::ROOT, "ink").unwrap();
     talk(&mut a, &mut b);
     (a, b)
@@ -84,15 +84,15 @@ fn a_pin_follows_its_text_and_keeps_its_fields() {
     let (pin, made) = stroke(&mut a, 4..7, 1);
     assert_eq!(made.lists, [ink(&a)]);
     assert_eq!(strokes(&a), [shown(1, "two")]);
-    assert_eq!(a.pin_span(pin), Some(4..7));
+    assert_eq!(a.content().unwrap().pin_span(pin), Some(4..7));
     assert_eq!(
         a.get(pin, "points"),
         Some(Held::Value(Value::Bytes(vec![1, 2, 3])))
     );
-    let _ = a.insert(0, "zero ").unwrap();
-    let _ = a.delete(5..9).unwrap();
-    let _ = a.insert(7, "!").unwrap();
-    assert_eq!(a.to_string(), "zero tw!o three\n");
+    let _ = a.content_mut().insert(0, "zero ").unwrap();
+    let _ = a.content_mut().delete(5..9).unwrap();
+    let _ = a.content_mut().insert(7, "!").unwrap();
+    assert_eq!(a.content().unwrap().to_string(), "zero tw!o three\n");
     assert_eq!(strokes(&a), [shown(1, "tw!o")]);
 }
 
@@ -100,24 +100,24 @@ fn a_pin_follows_its_text_and_keeps_its_fields() {
 fn bad_pins_are_refused() {
     let (mut a, _) = two();
     let set = ink(&a);
-    assert_eq!(a.pin(set, 3..3, vec![]), Err(TextError::EmptySpan));
+    assert_eq!(a.content_mut().pin(set, 3..3, vec![]), Err(TextError::EmptySpan));
     assert!(matches!(
-        a.pin(set, 3..99, vec![]),
+        a.content_mut().pin(set, 3..99, vec![]),
         Err(TextError::RangeOutOfBounds { .. })
     ));
     assert_eq!(
-        a.pin(set, 0..3, vec![("start", Value::Int(0))]),
+        a.content_mut().pin(set, 0..3, vec![("start", Value::Int(0))]),
         Err(TextError::ReservedKey("start".to_string()))
     );
     assert_eq!(
-        a.pin(set, 0..3, vec![("x", Value::Ref(0))]),
+        a.content_mut().pin(set, 0..3, vec![("x", Value::Ref(0))]),
         Err(TextError::NotAPlainValue)
     );
     let (node, _) = a.add_map(set, 0).unwrap();
     assert_eq!(a.unpin(node), Err(TextError::NotAPin(node)));
     assert_eq!(a.unpin(MapId::ROOT), Err(TextError::NotAPin(MapId::ROOT)));
     assert!(
-        a.pins(set).unwrap().is_empty(),
+        a.content().unwrap().pins(set).unwrap().is_empty(),
         "a node with no ends isn't a pin"
     );
 }
@@ -126,7 +126,7 @@ fn bad_pins_are_refused() {
 fn a_pin_hides_with_its_text_and_comes_back_with_an_undo() {
     let (mut a, _) = two();
     let _ = stroke(&mut a, 4..7, 1);
-    let _ = a.delete(0..14).unwrap();
+    let _ = a.content_mut().delete(0..14).unwrap();
     assert_eq!(strokes(&a), [(1, None)]);
     let _ = a.undo().unwrap();
     assert_eq!(strokes(&a), [shown(1, "two")]);
@@ -138,7 +138,7 @@ fn a_delete_elsewhere_hides_it_and_its_undo_brings_it_back() {
     let made = stroke(&mut a, 4..13, 1).1;
     let _ = send(&made, &mut b);
     assert_eq!(strokes(&b), [shown(1, "two three")]);
-    let made = b.delete(0..14).unwrap();
+    let made = b.content_mut().delete(0..14).unwrap();
     let _ = send(&made, &mut a);
     assert_eq!(strokes(&a), [(1, None)]);
     let made = b.undo().unwrap();
@@ -151,9 +151,9 @@ fn a_delete_elsewhere_hides_it_and_its_undo_brings_it_back() {
 fn a_part_deleted_span_hides_until_its_end_comes_back() {
     let (mut a, _) = two();
     let _ = stroke(&mut a, 4..13, 1);
-    let _ = a.delete(8..13).unwrap();
+    let _ = a.content_mut().delete(8..13).unwrap();
     assert_eq!(strokes(&a), [(1, None)], "its last character went");
-    let _ = a.delete(3..4).unwrap();
+    let _ = a.content_mut().delete(3..4).unwrap();
     let _ = a.undo().unwrap();
     let _ = a.undo().unwrap();
     assert_eq!(strokes(&a), [shown(1, "two three")]);
@@ -164,7 +164,7 @@ fn add_remove_and_restore_across_two_replicas() {
     let (mut a, mut b) = two();
     let (mine, made) = stroke(&mut a, 0..3, 1);
     let _ = send(&made, &mut b);
-    let theirs = b.pins(ink(&b)).unwrap()[0].id;
+    let theirs = b.content().unwrap().pins(ink(&b)).unwrap()[0].id;
     assert_eq!(n(&b, theirs), 1);
 
     let made = b.unpin(theirs).unwrap();
@@ -173,13 +173,13 @@ fn add_remove_and_restore_across_two_replicas() {
     let got = send(&made, &mut a);
     assert_eq!(got.lists, [ink(&a)]);
     assert!(strokes(&a).is_empty());
-    assert_eq!(a.pin_span(mine), None);
+    assert_eq!(a.content().unwrap().pin_span(mine), None);
 
     // b's undo restores it: the same stroke, as itself.
     let made = b.undo().unwrap();
     let _ = send(&made, &mut a);
-    assert_eq!(a.pins(ink(&a)).unwrap()[0].id, mine);
-    assert_eq!(b.pins(ink(&b)).unwrap()[0].id, theirs);
+    assert_eq!(a.content().unwrap().pins(ink(&a)).unwrap()[0].id, mine);
+    assert_eq!(b.content().unwrap().pins(ink(&b)).unwrap()[0].id, theirs);
     assert_eq!(strokes(&a), [shown(1, "one")]);
     assert_eq!(strokes(&b), [shown(1, "one")]);
 
@@ -198,8 +198,8 @@ fn an_undone_remove_brings_a_pin_back_over_one_made_at_once() {
     let (mut a, mut b) = two();
     let made = stroke(&mut a, 0..3, 1).1;
     let _ = send(&made, &mut b);
-    let pa = a.pins(ink(&a)).unwrap()[0].id;
-    let pb = b.pins(ink(&b)).unwrap()[0].id;
+    let pa = a.content().unwrap().pins(ink(&a)).unwrap()[0].id;
+    let pb = b.content().unwrap().pins(ink(&b)).unwrap()[0].id;
     // Both remove it at once.
     let ra = a.unpin(pa).unwrap();
     let rb = b.unpin(pb).unwrap();
@@ -210,8 +210,8 @@ fn an_undone_remove_brings_a_pin_back_over_one_made_at_once() {
     let _ = send(&made, &mut b);
     assert_eq!(strokes(&a), [shown(1, "one")]);
     assert_eq!(strokes(&b), [shown(1, "one")]);
-    assert_eq!(a.pins(ink(&a)).unwrap()[0].id, pa, "as itself");
-    assert_eq!(b.pins(ink(&b)).unwrap()[0].id, pb);
+    assert_eq!(a.content().unwrap().pins(ink(&a)).unwrap()[0].id, pa, "as itself");
+    assert_eq!(b.content().unwrap().pins(ink(&b)).unwrap()[0].id, pb);
     let made = b.undo().unwrap();
     let _ = send(&made, &mut a);
     assert_eq!(strokes(&a), [shown(1, "one")]);
@@ -223,29 +223,29 @@ fn an_undone_remove_brings_a_pin_back_over_one_made_at_once() {
 /// the stroke as itself. Another replica sees the same.
 #[test]
 fn typing_and_strokes_undo_in_one_history() {
-    let mut a = Text::new("a");
-    let mut b = Text::new("b");
+    let mut a = Doc::new("a");
+    let mut b = Doc::new("b");
     // b made the document: a's history starts with typing.
     let _ = b.set_list(MapId::ROOT, "ink").unwrap();
     talk(&mut a, &mut b);
     let set = ink(&a);
     let mut sent = Vec::new();
 
-    sent.push(a.insert(0, "Hello").unwrap());
+    sent.push(a.content_mut().insert(0, "Hello").unwrap());
     // Pen down to pen up: one step, named.
     a.begin_group_named(Action::new("ink.stroke").text("Draw"));
-    let (pin, made) = a.pin(set, 0..5, vec![("n", Value::Int(1))]).unwrap();
+    let (pin, made) = a.content_mut().pin(set, 0..5, vec![("n", Value::Int(1))]).unwrap();
     sent.push(made);
     sent.push(a.end_group());
-    sent.push(a.insert(5, " world").unwrap());
+    sent.push(a.content_mut().insert(5, " world").unwrap());
     for made in &sent {
         if made.send.is_some() {
             let _ = send(made, &mut b);
         }
     }
-    let look = |a: &Text, b: &Text, text: &str, ink: &[(i64, Option<String>)]| {
+    let look = |a: &Doc, b: &Doc, text: &str, ink: &[(i64, Option<String>)]| {
         for t in [a, b] {
-            assert_eq!(t.to_string(), text);
+            assert_eq!(t.content().unwrap().to_string(), text);
             assert_eq!(strokes(t), ink);
         }
     };
@@ -277,7 +277,7 @@ fn typing_and_strokes_undo_in_one_history() {
     let made = a.redo().unwrap();
     let _ = send(&made, &mut b);
     look(&a, &b, "Hello", &[shown(1, "Hello")]);
-    assert_eq!(a.pins(set).unwrap()[0].id, pin, "back as itself");
+    assert_eq!(a.content().unwrap().pins(set).unwrap()[0].id, pin, "back as itself");
     let made = a.redo().unwrap();
     let _ = send(&made, &mut b);
     look(&a, &b, "Hello world", &[shown(1, "Hello")]);
@@ -290,16 +290,16 @@ fn a_pin_goes_with_moved_text_and_stays_off_a_paste() {
     let made = stroke(&mut a, 4..7, 1).1;
     let _ = send(&made, &mut b);
     // Moving "two " to the end takes the stroke with it.
-    let made = a.move_text(4..8, 13).unwrap();
+    let made = a.content_mut().move_text(4..8, 13).unwrap();
     let _ = send(&made, &mut b);
-    assert_eq!(a.to_string(), "one threetwo \n");
+    assert_eq!(a.content().unwrap().to_string(), "one threetwo \n");
     for t in [&a, &b] {
-        assert_eq!(t.pins(ink(t)).unwrap()[0].span, Some(9..12));
+        assert_eq!(t.content().unwrap().pins(ink(t)).unwrap()[0].span, Some(9..12));
     }
     // A copy pasted elsewhere carries no stroke: it stays on the original.
-    let _ = a.insert(0, "two ").unwrap();
+    let _ = a.content_mut().insert(0, "two ").unwrap();
     assert_eq!(strokes(&a), [shown(1, "two")]);
-    assert_eq!(a.pins(ink(&a)).unwrap()[0].span, Some(13..16));
+    assert_eq!(a.content().unwrap().pins(ink(&a)).unwrap()[0].span, Some(13..16));
 }
 
 #[test]
@@ -307,7 +307,7 @@ fn a_pin_can_be_pinned_elsewhere_and_that_undone() {
     let (mut a, mut b) = two();
     let (pin, made) = stroke(&mut a, 4..7, 1);
     let _ = send(&made, &mut b);
-    let made = a.repin(pin, 8..13).unwrap();
+    let made = a.content_mut().repin(pin, 8..13).unwrap();
     let _ = send(&made, &mut b);
     assert_eq!(strokes(&a), [shown(1, "three")]);
     assert_eq!(strokes(&b), [shown(1, "three")]);
@@ -315,7 +315,7 @@ fn a_pin_can_be_pinned_elsewhere_and_that_undone() {
     let _ = send(&made, &mut b);
     assert_eq!(strokes(&b), [shown(1, "two")]);
     assert_eq!(
-        a.repin(MapId::ROOT, 0..1),
+        a.content_mut().repin(MapId::ROOT, 0..1),
         Err(TextError::NotAPin(MapId::ROOT))
     );
 }
@@ -327,17 +327,17 @@ fn pins_come_back_from_a_file_and_follow_moves_there() {
     let _ = stroke(&mut a, 0..14, 2);
     let mut file = Vec::new();
     a.save(&mut file);
-    let mut back = Text::open("a@later", &file).unwrap();
+    let mut back = Doc::open("a@later", &file).unwrap();
     assert_eq!(
         strokes(&back),
         [shown(1, "two"), shown(2, "one two three\n")]
     );
-    let _ = back.move_text(4..8, 0).unwrap();
-    assert_eq!(back.to_string(), "two one three\n");
-    assert_eq!(back.pins(ink(&back)).unwrap()[0].span, Some(0..3));
+    let _ = back.content_mut().move_text(4..8, 0).unwrap();
+    assert_eq!(back.content().unwrap().to_string(), "two one three\n");
+    assert_eq!(back.content().unwrap().pins(ink(&back)).unwrap()[0].span, Some(0..3));
     // And once more with edits saved after the first save.
     back.save(&mut file);
-    let again = Text::open("a@again", &file).unwrap();
+    let again = Doc::open("a@again", &file).unwrap();
     assert_eq!(strokes(&again)[0], shown(1, "two"));
 }
 
@@ -377,10 +377,10 @@ fn boundary(s: &str, at: usize) -> usize {
 
 fn run(acts: Vec<Act>) {
     // Made by a writer of its own, so no undo here takes the ink away.
-    let mut setup = Text::new("setup");
-    let _ = setup.insert(0, "abc\n").unwrap();
+    let mut setup = Doc::new("setup");
+    let _ = setup.content_mut().insert(0, "abc\n").unwrap();
     let _ = setup.set_list(MapId::ROOT, "ink").unwrap();
-    let mut rs: Vec<Text> = ["x", "y", "z"].iter().map(|w| Text::new(w)).collect();
+    let mut rs: Vec<Doc> = ["x", "y", "z"].iter().map(|w| Doc::new(w)).collect();
     for r in &mut rs {
         talk(&mut setup, r);
     }
@@ -389,34 +389,34 @@ fn run(acts: Vec<Act>) {
         match act {
             Act::Type(r, at, s) => {
                 let t = &mut rs[r];
-                let at = boundary(&t.to_string(), at % (t.len() + 1));
-                let _ = t.insert(at, &s).unwrap();
+                let at = boundary(&t.content().unwrap().to_string(), at % (t.content().unwrap().len() + 1));
+                let _ = t.content_mut().insert(at, &s).unwrap();
             }
             Act::Delete(r, at, n) => {
                 let t = &mut rs[r];
-                if t.is_empty() {
+                if t.content().unwrap().is_empty() {
                     continue;
                 }
-                let start = at % t.len();
-                let end = (start + n).min(t.len());
-                let _ = t.delete(start..end).unwrap();
+                let start = at % t.content().unwrap().len();
+                let end = (start + n).min(t.content().unwrap().len());
+                let _ = t.content_mut().delete(start..end).unwrap();
             }
             Act::Pin(r, at, n) => {
                 let t = &mut rs[r];
-                if t.is_empty() {
+                if t.content().unwrap().is_empty() {
                     continue;
                 }
-                let start = at % t.len();
-                let end = (start + n).min(t.len());
+                let start = at % t.content().unwrap().len();
+                let end = (start + n).min(t.content().unwrap().len());
                 next += 1;
                 let set = ink(t);
                 let _ = t
-                    .pin(set, start..end, vec![("n", Value::Int(next))])
+                    .content_mut().pin(set, start..end, vec![("n", Value::Int(next))])
                     .unwrap();
             }
             Act::Unpin(r, k) => {
                 let t = &mut rs[r];
-                let pins = t.pins(ink(t)).unwrap();
+                let pins = t.content().unwrap().pins(ink(t)).unwrap();
                 if pins.is_empty() {
                     continue;
                 }
@@ -442,15 +442,15 @@ fn run(acts: Vec<Act>) {
             talk(&mut left[x], &mut right[0]);
         }
     }
-    let want = (rs[0].to_string(), strokes(&rs[0]));
+    let want = (rs[0].content().unwrap().to_string(), strokes(&rs[0]));
     for t in &rs[1..] {
-        assert_eq!((t.to_string(), strokes(t)), want);
+        assert_eq!((t.content().unwrap().to_string(), strokes(t)), want);
     }
     // A reload sees the same.
     let mut file = Vec::new();
     rs[0].save(&mut file);
-    let back = Text::open("w", &file).unwrap();
-    assert_eq!((back.to_string(), strokes(&back)), want);
+    let back = Doc::open("w", &file).unwrap();
+    assert_eq!((back.content().unwrap().to_string(), strokes(&back)), want);
 }
 
 proptest! {

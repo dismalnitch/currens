@@ -2,76 +2,80 @@
 //! tool made of it keeps the characters that didn't change, with their
 //! anchors and sections.
 
-use currens::text::{Edit, Text};
+use currens::text::{Edit, Doc};
 use proptest::prelude::*;
 
-fn text(s: &str) -> Text {
-    let mut t = Text::new("me");
-    let _ = t.insert(0, s).unwrap();
+fn text(s: &str) -> Doc {
+    let mut t = Doc::new("me");
+    let _ = t.content_mut().insert(0, s).unwrap();
     t
 }
 
 #[test]
 fn edits_at_the_ends_keep_the_middle() {
     let mut t = text("Intro\nMiddle para\nEnd\n");
-    let at = t.to_string().find("para").unwrap();
-    let a = t.anchor(at).unwrap();
+    let at = t.content().unwrap().to_string().find("para").unwrap();
+    let a = t.content_mut().anchor(at).unwrap();
+    let middle = t.content().unwrap().to_string().find("Middle").unwrap();
     let (sec, _) = t
-        .mark_section(t.to_string().find("Middle").unwrap(), 1)
+        .content_mut().mark_section(middle, 1)
         .unwrap();
-    let _ = t.reconcile("A new first line\nIntro\nMiddle para\nEnd, changed\n");
+    let _ = t.content_mut().reconcile("A new first line\nIntro\nMiddle para\nEnd, changed\n");
     assert_eq!(
-        t.to_string(),
+        t.content().unwrap().to_string(),
         "A new first line\nIntro\nMiddle para\nEnd, changed\n"
     );
-    assert_eq!(t.position(&a), Some(t.to_string().find("para").unwrap()));
-    let sections = t.sections();
+    assert_eq!(t.content().unwrap().position(&a), Some(t.content().unwrap().to_string().find("para").unwrap()));
+    let sections = t.content().unwrap().sections();
     assert_eq!(sections.len(), 1);
     assert_eq!(sections[0].id, sec);
-    assert_eq!(sections[0].at, t.to_string().find("Middle").unwrap());
+    assert_eq!(sections[0].at, t.content().unwrap().to_string().find("Middle").unwrap());
 }
 
 #[test]
 fn a_moved_paragraph_keeps_who_it_is() {
     let mut t = text("One.\nTwo, which moves.\nThree.\nFour.\n");
+    let at = t.content().unwrap().to_string().find("Two").unwrap();
     let (two, _) = t
-        .mark_section(t.to_string().find("Two").unwrap(), 1)
+        .content_mut().mark_section(at, 1)
         .unwrap();
-    let a = t.anchor(t.to_string().find("moves").unwrap()).unwrap();
-    let edits = t.reconcile("One.\nThree.\nFour.\nTwo, which moves.\n").edits;
-    assert_eq!(t.to_string(), "One.\nThree.\nFour.\nTwo, which moves.\n");
+    let at = t.content().unwrap().to_string().find("moves").unwrap();
+    let a = t.content_mut().anchor(at).unwrap();
+    let edits = t.content_mut().reconcile("One.\nThree.\nFour.\nTwo, which moves.\n").content;
+    assert_eq!(t.content().unwrap().to_string(), "One.\nThree.\nFour.\nTwo, which moves.\n");
     // A move is a delete and an insert of the same text (#68), nothing
     // retyped, hinted as a move, and what's on what moved goes along.
     assert!(
         matches!(&edits[..], [Edit::Delete { range }, Edit::Insert { text, .. }, Edit::Moved { to, .. }] if range.len() == text.len() && to.len() == text.len()),
         "{edits:?}"
     );
-    assert_eq!(t.sections()[0].id, two);
-    assert_eq!(t.sections()[0].at, t.to_string().find("Two").unwrap());
-    assert_eq!(t.position(&a), Some(t.to_string().find("moves").unwrap()));
+    assert_eq!(t.content().unwrap().sections()[0].id, two);
+    assert_eq!(t.content().unwrap().sections()[0].at, t.content().unwrap().to_string().find("Two").unwrap());
+    assert_eq!(t.content().unwrap().position(&a), Some(t.content().unwrap().to_string().find("moves").unwrap()));
 }
 
 #[test]
 fn repeated_paragraphs_are_pinned_by_their_neighbours() {
     let mut t = text("A\nsame\nB\nsame\nC\n");
     // An anchor in the second "same".
-    let second = t.to_string().rfind("same").unwrap() + 2;
-    let a = t.anchor(second).unwrap();
-    let _ = t.reconcile("A\nsame\nB\nsame\nnew\nC\n");
-    assert_eq!(t.to_string(), "A\nsame\nB\nsame\nnew\nC\n");
+    let second = t.content().unwrap().to_string().rfind("same").unwrap() + 2;
+    let a = t.content_mut().anchor(second).unwrap();
+    let _ = t.content_mut().reconcile("A\nsame\nB\nsame\nnew\nC\n");
+    assert_eq!(t.content().unwrap().to_string(), "A\nsame\nB\nsame\nnew\nC\n");
     assert_eq!(
-        t.position(&a),
-        Some(t.to_string().rfind("same").unwrap() + 2)
+        t.content().unwrap().position(&a),
+        Some(t.content().unwrap().to_string().rfind("same").unwrap() + 2)
     );
 }
 
 #[test]
 fn a_typo_fixed_inside_a_paragraph_keeps_the_rest() {
     let mut t = text("It was teh best of times.\n");
-    let a = t.anchor(t.to_string().find("best").unwrap()).unwrap();
-    let edits = t.reconcile("It was the best of times.\n").edits;
-    assert_eq!(t.to_string(), "It was the best of times.\n");
-    assert_eq!(t.position(&a), Some(t.to_string().find("best").unwrap()));
+    let at = t.content().unwrap().to_string().find("best").unwrap();
+    let a = t.content_mut().anchor(at).unwrap();
+    let edits = t.content_mut().reconcile("It was the best of times.\n").content;
+    assert_eq!(t.content().unwrap().to_string(), "It was the best of times.\n");
+    assert_eq!(t.content().unwrap().position(&a), Some(t.content().unwrap().to_string().find("best").unwrap()));
     // A character or two, not the line.
     let typed: usize = edits
         .iter()
@@ -86,26 +90,26 @@ fn a_typo_fixed_inside_a_paragraph_keeps_the_rest() {
 #[test]
 fn a_whole_file_replaced_keeps_nothing() {
     let mut t = text("all of\nthis\n");
-    let (sec, _) = t.mark_section(0, 1).unwrap();
-    let _ = t.reconcile("something\nelse entirely\n");
-    assert_eq!(t.to_string(), "something\nelse entirely\n");
+    let (sec, _) = t.content_mut().mark_section(0, 1).unwrap();
+    let _ = t.content_mut().reconcile("something\nelse entirely\n");
+    assert_eq!(t.content().unwrap().to_string(), "something\nelse entirely\n");
     // No heading is kept. Its section stays, headless, at its place (#19).
-    let left: Vec<_> = t.sections().into_iter().filter(|s| s.id == sec).collect();
+    let left: Vec<_> = t.content().unwrap().sections().into_iter().filter(|s| s.id == sec).collect();
     assert!(left.iter().all(|s| s.start != currens::Start::Heading), "{left:?}");
 }
 
 #[test]
 fn reopening_a_file_edited_elsewhere() {
     let mut t = text("# Title\nfirst paragraph\nsecond paragraph\n");
-    let (title, _) = t.mark_section(0, 1).unwrap();
+    let (title, _) = t.content_mut().mark_section(0, 1).unwrap();
     let mut file = Vec::new();
     t.save(&mut file);
     // Another tool edits the plain text.
     let edited = "# Title\nsecond paragraph\nfirst paragraph, longer now\n";
-    let mut back = Text::open("me", &file).unwrap();
-    let _ = back.reconcile(edited);
-    assert_eq!(back.to_string(), edited);
-    assert_eq!(back.sections()[0].id, title);
+    let mut back = Doc::open("me", &file).unwrap();
+    let _ = back.content_mut().reconcile(edited);
+    assert_eq!(back.content().unwrap().to_string(), edited);
+    assert_eq!(back.content().unwrap().sections()[0].id, title);
 }
 
 // ---- Any edits ----
@@ -193,11 +197,11 @@ proptest! {
         let mut anchors = Vec::new();
         let mut at = 0;
         for l in old.split_inclusive('\n') {
-            anchors.push((l.to_string(), t.anchor(at).unwrap()));
+            anchors.push((l.to_string(), t.content_mut().anchor(at).unwrap()));
             at += l.len();
         }
-        let _ = t.reconcile(&new);
-        prop_assert_eq!(t.to_string(), new.clone());
+        let _ = t.content_mut().reconcile(&new);
+        prop_assert_eq!(t.content().map_or(String::new(), |c| c.to_string()), new.clone());
         // An untouched line unique on both sides: its anchor is at its start.
         let count = |s: &str, l: &str| s.split_inclusive('\n').filter(|x| *x == l).count();
         for (l, a) in &anchors {
@@ -205,7 +209,7 @@ proptest! {
                 let k = lines.iter().position(|x| x == l).unwrap();
                 if !touched[k] {
                     let want: usize = lines[..k].iter().map(|x| x.len()).sum();
-                    prop_assert_eq!(t.position(a), Some(want), "line {:?} in {:?} -> {:?}", l, old, new);
+                    prop_assert_eq!(t.content().unwrap().position(a), Some(want), "line {:?} in {:?} -> {:?}", l, old, new);
                 }
             }
         }

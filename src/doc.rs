@@ -1,0 +1,666 @@
+//! A document (currens#115): one writer's replica of one log, and every
+//! container in it. Like a `Y.Doc` or a `LoroDoc`, not a product's idea of
+//! a document: a book, a notebook, a page of ink are the app's.
+//!
+//! The **content** is the document's main text: [`content`](Doc::content)
+//! to read it, [`content_mut`](Doc::content_mut) to edit it. A document
+//! needn't have one: [`has_content`](Doc::has_content) says whether
+//! anything was ever written to it. Other texts, maps, lists and trees hang
+//! off the root map, each by the write that made it; every text is equal,
+//! the content and the rest, and is edited through a handle:
+//! [`text_mut`](Doc::text_mut) gives a [`TextMut`].
+//!
+//! The document holds what's one for all of them: one history, one undo
+//! ([`undo`](Doc::undo), across every container a step touched), one sync
+//! ([`hello`](Doc::hello) and [`receive`](Doc::receive)), one file
+//! ([`save`](Doc::save) and [`open`](Doc::open)).
+//!
+//! Every text is kept in a meitar [`Rope`], so a text's bytes, units and
+//! anchors read straight from its handle. Every change says what it did,
+//! text by text, as [`Edit`]s: an editor with a buffer of its own keeps it
+//! in step from them.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
+
+use meitar::{Measure, Plain};
+
+use crate::sync::Message;
+use crate::text::{
+    Action, BadMessage, Changes, ContainerKind, Edit, ListId, MapId, OpenError, Piece, Received, Step, TextError,
+    TextId, TextMut, TextRef, TextState, TreeId, Value,
+};
+use crate::{AgentId, Lv, OpLog, file};
+
+/// One writer's replica of a document: its history, every container in
+/// it, and the books that keep merges cheap.
+///
+/// What its texts count beyond bytes, chars and lines is the measure `M`,
+/// chosen with its type: a plain `Doc` counts nothing more, a
+/// `Doc<Units>` counts words, sentences and paragraphs (#31) in every text,
+/// so each can count and seek by them in O(log n). A document that doesn't
+/// use them doesn't pay for bigger summaries.
+pub struct Doc<M: Measure = Plain> {
+    pub(crate) log: OpLog<Piece>,
+    pub(crate) me: AgentId,
+    /// How many of the history's events the file holds.
+    saved: usize,
+    /// Whether the document has a file it appends to ([`Doc::append`]):
+    /// it was opened from one, or has started one.
+    in_file: bool,
+    /// Where the history was when the editor's outermost group began.
+    group_from: Lv,
+    /// The content: the text with no container. Its books are the
+    /// document's, and hold every writer's undo history.
+    pub(crate) content: TextState<M>,
+    /// Whether anything was ever written to the content.
+    has_content: bool,
+    /// The document's other texts, by the event that made each: each
+    /// caught up with the log, as the content is.
+    pub(crate) texts: HashMap<Lv, TextState<M>>,
+    /// Every map's keys as they are now, kept as events land (currens#103),
+    /// with what each step's writes replaced, for undo (currens#113).
+    pub(crate) maps: crate::MapState,
+    /// Every list's places as they are now, worked out again only from
+    /// what's new (currens#103).
+    pub(crate) lists: crate::ListState,
+    /// Every tree as it is now (#71, currens#115).
+    pub(crate) trees: crate::TreeState,
+}
+
+impl Doc {
+    /// An empty document, edited by `writer`. Writers must be unique: two
+    /// replicas (two devices, two windows) never share a name. A user on a
+    /// device, say, `"zach@aperol"`.
+    pub fn new(writer: &str) -> Self {
+        Doc::with_measure(writer)
+    }
+
+    /// Opens a file `save` wrote, to be edited by `writer` (see
+    /// [`new`](Self::new)). A save cut off partway is read up to where
+    /// it's whole.
+    pub fn open(writer: &str, bytes: &[u8]) -> Result<Doc, OpenError> {
+        Doc::open_with_measure(writer, bytes)
+    }
+
+    /// Opens a file to keep appending to ([`append`](Self::append)): the
+    /// document, and how many of the file's bytes are good. A save cut off
+    /// partway leaves bytes after the good ones that loading stops at, so
+    /// whatever's appended after them would never be read: cut the file to
+    /// `good` before appending.
+    pub fn open_to_append(writer: &str, bytes: &[u8]) -> Result<(Doc, usize), OpenError> {
+        Doc::open_to_append_with_measure(writer, bytes)
+    }
+
+    /// [`new`](Self::new), with the user `writer` writes for (#84): the
+    /// app's id for them, sent with the writer's edits, as
+    /// [`set_user`](Self::set_user).
+    pub fn new_for(writer: &str, user: &str) -> Self {
+        let mut d = Doc::new(writer);
+        d.set_user(user);
+        d
+    }
+
+    /// [`open`](Self::open), with the user `writer` writes for (#84). If
+    /// the file already says `writer` writes for someone, that stays.
+    pub fn open_for(writer: &str, user: &str, bytes: &[u8]) -> Result<Doc, OpenError> {
+        let mut d = Doc::open(writer, bytes)?;
+        d.set_user(user);
+        Ok(d)
+    }
+
+    /// The content a file holds, read from its last snapshot without
+    /// reading its history: what [`open`](Self::open) would show, at the
+    /// cost of the content's size, not the history's. `None` when that
+    /// can't be told so cheaply (the file ends in a save cut off partway,
+    /// or isn't a file): then open it.
+    ///
+    /// For showing a document straight away while it's opened elsewhere.
+    pub fn saved_content(bytes: &[u8]) -> Option<String> {
+        let doc = file::last_document::<Piece>(bytes).ok()??;
+        Some(
+            doc.into_iter()
+                .filter_map(|p| match p {
+                    Piece::Char(c) => Some(c),
+                    _ => None,
+                })
+                .collect(),
+        )
+    }
+}
+
+impl<M: Measure> Doc<M> {
+    /// An empty document whose texts count what `M` counts, edited by
+    /// `writer`: as [`Doc::new`], say `Doc::<Units>::with_measure("me")`.
+    pub fn with_measure(writer: &str) -> Self {
+        let mut log = OpLog::new();
+        let me = log.agent(writer);
+        Doc {
+            log,
+            me,
+            saved: 0,
+            in_file: false,
+            group_from: 0,
+            content: TextState::new(),
+            has_content: false,
+            texts: HashMap::new(),
+            maps: crate::MapState::default(),
+            lists: crate::ListState::new(),
+            trees: crate::TreeState::new(),
+        }
+    }
+
+    /// Whether anything was ever written to the content, here or by
+    /// another replica: still so once it's all deleted. A document with
+    /// none, a notebook of pages, say, holds no text of its own.
+    pub fn has_content(&self) -> bool {
+        self.has_content
+    }
+
+    /// The content, if anything was ever written to it.
+    pub fn content(&self) -> Option<TextRef<'_, M>> {
+        self.has_content.then_some(TextRef { doc: self, text: None })
+    }
+
+    /// The content, to edit: there from the first thing written to it.
+    pub fn content_mut(&mut self) -> TextMut<'_, M> {
+        TextMut { doc: self, text: None }
+    }
+
+    /// Text `id`, if it's one of this document's.
+    pub fn text(&self, id: TextId) -> Option<TextRef<'_, M>> {
+        self.texts.contains_key(&id.0).then_some(TextRef { doc: self, text: Some(id.0) })
+    }
+
+    /// Text `id`, to edit, if it's one of this document's.
+    pub fn text_mut(&mut self, id: TextId) -> Option<TextMut<'_, M>> {
+        self.texts.contains_key(&id.0).then_some(TextMut { doc: self, text: Some(id.0) })
+    }
+
+    /// Text `t`'s state: the content's (`None`), or a container's.
+    pub(crate) fn st(&self, t: Option<Lv>) -> &TextState<M> {
+        match t {
+            None => &self.content,
+            Some(c) => &self.texts[&c],
+        }
+    }
+
+    pub(crate) fn st_mut(&mut self, t: Option<Lv>) -> &mut TextState<M> {
+        match t {
+            None => &mut self.content,
+            Some(c) => self.texts.get_mut(&c).expect("a text of this document"),
+        }
+    }
+
+    /// Text `t`'s state, the log and this writer, apart: to make an event
+    /// in the text and record it in its books.
+    pub(crate) fn parts(&mut self, t: Option<Lv>) -> (&mut TextState<M>, &mut OpLog<Piece>, AgentId) {
+        let st = match t {
+            None => &mut self.content,
+            Some(c) => self.texts.get_mut(&c).expect("a text of this document"),
+        };
+        (st, &mut self.log, self.me)
+    }
+
+    /// Runs `f` as one step: one undo, unless it's inside a group the
+    /// editor began, which it's then part of.
+    pub(crate) fn stepped<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.log.begin_group(self.me);
+        let r = f(self);
+        self.log.end_group(self.me);
+        r
+    }
+
+    /// Runs `f`, an edit of text `t`, as a step (see
+    /// [`stepped`](Self::stepped)): what it did, with what changed
+    /// elsewhere and the message to send (#83).
+    pub(crate) fn local<R>(
+        &mut self,
+        t: Option<Lv>,
+        f: impl FnOnce(&mut Self) -> Result<(R, Vec<Edit>), TextError>,
+    ) -> Result<(R, Changes), TextError> {
+        let fresh = self.log.len();
+        let (r, edits) = self.stepped(f)?;
+        Ok((r, self.settle(fresh, Some((t, edits)), true)))
+    }
+
+    /// [`local`](Self::local), for an edit that's only its edits.
+    pub(crate) fn local_edits(
+        &mut self,
+        t: Option<Lv>,
+        f: impl FnOnce(&mut Self) -> Result<Vec<Edit>, TextError>,
+    ) -> Result<Changes, TextError> {
+        self.local(t, |d| Ok(((), f(d)?))).map(|(_, c)| c)
+    }
+
+    /// Runs `f`, which makes events in the log, as a step (see
+    /// [`stepped`](Self::stepped)): every container caught up with them,
+    /// and what changed.
+    pub(crate) fn write<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<(R, Vec<Lv>), TextError>,
+    ) -> Result<(R, Changes), TextError> {
+        let fresh = self.log.len();
+        let (r, _) = self.stepped(f)?;
+        Ok((r, self.settle(fresh, None, true)))
+    }
+
+    /// Events `events` as a message.
+    pub(crate) fn message(&self, events: Range<Lv>) -> Vec<u8> {
+        let mut chunk = Vec::new();
+        self.log.view().encode_chunk(events, &mut chunk);
+        Message::Events(chunk).encode()
+    }
+
+    /// Brings every container up to the log, for events from `fresh` on,
+    /// and says what changed: each text that changed, with its edits (the
+    /// moves among them hinted, [`Edit::Moved`]), the keys written in each
+    /// map, the lists and trees that changed. Text `done.0`, if given, is
+    /// caught up already, with edits `done.1`. For a `local` edit, the
+    /// message to send.
+    pub(crate) fn settle(&mut self, fresh: Lv, done: Option<(Option<Lv>, Vec<Edit>)>, local: bool) -> Changes {
+        // The content always: its books are the document's, and hold the
+        // undo history, so they're kept at the log's version.
+        let mut dirty: BTreeSet<Option<Lv>> = BTreeSet::from([None]);
+        let mut maps: BTreeMap<Option<Lv>, BTreeSet<String>> = BTreeMap::new();
+        for lv in fresh..self.log.len() {
+            let log = self.log.view();
+            if let Some((map, key, value)) = log.write(lv) {
+                maps.entry(map).or_default().insert(key.to_string());
+                if let Some(Value::New(ContainerKind::Text)) = value {
+                    self.texts.entry(lv).or_insert_with(TextState::new);
+                }
+            } else {
+                match log.target(lv) {
+                    None => self.has_content = true,
+                    Some(t) if log.container_kind(t) == Some(ContainerKind::Text) => {
+                        dirty.insert(Some(t));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        self.maps.catch_up(self.log.view());
+        // The lists events changed, and those a node (#71) moved out of or
+        // into, whichever list the events were in.
+        let lists = self.lists.catch_up(self.log.view());
+        // The trees the new events moved in, or made: the writes here took
+        // in their own already, so read them from the events.
+        self.trees.catch_up(self.log.view());
+        let mut trees: BTreeSet<Lv> = BTreeSet::new();
+        for lv in fresh..self.log.len() {
+            let log = self.log.view();
+            if let Some(tree) = log.moved_in(lv) {
+                trees.insert(tree);
+            } else if let Some((_, _, Some(Value::New(ContainerKind::Tree)))) = log.write(lv) {
+                trees.insert(lv);
+            }
+        }
+        let (done_text, done_edits) = match done {
+            Some((t, edits)) => (Some(t), edits),
+            None => (None, Vec::new()),
+        };
+        let mut content = Vec::new();
+        let mut texts = Vec::new();
+        if done_text == Some(None) {
+            content = done_edits;
+        } else if let Some(Some(c)) = done_text
+            && !done_edits.is_empty()
+        {
+            texts.push((TextId(c), done_edits));
+        }
+        let to = self.log.version().to_vec();
+        for t in dirty {
+            if done_text == Some(t) {
+                continue;
+            }
+            let edits = self.catch_up_hinting(t, fresh, &to);
+            match t {
+                None => content = edits,
+                Some(c) if !edits.is_empty() => texts.push((TextId(c), edits)),
+                Some(_) => {}
+            }
+        }
+        texts.sort_by_key(|(id, _)| *id);
+        let len = self.log.len();
+        let send = (local && len > fresh).then(|| self.message(fresh..len));
+        Changes {
+            content,
+            texts,
+            maps: maps.into_iter().map(|(m, keys)| (MapId(m), keys.into_iter().collect())).collect(),
+            lists: lists.into_iter().map(ListId).collect(),
+            trees: trees.into_iter().map(TreeId).collect(),
+            send,
+        }
+    }
+
+    /// Starts a group: every edit from here to the matching
+    /// [`end_group`](Self::end_group) is one step, undone as one (a typed
+    /// word, say, or whatever the editor calls a step), whichever
+    /// containers it touches. Groups nest, and only the outermost counts.
+    /// Outside a group, each call that edits is a step of its own.
+    pub fn begin_group(&mut self) {
+        if !self.log.in_group(self.me) {
+            self.group_from = self.log.len();
+        }
+        self.log.begin_group(self.me);
+    }
+
+    /// Ends the group [`begin_group`](Self::begin_group) started. Each
+    /// edit in it sent its own events; ending the outermost group says to
+    /// other replicas that the step is whole, in `send` (it carries the
+    /// step's last event again, with its end). Nothing else changes.
+    ///
+    /// # Panics
+    ///
+    /// Without a `begin_group` to end.
+    pub fn end_group(&mut self) -> Changes {
+        self.log.end_group(self.me);
+        if self.log.in_group(self.me) {
+            return Changes::default();
+        }
+        let last = (self.group_from..self.log.len())
+            .rev()
+            .find(|&lv| self.log.view().event(lv).agent == self.me);
+        Changes {
+            send: last.map(|lv| self.message(lv..lv + 1)),
+            ..Changes::default()
+        }
+    }
+
+    /// Whether a group is open.
+    pub fn in_group(&self) -> bool {
+        self.log.in_group(self.me)
+    }
+
+    /// Starts a group, as [`begin_group`](Self::begin_group) does, whose
+    /// step is `action` (#84): what the app says it was, by a stable code
+    /// (`"highlight.add"`), and maybe display text and a little data. It's
+    /// saved and sent with the step, the same on every replica, and never
+    /// changes.
+    pub fn begin_group_named(&mut self, action: Action) {
+        self.begin_group();
+        self.name_step(action);
+    }
+
+    /// Says what the step the open group makes is (see
+    /// [`begin_group_named`](Self::begin_group_named)). Saying it again
+    /// before the group ends replaces it. A step with nothing in it takes
+    /// none.
+    ///
+    /// # Panics
+    ///
+    /// Outside a group.
+    pub fn name_step(&mut self, action: Action) {
+        assert!(self.in_group(), "a step is named inside its group");
+        self.log.name_step(self.me, action);
+    }
+
+    /// The action of the step [`undo`](Self::undo) would undo next, if it
+    /// has one: for an undo menu's "Undo Add highlight".
+    pub fn undo_action(&self) -> Option<Action> {
+        let seqs = self.content.books.next_undo(self.log.view(), self.me)?;
+        self.log.step_name(self.me, seqs.end - 1).cloned()
+    }
+
+    /// The action of the step [`redo`](Self::redo) would redo next, if it
+    /// has one.
+    pub fn redo_action(&self) -> Option<Action> {
+        let seqs = self.content.books.next_redo(self.log.view(), self.me)?;
+        self.log.step_name(self.me, seqs.end - 1).cloned()
+    }
+
+    /// Says this writer writes for `user` (#84): the app's id for them,
+    /// sent with this writer's edits. Said once: if it's already said
+    /// (here, or in a file opened), that stays. Whether `user` is what's
+    /// held now. A claim, until edits are signed (#9).
+    pub fn set_user(&mut self, user: &str) -> bool {
+        self.log.set_user(self.me, user)
+    }
+
+    /// The user `writer` writes for, if known here (#84).
+    pub fn user_of(&self, writer: &str) -> Option<&str> {
+        self.log.user(self.log.agent_by_name(writer)?)
+    }
+
+    /// Every whole step in the history, every writer's, in the order this
+    /// replica has them: who made it, who for, and its action if it has
+    /// one (#84). An undo or a redo is a step of its own, with no action.
+    pub fn history(&self) -> Vec<Step> {
+        self.log
+            .step_history()
+            .into_iter()
+            .map(|(agent, _, action)| Step {
+                writer: self.log.agent_name(agent).to_string(),
+                user: self.log.user(agent).map(str::to_string),
+                action: action.cloned(),
+            })
+            .collect()
+    }
+
+    /// Makes an undo or a redo with the kept states, `undo` saying which,
+    /// in `scope`: then catches everything up with it.
+    fn reversal(&mut self, undo: bool, scope: Option<&str>) -> Option<Changes> {
+        let fresh = self.log.len();
+        let kept = crate::Kept {
+            lists: &mut self.lists,
+            maps: &mut self.maps,
+            trees: &mut self.trees,
+            texts: self.texts.iter().map(|(&c, t)| (c, &t.books)).collect(),
+        };
+        let books = &mut self.content.books;
+        if undo {
+            books.make_undo_kept(&mut self.log, self.me, scope, Some(kept))?;
+        } else {
+            books.make_redo_kept(&mut self.log, self.me, scope, Some(kept))?;
+        }
+        Some(self.settle(fresh, None, true))
+    }
+
+    /// Undoes this writer's latest step that isn't undone, in every
+    /// container it touched: what changed, or `None` if there's nothing to
+    /// undo. Only the step's own effects are reversed: what other writers
+    /// did at the same time stays. Moved text goes back where it came from
+    /// (#30). The undo is a step of its own, in the history and sent to
+    /// others like any edit.
+    ///
+    /// The undo and redo stacks are this replica's and aren't saved: after
+    /// [`open`](Doc::open), there's nothing to undo yet.
+    ///
+    /// # Panics
+    ///
+    /// Inside a group.
+    pub fn undo(&mut self) -> Option<Changes> {
+        self.reversal(true, None)
+    }
+
+    /// Redoes the step [`undo`](Self::undo) last undid, if this writer has
+    /// made no step since: what changed, or `None`.
+    ///
+    /// # Panics
+    ///
+    /// Inside a group.
+    pub fn redo(&mut self) -> Option<Changes> {
+        self.reversal(false, None)
+    }
+
+    /// Puts this writer's steps from its next on in `scope` (`None`:
+    /// none): an app's page, say, so [`undo_in`](Self::undo_in) on one
+    /// page takes back only that page's steps. A step is in the scope in
+    /// force at its first edit. Local, as the stacks are: never saved or
+    /// sent.
+    pub fn set_scope(&mut self, scope: Option<&str>) {
+        self.content.books.set_scope(self.log.view(), self.me, scope);
+    }
+
+    /// Undoes this writer's latest step in `scope` that isn't undone, as
+    /// [`undo`](Self::undo) does, whatever it did since in other scopes:
+    /// to this scope's history, those are someone else's, and stay. The
+    /// undo is a step in `scope`. Use scoped undo or [`undo`](Self::undo)
+    /// for a writer, not both: `undo` is every step's history.
+    ///
+    /// # Panics
+    ///
+    /// Inside a group.
+    pub fn undo_in(&mut self, scope: &str) -> Option<Changes> {
+        self.reversal(true, Some(scope))
+    }
+
+    /// Redoes the step [`undo_in`](Self::undo_in) last undid in `scope`, if
+    /// this writer has made no step in `scope` since.
+    ///
+    /// # Panics
+    ///
+    /// Inside a group.
+    pub fn redo_in(&mut self, scope: &str) -> Option<Changes> {
+        self.reversal(false, Some(scope))
+    }
+
+    /// Whether [`undo_in`](Self::undo_in) has a step to undo in `scope`.
+    pub fn can_undo_in(&self, scope: &str) -> bool {
+        self.content.books.next_undo_in(self.log.view(), self.me, Some(scope)).is_some()
+    }
+
+    /// Whether [`redo_in`](Self::redo_in) has a step to redo in `scope`.
+    pub fn can_redo_in(&self, scope: &str) -> bool {
+        self.content.books.next_redo_in(self.log.view(), self.me, Some(scope)).is_some()
+    }
+
+    /// The action of the step [`undo_in`](Self::undo_in) would undo next in
+    /// `scope`, if it has one.
+    pub fn undo_action_in(&self, scope: &str) -> Option<Action> {
+        let seqs = self.content.books.next_undo_in(self.log.view(), self.me, Some(scope))?;
+        self.log.step_name(self.me, seqs.end - 1).cloned()
+    }
+
+    /// The action of the step [`redo_in`](Self::redo_in) would redo next in
+    /// `scope`, if it has one.
+    pub fn redo_action_in(&self, scope: &str) -> Option<Action> {
+        let seqs = self.content.books.next_redo_in(self.log.view(), self.me, Some(scope))?;
+        self.log.step_name(self.me, seqs.end - 1).cloned()
+    }
+
+    /// Starts `scope`'s history here: nothing this writer did in it so far
+    /// is undone by [`undo_in`](Self::undo_in). For a history that holds
+    /// only what's done after it starts (a page's, from when it's shown).
+    pub fn start_undo_in(&mut self, scope: &str) {
+        self.content.books.start_undo_in(self.log.view(), self.me, Some(scope));
+    }
+
+    /// A message saying what this replica has: send it to another, and it
+    /// answers with what this one is missing (and asks for what it is).
+    pub fn hello(&self) -> Vec<u8> {
+        Message::Summary(self.log.view().summary()).encode()
+    }
+
+    /// Takes a message from another replica: brings the document up to
+    /// date with what it has, and says what to send back and what changed.
+    /// A message that comes too early (before something it builds on)
+    /// changes nothing, and asks again.
+    pub fn receive(&mut self, message: &[u8]) -> Result<Received, BadMessage> {
+        let message = Message::decode(message).map_err(|_| BadMessage)?;
+        let mut out = Received::default();
+        match message {
+            Message::Summary(theirs) => {
+                let mut missing = self.log.view().missing(&theirs);
+                // And each writer's last step end, which nothing else
+                // would bring if its message was lost (#84).
+                missing.extend(self.log.view().repairs(&theirs));
+                missing.sort_by_key(|s| s.start);
+                if !missing.is_empty() {
+                    let mut chunk = Vec::new();
+                    self.log.view().encode_events(&missing, &mut chunk);
+                    out.reply.push(Message::Events(chunk).encode());
+                }
+                if !self.log.view().summary().covers(&theirs) {
+                    out.reply.push(self.hello());
+                }
+            }
+            Message::Events(chunk) => {
+                let fresh = self.log.len();
+                if self.log.decode_chunk(&chunk).is_err() {
+                    out.reply.push(self.hello());
+                    return Ok(out);
+                }
+                out.changes = self.settle(fresh, None, false);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Appends a save to `file` (begin with an empty `Vec`): whatever
+    /// history it doesn't hold yet, and the content as it is now.
+    pub fn save(&mut self, file: &mut Vec<u8>) {
+        if file.is_empty() {
+            *file = file::create();
+            self.saved = 0;
+        }
+        let doc = self.content.markers.pieces(self.content.rope.chars());
+        self.saved = file::save(file, self.log.view(), self.saved, doc, &self.content.books);
+        self.in_file = true;
+    }
+
+    /// What to append to the file this document was opened from
+    /// ([`open_to_append`](Doc::open_to_append)), or last saved or
+    /// appended to: the history since, and with `snapshot`, the content as
+    /// it is now. Without one, a save costs only what changed; opening then
+    /// reads the history since the last snapshot again, so take one now and
+    /// then (when the document is closed, say). A document with no file
+    /// yet starts one: its first append is a whole file.
+    pub fn append(&mut self, snapshot: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        if !self.in_file {
+            out = file::create();
+            self.saved = 0;
+            self.in_file = true;
+        }
+        if snapshot {
+            let doc = self.content.markers.pieces(self.content.rope.chars());
+            self.saved = file::save(&mut out, self.log.view(), self.saved, doc, &self.content.books);
+        } else {
+            self.saved = file::save_events(&mut out, self.log.view(), self.saved);
+        }
+        out
+    }
+
+    /// Opens a file `save` wrote, its texts counting what `M` counts: as
+    /// [`Doc::open`]. The measure isn't in the file: open it however the
+    /// document wants it counted.
+    pub fn open_with_measure(writer: &str, bytes: &[u8]) -> Result<Self, OpenError> {
+        Self::open_to_append_with_measure(writer, bytes).map(|(d, _)| d)
+    }
+
+    /// [`Doc::open_to_append`], counting what `M` counts.
+    pub fn open_to_append_with_measure(writer: &str, bytes: &[u8]) -> Result<(Self, usize), OpenError> {
+        let loaded = file::load::<Piece>(bytes).map_err(|e| match e {
+            file::LoadError::NotAFile => OpenError::NotAFile,
+            file::LoadError::Version(v) => OpenError::Version(v),
+        })?;
+        let loaded_good = loaded.good;
+        let mut log = loaded.log;
+        let me = log.agent(writer);
+        let mut doc = Doc::with_measure(writer);
+        doc.me = me;
+        if let Some(snapshot) = loaded.snapshot {
+            let mut text = String::new();
+            for (pos, piece) in snapshot.doc.into_iter().enumerate() {
+                match piece {
+                    Piece::Char(c) => text.push(c),
+                    marker => doc.content.markers.insert(pos, marker),
+                }
+            }
+            doc.content.rope.push_str(&text);
+            doc.content.books = snapshot.accountant;
+        }
+        doc.log = log;
+        // Everything: the content from its snapshot's version on, every
+        // other container from the start.
+        let to = doc.log.version().to_vec();
+        doc.catch_up(None, &to);
+        let _ = doc.settle(0, Some((None, Vec::new())), false);
+        doc.saved = doc.log.len();
+        doc.in_file = true;
+        doc.content.books.start_undo(doc.log.view(), me);
+        Ok((doc, loaded_good))
+    }
+}

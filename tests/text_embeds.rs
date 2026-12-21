@@ -2,13 +2,13 @@
 //! its break, its text its caption. Nothing new in the log: a kind, a pin
 //! and containers, so it moves, hides, comes back and merges as they do.
 
-use currens::text::{Changes, Held, Kind, ListId, MapId, Text, Value};
+use currens::text::{Changes, Held, Kind, ListId, MapId, Doc, Value};
 
-fn send(made: &Changes, to: &mut Text) -> Changes {
+fn send(made: &Changes, to: &mut Doc) -> Changes {
     to.receive(made.send.as_ref().expect("something to send")).unwrap().changes
 }
 
-fn talk(a: &mut Text, b: &mut Text) {
+fn talk(a: &mut Doc, b: &mut Doc) {
     let mut to_b = vec![a.hello()];
     let mut to_a = vec![b.hello()];
     while !to_a.is_empty() || !to_b.is_empty() {
@@ -21,14 +21,14 @@ fn talk(a: &mut Text, b: &mut Text) {
     }
 }
 
-fn list(t: &Text, map: MapId, key: &str) -> ListId {
+fn list(t: &Doc, map: MapId, key: &str) -> ListId {
     match t.get(map, key) {
         Some(Held::List(l)) => l,
         other => panic!("{key} holds {other:?}"),
     }
 }
 
-fn strs(t: &Text, l: ListId) -> Vec<String> {
+fn strs(t: &Doc, l: ListId) -> Vec<String> {
     t.list(l)
         .unwrap()
         .into_iter()
@@ -41,13 +41,13 @@ fn strs(t: &Text, l: ListId) -> Vec<String> {
 
 /// "\nIntro\nFigure 1\nAfter": the "Figure 1" paragraph an embed, a table
 /// with one row and one column pinned to its break.
-fn doc() -> (Text, MapId) {
-    let mut t = Text::new("a");
-    let _ = t.insert(0, "\nIntro\nFigure 1\nAfter").unwrap();
+fn doc() -> (Doc, MapId) {
+    let mut t = Doc::new("a");
+    let _ = t.content_mut().insert(0, "\nIntro\nFigure 1\nAfter").unwrap();
     let brk = "\nIntro".len();
-    let _ = t.set_kind(brk + 1, Kind::Embed).unwrap();
+    let _ = t.content_mut().set_kind(brk + 1, Kind::Embed).unwrap();
     let (set, _) = t.set_list(MapId::ROOT, "embeds").unwrap();
-    let (table, _) = t.pin(set, brk..brk + 1, vec![("kind", Value::Str("table".into()))]).unwrap();
+    let (table, _) = t.content_mut().pin(set, brk..brk + 1, vec![("kind", Value::Str("table".into()))]).unwrap();
     let (rows, _) = t.set_list(table, "rows").unwrap();
     let (cols, _) = t.set_list(table, "columns").unwrap();
     let _ = t.list_insert(rows, 0, vec![Value::Str("r1".into())]).unwrap();
@@ -55,10 +55,10 @@ fn doc() -> (Text, MapId) {
     (t, table)
 }
 
-fn embeds(t: &Text) -> Vec<(Option<String>, Kind)> {
-    let s = t.to_string();
+fn embeds(t: &Doc) -> Vec<(Option<String>, Kind)> {
+    let s = t.content().unwrap().to_string();
     let set = list(t, MapId::ROOT, "embeds");
-    t.pins(set)
+    t.content().unwrap().pins(set)
         .unwrap()
         .into_iter()
         .map(|p| {
@@ -66,7 +66,7 @@ fn embeds(t: &Text) -> Vec<(Option<String>, Kind)> {
                 let rest = &s[r.end..];
                 rest[..rest.find('\n').unwrap_or(rest.len())].to_string()
             });
-            let kind = p.span.map(|r| t.kind_at(r.end)).unwrap_or(Kind::Text);
+            let kind = p.span.map(|r| t.content().unwrap().kind_at(r.end)).unwrap_or(Kind::Text);
             (caption, kind)
         })
         .collect()
@@ -79,7 +79,7 @@ fn an_embed_is_a_kind_that_reads_back_and_survives_a_file() {
     assert_eq!(embeds(&t), [(Some("Figure 1".into()), Kind::Embed)]);
     let mut file = Vec::new();
     t.save(&mut file);
-    let back = Text::open("b", &file).unwrap();
+    let back = Doc::open("b", &file).unwrap();
     assert_eq!(embeds(&back), [(Some("Figure 1".into()), Kind::Embed)]);
     assert_eq!(strs(&back, list(&back, table, "rows")), ["r1"]);
 }
@@ -89,8 +89,9 @@ fn an_embed_goes_with_its_paragraph_when_moved() {
     let (mut t, table) = doc();
     // Move "\nFigure 1" (its break and caption) to the end.
     let at = "\nIntro".len();
-    let _ = t.move_text(at..at + "\nFigure 1".len(), t.len()).unwrap();
-    assert_eq!(t.to_string(), "\nIntro\nAfter\nFigure 1");
+    let end = t.content().unwrap().len();
+    let _ = t.content_mut().move_text(at..at + "\nFigure 1".len(), end).unwrap();
+    assert_eq!(t.content().unwrap().to_string(), "\nIntro\nAfter\nFigure 1");
     assert_eq!(embeds(&t), [(Some("Figure 1".into()), Kind::Embed)]);
     assert_eq!(strs(&t, list(&t, table, "columns")), ["c1"]);
 }
@@ -99,7 +100,7 @@ fn an_embed_goes_with_its_paragraph_when_moved() {
 fn deleting_an_embed_hides_it_and_undo_brings_it_back_with_its_inside() {
     let (mut t, table) = doc();
     let at = "\nIntro".len();
-    let _ = t.delete(at..at + "\nFigure 1".len()).unwrap();
+    let _ = t.content_mut().delete(at..at + "\nFigure 1".len()).unwrap();
     assert_eq!(embeds(&t), [(None, Kind::Text)], "hidden with its break");
     // Its inside is edited while hidden (someone else's edit, say).
     let rows = list(&t, table, "rows");
@@ -107,7 +108,7 @@ fn deleting_an_embed_hides_it_and_undo_brings_it_back_with_its_inside() {
     // Undo the edit to the inside, then the delete: back as itself.
     let _ = t.undo().unwrap();
     let _ = t.undo().unwrap();
-    assert_eq!(t.to_string(), "\nIntro\nFigure 1\nAfter");
+    assert_eq!(t.content().unwrap().to_string(), "\nIntro\nFigure 1\nAfter");
     assert_eq!(embeds(&t), [(Some("Figure 1".into()), Kind::Embed)]);
     assert_eq!(strs(&t, list(&t, table, "rows")), ["r1"]);
 }
@@ -115,7 +116,7 @@ fn deleting_an_embed_hides_it_and_undo_brings_it_back_with_its_inside() {
 #[test]
 fn a_row_and_a_column_added_at_once_merge_with_no_cell_missing() {
     let (mut a, table) = doc();
-    let mut b = Text::new("b");
+    let mut b = Doc::new("b");
     talk(&mut a, &mut b);
     // Ana adds a row while Bo adds a column.
     let made_a = a.list_insert(list(&a, table, "rows"), 1, vec![Value::Str("r2".into())]).unwrap();

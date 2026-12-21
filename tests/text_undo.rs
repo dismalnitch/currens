@@ -5,11 +5,11 @@
 //! As in `text.rs`, each replica keeps an "editor": a `String` kept only
 //! from the edits handed back, which must always read as the text does.
 
-use currens::text::{Direction, Edit, Text};
+use currens::text::{Direction, Edit, Doc};
 use proptest::prelude::*;
 
 struct Replica {
-    text: Text,
+    text: Doc,
     editor: String,
     /// The moves hinted: where from, and the text that arrived.
     moved: Vec<(usize, String)>,
@@ -18,7 +18,7 @@ struct Replica {
 impl Replica {
     fn new(name: &str) -> Self {
         Replica {
-            text: Text::new(name),
+            text: Doc::new(name),
             editor: String::new(),
             moved: Vec::new(),
         }
@@ -36,21 +36,21 @@ impl Replica {
                 Edit::Section { .. } | Edit::Isolates | Edit::Lost { .. } => {}
             }
         }
-        assert_eq!(self.editor, self.text.to_string(), "the edits are the text's");
+        assert_eq!(self.editor, self.text.content().map_or(String::new(), |c| c.to_string()), "the edits are the text's");
     }
 
     fn type_(&mut self, at: usize, text: &str) {
-        let e = self.text.insert(at, text).unwrap();
-        self.apply(e.edits);
+        let e = self.text.content_mut().insert(at, text).unwrap();
+        self.apply(e.content);
     }
 
     /// Undoes, keeping the editor up to date; whether there was a step.
     fn undo(&mut self) -> bool {
-        self.text.undo().map(|e| self.apply(e.edits)).is_some()
+        self.text.undo().map(|e| self.apply(e.content)).is_some()
     }
 
     fn redo(&mut self) -> bool {
-        self.text.redo().map(|e| self.apply(e.edits)).is_some()
+        self.text.redo().map(|e| self.apply(e.content)).is_some()
     }
 }
 
@@ -65,12 +65,12 @@ fn sync(a: &mut Replica, b: &mut Replica) {
         for m in std::mem::take(&mut to_b) {
             let got = b.text.receive(&m).unwrap();
             to_a.extend(got.reply);
-            b.apply(got.changes.edits);
+            b.apply(got.changes.content);
         }
         for m in std::mem::take(&mut to_a) {
             let got = a.text.receive(&m).unwrap();
             to_b.extend(got.reply);
-            a.apply(got.changes.edits);
+            a.apply(got.changes.content);
         }
     }
     panic!("they kept talking");
@@ -103,8 +103,8 @@ fn a_group_is_one_step() {
     for (i, c) in "two".chars().enumerate() {
         a.type_(4 + i, &c.to_string());
     }
-    let e = a.text.delete(0..4).unwrap();
-    a.apply(e.edits);
+    let e = a.text.content_mut().delete(0..4).unwrap();
+    a.apply(e.content);
     let _ = a.text.end_group();
     assert!(!a.text.in_group());
     assert_eq!(a.editor, "two");
@@ -130,8 +130,8 @@ fn groups_nest() {
 fn a_replace_is_one_step() {
     let mut a = Replica::new("a");
     a.type_(0, "hello world");
-    let e = a.text.replace(0..5, "goodbye").unwrap();
-    a.apply(e.edits);
+    let e = a.text.content_mut().replace(0..5, "goodbye").unwrap();
+    a.apply(e.content);
     assert!(a.undo());
     assert_eq!(a.editor, "hello world");
     assert!(a.redo());
@@ -142,32 +142,32 @@ fn a_replace_is_one_step() {
 fn a_section_move_is_one_step() {
     let mut a = Replica::new("a");
     a.type_(0, "Intro\nbody\nLater\nmore\n");
-    let (_, e) = a.text.mark_section(0, 1).unwrap();
-    a.apply(e.edits);
-    let (later, e) = a.text.mark_section(11, 1).unwrap();
-    a.apply(e.edits);
-    let e = a.text.move_section(later, 0).unwrap();
-    a.apply(e.edits);
+    let (_, e) = a.text.content_mut().mark_section(0, 1).unwrap();
+    a.apply(e.content);
+    let (later, e) = a.text.content_mut().mark_section(11, 1).unwrap();
+    a.apply(e.content);
+    let e = a.text.content_mut().move_section(later, 0).unwrap();
+    a.apply(e.content);
     assert_eq!(a.editor, "Later\nmore\nIntro\nbody\n");
     assert!(a.undo());
     assert_eq!(a.editor, "Intro\nbody\nLater\nmore\n");
     // The section went back with its id.
-    assert_eq!(a.text.section_range(later), Some(11..22));
+    assert_eq!(a.text.content().unwrap().section_range(later), Some(11..22));
     assert!(a.redo());
     assert_eq!(a.editor, "Later\nmore\nIntro\nbody\n");
-    assert_eq!(a.text.section_range(later), Some(0..11));
+    assert_eq!(a.text.content().unwrap().section_range(later), Some(0..11));
 }
 
 #[test]
 fn a_section_mark_is_undone() {
     let mut a = Replica::new("a");
     a.type_(0, "Title\ntext");
-    let (title, e) = a.text.mark_section(0, 1).unwrap();
-    a.apply(e.edits);
-    assert_eq!(a.text.sections().len(), 1);
+    let (title, e) = a.text.content_mut().mark_section(0, 1).unwrap();
+    a.apply(e.content);
+    assert_eq!(a.text.content().unwrap().sections().len(), 1);
     assert!(a.undo());
-    assert!(a.text.sections().is_empty());
-    assert_eq!(a.text.section_range(title), None);
+    assert!(a.text.content().unwrap().sections().is_empty());
+    assert_eq!(a.text.content().unwrap().section_range(title), None);
     assert_eq!(a.editor, "Title\ntext", "marks don't change the text");
 }
 
@@ -177,14 +177,14 @@ fn an_isolate_is_undone() {
     a.type_(0, "say שלום now");
     let start = "say ".len();
     let end = start + "שלום".len();
-    let (_, e) = a.text.mark_isolate(start..end, Direction::RightToLeft).unwrap();
-    a.apply(e.edits);
-    assert_eq!(a.text.isolates().len(), 1);
+    let (_, e) = a.text.content_mut().mark_isolate(start..end, Direction::RightToLeft).unwrap();
+    a.apply(e.content);
+    assert_eq!(a.text.content().unwrap().isolates().len(), 1);
     assert!(a.undo());
-    assert!(a.text.isolates().is_empty());
+    assert!(a.text.content().unwrap().isolates().is_empty());
     assert!(a.redo());
-    assert_eq!(a.text.isolates().len(), 1);
-    assert_eq!(a.text.isolates()[0].range, start..end);
+    assert_eq!(a.text.content().unwrap().isolates().len(), 1);
+    assert_eq!(a.text.content().unwrap().isolates()[0].range, start..end);
 }
 
 #[test]
@@ -205,8 +205,8 @@ fn others_edits_stay() {
     a.type_(0, "hello world");
     sync(&mut a, &mut b);
     // a deletes "world" while b adds to the end.
-    let e = a.text.delete(5..11).unwrap();
-    a.apply(e.edits);
+    let e = a.text.content_mut().delete(5..11).unwrap();
+    a.apply(e.content);
     b.type_(11, "!");
     sync(&mut a, &mut b);
     assert_eq!(a.editor, "hello!");
@@ -247,8 +247,8 @@ fn a_moved_text_goes_back_while_another_types_in_it() {
     sync(&mut a, &mut b);
     // a moves "two " to the end; b types inside it, where it was. A move
     // is a delete and an insert (#68): b's typing stays at the old spot.
-    let e = a.text.move_text(4..8, 13).unwrap();
-    a.apply(e.edits);
+    let e = a.text.content_mut().move_text(4..8, 13).unwrap();
+    a.apply(e.content);
     b.type_(6, "o");
     sync(&mut a, &mut b);
     assert_eq!(a.editor, "one othreetwo ");
@@ -268,8 +268,8 @@ fn an_opened_text_starts_with_nothing_to_undo() {
     let mut file = Vec::new();
     a.text.save(&mut file);
     let mut again = Replica::new("a");
-    again.text = Text::open("a", &file).unwrap();
-    again.editor = again.text.to_string();
+    again.text = Doc::open("a", &file).unwrap();
+    again.editor = again.text.content().map_or(String::new(), |c| c.to_string());
     assert!(!again.undo());
     again.type_(4, "!");
     assert!(again.undo());
@@ -284,8 +284,8 @@ fn an_opened_undo_isnt_undone() {
     let mut file = Vec::new();
     a.text.save(&mut file);
     let mut again = Replica::new("a");
-    again.text = Text::open("a", &file).unwrap();
-    again.editor = again.text.to_string();
+    again.text = Doc::open("a", &file).unwrap();
+    again.editor = again.text.content().map_or(String::new(), |c| c.to_string());
     assert!(!again.undo());
     assert!(!again.redo());
     assert_eq!(again.editor, "");
@@ -298,7 +298,7 @@ fn an_undo_is_saved() {
     assert!(a.undo());
     let mut file = Vec::new();
     a.text.save(&mut file);
-    assert_eq!(Text::open("a", &file).unwrap().to_string(), "");
+    assert_eq!(Doc::open("a", &file).unwrap().content().map_or(String::new(), |c| c.to_string()), "");
 }
 
 #[test]
@@ -314,7 +314,7 @@ fn an_undo_inside_a_group_panics() {
 fn a_failed_edit_makes_no_step() {
     let mut a = Replica::new("a");
     a.type_(0, "ab");
-    assert!(a.text.insert(99, "x").is_err());
+    assert!(a.text.content_mut().insert(99, "x").is_err());
     assert!(a.undo());
     assert_eq!(a.editor, "");
 }
@@ -393,23 +393,23 @@ proptest! {
                 Act::Delete(r, a, b) => {
                     let bs = boundaries(&rs[r].editor);
                     let (a, b) = (*a.get(&bs), *b.get(&bs));
-                    let e = rs[r].text.delete(a.min(b)..a.max(b)).unwrap();
-                    rs[r].apply(e.edits);
+                    let e = rs[r].text.content_mut().delete(a.min(b)..a.max(b)).unwrap();
+                    rs[r].apply(e.content);
                     Some(r)
                 }
                 Act::Move(r, a, b, t) => {
                     let bs = boundaries(&rs[r].editor);
                     let (a, b, t) = (*a.get(&bs), *b.get(&bs), *t.get(&bs));
-                    let e = rs[r].text.move_text(a.min(b)..a.max(b), t).unwrap();
-                    rs[r].apply(e.edits);
+                    let e = rs[r].text.content_mut().move_text(a.min(b)..a.max(b), t).unwrap();
+                    rs[r].apply(e.content);
                     Some(r)
                 }
                 Act::Mark(r, p, level) => {
                     let bs = boundaries(&rs[r].editor);
                     if bs.len() > 1 {
                         let at = *p.get(&bs[..bs.len() - 1]);
-                        let (_, e) = rs[r].text.mark_section(at, level).unwrap();
-                        rs[r].apply(e.edits);
+                        let (_, e) = rs[r].text.content_mut().mark_section(at, level).unwrap();
+                        rs[r].apply(e.content);
                     }
                     Some(r)
                 }
@@ -440,7 +440,7 @@ proptest! {
                     let k = i.index(wire.len());
                     let (to, m) = if keep { wire[k].clone() } else { wire.remove(k) };
                     let got = rs[to].text.receive(&m).unwrap();
-                    rs[to].apply(got.changes.edits);
+                    rs[to].apply(got.changes.content);
                     for reply in got.reply {
                         for other in (0..3).filter(|&o| o != to) {
                             wire.push((other, reply.clone()));
@@ -484,7 +484,7 @@ proptest! {
                 }
             }
         }
-        let texts: Vec<String> = rs.iter().map(|r| r.text.to_string()).collect();
+        let texts: Vec<String> = rs.iter().map(|r| r.text.content().map_or(String::new(), |c| c.to_string())).collect();
         prop_assert_eq!(&texts[0], &texts[1]);
         prop_assert_eq!(&texts[1], &texts[2]);
     }

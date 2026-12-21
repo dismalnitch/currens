@@ -1,15 +1,15 @@
 //! Lists (#82) on `Text`: values in order, each item shown once however
 //! it's moved, and reported in `Changes`.
 
-use currens::text::{Changes, Held, ListId, MapId, Text, TextError, Value};
+use currens::text::{Changes, Held, ListId, MapId, Doc, TextError, Value};
 
-fn send(made: &Changes, to: &mut Text) -> Changes {
+fn send(made: &Changes, to: &mut Doc) -> Changes {
     to.receive(made.send.as_ref().expect("something to send"))
         .unwrap()
         .changes
 }
 
-fn talk(a: &mut Text, b: &mut Text) {
+fn talk(a: &mut Doc, b: &mut Doc) {
     let mut to_b = vec![a.hello()];
     let mut to_a = vec![b.hello()];
     while !to_a.is_empty() || !to_b.is_empty() {
@@ -22,7 +22,7 @@ fn talk(a: &mut Text, b: &mut Text) {
     }
 }
 
-fn ints(t: &Text, l: ListId) -> Vec<i64> {
+fn ints(t: &Doc, l: ListId) -> Vec<i64> {
     t.list(l)
         .unwrap()
         .into_iter()
@@ -33,7 +33,7 @@ fn ints(t: &Text, l: ListId) -> Vec<i64> {
         .collect()
 }
 
-fn list_of(t: &Text, key: &str) -> ListId {
+fn list_of(t: &Doc, key: &str) -> ListId {
     match t.get(MapId::ROOT, key) {
         Some(Held::List(l)) => l,
         other => panic!("{key} holds {other:?}"),
@@ -46,8 +46,8 @@ fn vals(ns: &[i64]) -> Vec<Value> {
 
 #[test]
 fn a_list_edits_and_says_so() {
-    let mut a = Text::new("a");
-    let mut b = Text::new("b");
+    let mut a = Doc::new("a");
+    let mut b = Doc::new("b");
     let (l, made) = a.set_list(MapId::ROOT, "papers").unwrap();
     assert_eq!(made.maps, [(MapId::ROOT, vec!["papers".to_string()])]);
     assert!(
@@ -76,7 +76,7 @@ fn a_list_edits_and_says_so() {
 
 #[test]
 fn an_item_keeps_its_id_through_moves() {
-    let mut a = Text::new("a");
+    let mut a = Doc::new("a");
     let (l, _) = a.set_list(MapId::ROOT, "l").unwrap();
     let _ = a.list_insert(l, 0, vals(&[1, 2, 3])).unwrap();
     let first = a.list(l).unwrap()[0].0;
@@ -87,8 +87,8 @@ fn an_item_keeps_its_id_through_moves() {
 
 #[test]
 fn concurrent_moves_show_an_item_once_and_undo_wins() {
-    let mut a = Text::new("a");
-    let mut b = Text::new("b");
+    let mut a = Doc::new("a");
+    let mut b = Doc::new("b");
     let (l, _) = a.set_list(MapId::ROOT, "l").unwrap();
     let _ = a.list_insert(l, 0, vals(&[1, 2, 3])).unwrap();
     talk(&mut a, &mut b);
@@ -113,8 +113,8 @@ fn concurrent_moves_show_an_item_once_and_undo_wins() {
 /// redo puts it where it showed before the undo.
 #[test]
 fn undo_of_a_paste_that_lost_puts_it_back() {
-    let mut a = Text::new("a");
-    let mut b = Text::new("b");
+    let mut a = Doc::new("a");
+    let mut b = Doc::new("b");
     let (l, _) = a.set_list(MapId::ROOT, "l").unwrap();
     let _ = a.list_insert(l, 0, vals(&[1, 2, 3, 4])).unwrap();
     talk(&mut a, &mut b);
@@ -141,8 +141,8 @@ fn undo_of_a_paste_that_lost_puts_it_back() {
 /// cut.
 #[test]
 fn undo_of_a_cut_that_lost_puts_it_back() {
-    let mut a = Text::new("a");
-    let mut b = Text::new("b");
+    let mut a = Doc::new("a");
+    let mut b = Doc::new("b");
     let (l, _) = a.set_list(MapId::ROOT, "l").unwrap();
     let _ = a.list_insert(l, 0, vals(&[1, 2, 3])).unwrap();
     talk(&mut a, &mut b);
@@ -160,8 +160,8 @@ fn undo_of_a_cut_that_lost_puts_it_back() {
 
 #[test]
 fn undo_of_a_move_wins_over_a_move_made_since() {
-    let mut a = Text::new("a");
-    let mut b = Text::new("b");
+    let mut a = Doc::new("a");
+    let mut b = Doc::new("b");
     let (l, _) = a.set_list(MapId::ROOT, "l").unwrap();
     let _ = a.list_insert(l, 0, vals(&[1, 2, 3])).unwrap();
     let _ = a.list_move(l, 0, 2).unwrap();
@@ -178,13 +178,13 @@ fn undo_of_a_move_wins_over_a_move_made_since() {
 
 #[test]
 fn ink_strokes_as_bytes_survive_a_file() {
-    let mut a = Text::new("a");
+    let mut a = Doc::new("a");
     let (ink, _) = a.set_list(MapId::ROOT, "ink").unwrap();
     let strokes = vec![Value::Bytes(vec![1, 2, 3]), Value::Bytes(vec![4])];
     let _ = a.list_insert(ink, 0, strokes.clone()).unwrap();
     let mut file = Vec::new();
     a.save(&mut file);
-    let b = Text::open("b", &file).unwrap();
+    let b = Doc::open("b", &file).unwrap();
     let back: Vec<Held> = b
         .list(list_of(&b, "ink"))
         .unwrap()
@@ -197,8 +197,8 @@ fn ink_strokes_as_bytes_survive_a_file() {
 
 #[test]
 fn list_refusals() {
-    let mut a = Text::new("a");
-    let mut b = Text::new("b");
+    let mut a = Doc::new("a");
+    let mut b = Doc::new("b");
     let (l, _) = a.set_list(MapId::ROOT, "l").unwrap();
     let _ = a.list_insert(l, 0, vals(&[1])).unwrap();
     assert_eq!(

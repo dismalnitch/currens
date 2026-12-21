@@ -5,9 +5,9 @@
 // These read the document after each edit, not what the edit reports.
 #![allow(unused_must_use)]
 
-use currens::text::{Held, ListId, MapId, Text, Value};
+use currens::text::{Held, ListId, MapId, Doc, Value};
 
-fn int(t: &Text, key: &str) -> Option<i64> {
+fn int(t: &Doc, key: &str) -> Option<i64> {
     match t.get(MapId::ROOT, key) {
         Some(Held::Value(Value::Int(n))) => Some(n),
         None => None,
@@ -15,7 +15,7 @@ fn int(t: &Text, key: &str) -> Option<i64> {
     }
 }
 
-fn ints(t: &Text, l: ListId) -> Vec<i64> {
+fn ints(t: &Doc, l: ListId) -> Vec<i64> {
     t.list(l)
         .unwrap()
         .into_iter()
@@ -28,7 +28,7 @@ fn ints(t: &Text, l: ListId) -> Vec<i64> {
 
 #[test]
 fn undo_in_a_scope_takes_back_only_its_own_steps() {
-    let mut t = Text::new("maya");
+    let mut t = Doc::new("maya");
     t.set_scope(Some("a"));
     t.set(MapId::ROOT, "x", Value::Int(1)).unwrap();
     t.set_scope(Some("b"));
@@ -43,7 +43,7 @@ fn undo_in_a_scope_takes_back_only_its_own_steps() {
 
 #[test]
 fn steps_in_no_scope_are_never_undone_in_one() {
-    let mut t = Text::new("maya");
+    let mut t = Doc::new("maya");
     t.set(MapId::ROOT, "x", Value::Int(1)).unwrap();
     t.set_scope(Some("a"));
     assert!(!t.can_undo_in("a"));
@@ -53,7 +53,7 @@ fn steps_in_no_scope_are_never_undone_in_one() {
 
 #[test]
 fn a_new_step_in_a_scope_clears_its_redo_and_only_its() {
-    let mut t = Text::new("maya");
+    let mut t = Doc::new("maya");
     t.set_scope(Some("a"));
     t.set(MapId::ROOT, "x", Value::Int(1)).unwrap();
     t.set_scope(Some("b"));
@@ -70,7 +70,7 @@ fn a_new_step_in_a_scope_clears_its_redo_and_only_its() {
 
 #[test]
 fn an_undo_and_its_redo_stay_in_their_scope() {
-    let mut t = Text::new("maya");
+    let mut t = Doc::new("maya");
     t.set_scope(Some("a"));
     t.set(MapId::ROOT, "x", Value::Int(1)).unwrap();
     t.set_scope(Some("b"));
@@ -89,7 +89,7 @@ fn an_undo_and_its_redo_stay_in_their_scope() {
 
 #[test]
 fn a_scope_started_late_holds_only_what_came_after() {
-    let mut t = Text::new("maya");
+    let mut t = Doc::new("maya");
     t.set_scope(Some("a"));
     t.set(MapId::ROOT, "x", Value::Int(1)).unwrap();
     t.start_undo_in("a");
@@ -102,7 +102,7 @@ fn a_scope_started_late_holds_only_what_came_after() {
 
 #[test]
 fn undo_in_one_scope_keeps_list_items_another_added_since() {
-    let mut t = Text::new("maya");
+    let mut t = Doc::new("maya");
     let (l, _) = t.set_list(MapId::ROOT, "l").unwrap();
     t.set_scope(Some("a"));
     t.list_insert(l, 0, vec![Value::Int(1)]).unwrap();
@@ -117,7 +117,7 @@ fn undo_in_one_scope_keeps_list_items_another_added_since() {
 
 #[test]
 fn a_move_undone_in_its_scope_goes_back_over_another_scopes_move() {
-    let mut t = Text::new("maya");
+    let mut t = Doc::new("maya");
     let (l, _) = t.set_list(MapId::ROOT, "l").unwrap();
     t.list_insert(l, 0, vec![Value::Int(1), Value::Int(2), Value::Int(3)]).unwrap();
     t.set_scope(Some("a"));

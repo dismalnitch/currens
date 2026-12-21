@@ -18,7 +18,7 @@ use std::ops::Range;
 
 use meitar::Measure;
 
-use crate::text::{Changes, SectionId, Text, TextError};
+use crate::text::{Changes, SectionId, TextError, TextMut, TextRef};
 
 /// Levels from here up are kinds that aren't headings. They nest inside
 /// every heading's section, since a section ends only at a mark at its
@@ -88,13 +88,13 @@ pub struct Paragraph {
     pub id: Option<SectionId>,
 }
 
-impl<M: Measure> Text<M> {
+impl<M: Measure> TextRef<'_, M> {
     /// The break that starts the paragraph a cursor at byte `at` is in:
     /// the last one before `at`.
     fn break_before(&self, at: usize) -> Option<usize> {
         let mut found = None;
         let mut base = 0;
-        for chunk in self.rope.chunks() {
+        for chunk in self.st().rope.chunks() {
             if base >= at {
                 break;
             }
@@ -105,18 +105,6 @@ impl<M: Measure> Text<M> {
             base += chunk.len();
         }
         found
-    }
-
-    /// Makes the paragraph a cursor at byte `at` is in a `kind`. The
-    /// mark's id is the same through every edit, move and merge; when two
-    /// writers set one paragraph's kind at once, one wins everywhere.
-    ///
-    /// Text before the first break can't be given a kind:
-    /// [`TextError::NoBreak`].
-    pub fn set_kind(&mut self, at: usize, kind: Kind) -> Result<(SectionId, Changes), TextError> {
-        self.check_at(at)?;
-        let starts = self.break_before(at).ok_or(TextError::NoBreak { at })?;
-        self.mark_section(starts, kind.level())
     }
 
     /// What the paragraph a cursor at byte `at` is in is.
@@ -149,7 +137,7 @@ impl<M: Measure> Text<M> {
             });
         };
         let mut base = 0;
-        for chunk in self.rope.chunks() {
+        for chunk in self.st().rope.chunks() {
             for (i, b) in chunk.bytes().enumerate() {
                 if b == b'\n' {
                     let at = base + i;
@@ -161,5 +149,20 @@ impl<M: Measure> Text<M> {
         }
         close(open, self.len(), &mut out);
         out
+    }
+}
+
+impl<M: Measure> TextMut<'_, M> {
+    /// Makes the paragraph a cursor at byte `at` is in a `kind`. The
+    /// mark's id is the same through every edit, move and merge; when two
+    /// writers set one paragraph's kind at once, one wins everywhere.
+    ///
+    /// Text before the first break can't be given a kind:
+    /// [`TextError::NoBreak`].
+    pub fn set_kind(&mut self, at: usize, kind: Kind) -> Result<(SectionId, Changes), TextError> {
+        let text = self.read();
+        text.st().check_at(at)?;
+        let starts = text.break_before(at).ok_or(TextError::NoBreak { at })?;
+        self.mark_section(starts, kind.level())
     }
 }

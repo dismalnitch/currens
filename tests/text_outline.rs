@@ -2,10 +2,10 @@
 //! keeps its id and takes its subsections, the outline on every replica
 //! follows, and the editor is told what moved.
 
-use currens::text::{Edit, Kind, SectionId, Text};
+use currens::text::{Edit, Kind, SectionId, Doc};
 
 struct Replica {
-    text: Text,
+    text: Doc,
     editor: String,
     /// The moves hinted: where from, and the text that arrived.
     moved: Vec<(usize, String)>,
@@ -14,7 +14,7 @@ struct Replica {
 impl Replica {
     fn new(name: &str) -> Self {
         Replica {
-            text: Text::new(name),
+            text: Doc::new(name),
             editor: String::new(),
             moved: Vec::new(),
         }
@@ -33,21 +33,21 @@ impl Replica {
         }
         assert_eq!(
             self.editor,
-            self.text.to_string(),
+            self.text.content().map_or(String::new(), |c| c.to_string()),
             "the edits are the text's"
         );
     }
 
     fn type_(&mut self, at: usize, text: &str) {
-        let e = self.text.insert(at, text).unwrap();
-        self.apply(e.edits);
+        let e = self.text.content_mut().insert(at, text).unwrap();
+        self.apply(e.content);
     }
 
     /// Makes the paragraph `title` heads a heading at `level`.
     fn heading(&mut self, title: &str, level: u8) -> SectionId {
         let at = self.editor.find(title).expect("a title in the text");
-        let (id, e) = self.text.set_kind(at, Kind::Heading(level)).unwrap();
-        self.apply(e.edits);
+        let (id, e) = self.text.content_mut().set_kind(at, Kind::Heading(level)).unwrap();
+        self.apply(e.content);
         id
     }
 
@@ -56,7 +56,7 @@ impl Replica {
     fn outline(&self) -> Vec<(SectionId, usize, String)> {
         let mut open: Vec<u8> = Vec::new();
         let mut out = Vec::new();
-        for s in self.text.sections() {
+        for s in self.text.content().unwrap().sections() {
             if !Kind::of(s.level).is_heading() {
                 continue;
             }
@@ -86,12 +86,12 @@ fn sync(a: &mut Replica, b: &mut Replica) {
         for m in std::mem::take(&mut to_b) {
             let got = b.text.receive(&m).unwrap();
             to_a.extend(got.reply);
-            b.apply(got.changes.edits);
+            b.apply(got.changes.content);
         }
         for m in std::mem::take(&mut to_a) {
             let got = a.text.receive(&m).unwrap();
             to_b.extend(got.reply);
-            a.apply(got.changes.edits);
+            a.apply(got.changes.content);
         }
     }
     panic!("they kept talking");
@@ -140,8 +140,9 @@ fn the_outline_nests_by_level() {
 fn a_moved_chapter_takes_its_sections_and_keeps_its_ids() {
     let (mut a, mut b, ids) = book();
     let before = a.outline();
-    let e = a.text.move_section(ids[1], a.text.len()).unwrap();
-    a.apply(e.edits);
+    let end = a.text.content().unwrap().len();
+    let e = a.text.content_mut().move_section(ids[1], end).unwrap();
+    a.apply(e.content);
     sync(&mut a, &mut b);
     let want = t(&[
         (0, "One"),
@@ -164,8 +165,8 @@ fn a_moved_chapter_takes_its_sections_and_keeps_its_ids() {
         assert!(r.moved[0].1.starts_with("\nTwo\n"));
     }
     assert_eq!(
-        a.text.section_range(ids[1]).map(|r| r.end),
-        Some(a.text.len())
+        a.text.content().unwrap().section_range(ids[1]).map(|r| r.end),
+        Some(a.text.content().unwrap().len())
     );
 }
 
@@ -173,8 +174,8 @@ fn a_moved_chapter_takes_its_sections_and_keeps_its_ids() {
 fn undo_and_redo_move_it_back_and_forth_everywhere() {
     let (mut a, mut b, ids) = book();
     let before = a.outline();
-    let e = a.text.move_section(ids[2], 0).unwrap();
-    a.apply(e.edits);
+    let e = a.text.content_mut().move_section(ids[2], 0).unwrap();
+    a.apply(e.content);
     let moved = a.outline();
     assert_eq!(
         a.titles(),
@@ -190,12 +191,12 @@ fn undo_and_redo_move_it_back_and_forth_everywhere() {
     sync(&mut a, &mut b);
     assert_eq!(b.outline(), moved);
     let e = a.text.undo().unwrap();
-    a.apply(e.edits);
+    a.apply(e.content);
     sync(&mut a, &mut b);
     assert_eq!(a.outline(), before);
     assert_eq!(b.outline(), before);
     let e = a.text.redo().unwrap();
-    a.apply(e.edits);
+    a.apply(e.content);
     sync(&mut a, &mut b);
     assert_eq!(a.outline(), moved);
     assert_eq!(b.outline(), moved);
@@ -204,13 +205,13 @@ fn undo_and_redo_move_it_back_and_forth_everywhere() {
 #[test]
 fn typing_in_a_moved_section_after_the_move_stays_in_it() {
     let (mut a, mut b, ids) = book();
-    let e = a.text.move_section(ids[4], 0).unwrap();
-    a.apply(e.edits);
+    let e = a.text.content_mut().move_section(ids[4], 0).unwrap();
+    a.apply(e.content);
     sync(&mut a, &mut b);
     let at = b.editor.find("last of two").unwrap();
     b.type_(at, "still ");
     sync(&mut a, &mut b);
-    let range = a.text.section_range(ids[4]).unwrap();
+    let range = a.text.content().unwrap().section_range(ids[4]).unwrap();
     assert!(a.editor[range].contains("still last of two"));
     assert_eq!(a.editor, b.editor);
 }
@@ -220,11 +221,12 @@ fn a_section_moved_up_a_level_takes_its_own_along() {
     let (mut a, mut b, ids) = book();
     // Two.1 becomes a chapter of its own, after Three; Two.1.a goes with
     // it, one level up too.
+    let end = a.text.content().unwrap().len();
     let e = a
         .text
-        .move_section_at_level(ids[2], a.text.len(), 1)
+        .content_mut().move_section_at_level(ids[2], end, 1)
         .unwrap();
-    a.apply(e.edits);
+    a.apply(e.content);
     sync(&mut a, &mut b);
     let want = t(&[
         (0, "One"),
@@ -237,31 +239,31 @@ fn a_section_moved_up_a_level_takes_its_own_along() {
     for r in [&a, &b] {
         assert_eq!(r.titles(), want);
         let at = r.editor.find("Two.1.a").unwrap();
-        assert_eq!(r.text.kind_at(at), Kind::Heading(2));
+        assert_eq!(r.text.content().unwrap().kind_at(at), Kind::Heading(2));
         let at = r.editor.find("Two.1\n").unwrap();
-        assert_eq!(r.text.kind_at(at), Kind::Heading(1));
+        assert_eq!(r.text.content().unwrap().kind_at(at), Kind::Heading(1));
     }
     // One step: one undo puts back both where it was and its levels.
     let before = book().0.titles();
     let e = a.text.undo().unwrap();
-    a.apply(e.edits);
+    a.apply(e.content);
     assert_eq!(a.titles(), before);
     let at = a.editor.find("Two.1.a").unwrap();
-    assert_eq!(a.text.kind_at(at), Kind::Heading(3));
+    assert_eq!(a.text.content().unwrap().kind_at(at), Kind::Heading(3));
 }
 
 #[test]
 fn a_section_moved_down_a_level_keeps_its_depth_below() {
     let (mut a, _, ids) = book();
     // Chapter Two goes under One, its sections a level down with it.
-    let to = a.text.section_range(ids[0]).unwrap().end;
+    let to = a.text.content().unwrap().section_range(ids[0]).unwrap().end;
     assert_eq!(
         to,
-        a.text.section_range(ids[1]).unwrap().start,
+        a.text.content().unwrap().section_range(ids[1]).unwrap().start,
         "where it is"
     );
-    let e = a.text.move_section_at_level(ids[1], to, 2).unwrap();
-    a.apply(e.edits);
+    let e = a.text.content_mut().move_section_at_level(ids[1], to, 2).unwrap();
+    a.apply(e.content);
     assert_eq!(
         a.titles(),
         t(&[
@@ -281,11 +283,11 @@ fn a_section_moved_down_a_level_keeps_its_depth_below() {
 #[test]
 fn levels_stop_at_the_deepest_heading() {
     let (mut a, _, ids) = book();
-    let e = a.text.move_section_at_level(ids[1], 0, 14).unwrap();
-    a.apply(e.edits);
+    let e = a.text.content_mut().move_section_at_level(ids[1], 0, 14).unwrap();
+    a.apply(e.content);
     let kinds: Vec<Kind> = ["Two\n", "Two.1\n", "Two.1.a", "Two.2"]
         .iter()
-        .map(|s| a.text.kind_at(a.editor.find(s).unwrap()))
+        .map(|s| a.text.content().unwrap().kind_at(a.editor.find(s).unwrap()))
         .collect();
     assert_eq!(
         kinds,
@@ -302,9 +304,9 @@ fn levels_stop_at_the_deepest_heading() {
 fn a_level_of_zero_or_past_headings_is_refused() {
     let (mut a, _, ids) = book();
     for level in [0, 16] {
-        assert!(a.text.move_section_at_level(ids[1], 0, level).is_err());
+        assert!(a.text.content_mut().move_section_at_level(ids[1], 0, level).is_err());
     }
-    assert_eq!(a.text.to_string(), book().0.text.to_string());
+    assert_eq!(a.text.content().unwrap().to_string(), book().0.text.content().unwrap().to_string());
 }
 
 /// Marks on a line's first letter, as Markdown's `#` lines read: the
@@ -314,19 +316,20 @@ fn a_level_of_zero_or_past_headings_is_refused() {
 fn a_last_line_without_a_newline_moves_whole() {
     let mut a = Replica::new("a");
     a.type_(0, "Title\nbody\nEnd");
-    let (end, e) = a.text.mark_section(11, 1).unwrap();
-    a.apply(e.edits);
-    let (title, e) = a.text.mark_section(0, 1).unwrap();
-    a.apply(e.edits);
-    let e = a.text.move_section(end, 0).unwrap();
-    a.apply(e.edits);
+    let (end, e) = a.text.content_mut().mark_section(11, 1).unwrap();
+    a.apply(e.content);
+    let (title, e) = a.text.content_mut().mark_section(0, 1).unwrap();
+    a.apply(e.content);
+    let e = a.text.content_mut().move_section(end, 0).unwrap();
+    a.apply(e.content);
     assert_eq!(a.editor, "End\nTitle\nbody");
     let e = a.text.undo().unwrap();
-    a.apply(e.edits);
+    a.apply(e.content);
     assert_eq!(a.editor, "Title\nbody\nEnd");
     // And the first section to the end.
-    let e = a.text.move_section(title, a.text.len()).unwrap();
-    a.apply(e.edits);
+    let end = a.text.content().unwrap().len();
+    let e = a.text.content_mut().move_section(title, end).unwrap();
+    a.apply(e.content);
     assert_eq!(a.editor, "End\nTitle\nbody");
 }
 
@@ -337,14 +340,14 @@ fn a_section_moved_to_the_start_stays_a_paragraph_of_its_own() {
     let mut a = Replica::new("a");
     a.type_(0, "Intro\nbody\nLater\nmore");
     let later = a.heading("Later", 1);
-    let e = a.text.move_section(later, 0).unwrap();
-    a.apply(e.edits);
+    let e = a.text.content_mut().move_section(later, 0).unwrap();
+    a.apply(e.content);
     let lines: Vec<&str> = a.editor.split('\n').filter(|l| !l.is_empty()).collect();
     assert_eq!(lines, ["Later", "more", "Intro", "body"]);
     assert_eq!(a.titles(), t(&[(0, "Later")]));
     // The break it gave goes with one undo, with the move.
     let e = a.text.undo().unwrap();
-    a.apply(e.edits);
+    a.apply(e.content);
     assert_eq!(a.editor, "Intro\nbody\nLater\nmore");
     assert_eq!(a.titles(), t(&[(0, "Later")]));
 }

@@ -7,7 +7,7 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use currens::text::{Text, Unit, Units};
+use currens::text::{Doc, Unit, Units};
 
 fn book() -> String {
     let mut out = String::new();
@@ -36,15 +36,15 @@ fn time(runs: u32, mut f: impl FnMut(u32)) -> Duration {
 fn main() {
     let text = book();
     let start = Instant::now();
-    let mut t: Text<Units> = Text::with_measure("bench");
-    let _ = t.insert(0, &text).unwrap();
+    let mut t: Doc<Units> = Doc::with_measure("bench");
+    let _ = t.content_mut().insert(0, &text).unwrap();
     // Every heading, marked at its level.
     let mut chapters = Vec::new();
     let mut at = 0;
     for line in text.split_inclusive('\n') {
         let level = line.bytes().take_while(|&b| b == b'#').count();
         if level > 0 {
-            let (id, _) = t.mark_section(at, level as u8).unwrap();
+            let (id, _) = t.content_mut().mark_section(at, level as u8).unwrap();
             if level == 1 {
                 chapters.push(id);
             }
@@ -54,38 +54,38 @@ fn main() {
     println!(
         "book: {:.1} MB, {} words, {} sentences, {} paragraphs, {} sections; built in {:.2?}",
         text.len() as f64 / 1e6,
-        t.count(Unit::Word),
-        t.count(Unit::Sentence),
-        t.count(Unit::Paragraph),
-        t.sections().len(),
+        t.content().unwrap().count(Unit::Word),
+        t.content().unwrap().count(Unit::Sentence),
+        t.content().unwrap().count(Unit::Paragraph),
+        t.content().unwrap().sections().len(),
         start.elapsed()
     );
-    let len = t.len();
+    let len = t.content().unwrap().len();
     // Spread-out positions, on char boundaries (the book is ASCII).
     let pos = |i: u32| (i as usize * 7919 * 131) % len;
     for unit in [Unit::Word, Unit::Sentence, Unit::Paragraph] {
-        let n = t.count(unit);
+        let n = t.content().unwrap().count(unit);
         let seek = time(10_000, |i| {
-            black_box(t.unit_start((i as usize * 7919) % n, unit));
+            black_box(t.content().unwrap().unit_start((i as usize * 7919) % n, unit));
         });
         let before = time(10_000, |i| {
-            black_box(t.units_before(pos(i), unit).unwrap());
+            black_box(t.content().unwrap().units_before(pos(i), unit).unwrap());
         });
         let next3 = time(10_000, |i| {
-            black_box(t.next_start(pos(i), unit, 3).unwrap());
+            black_box(t.content().unwrap().next_start(pos(i), unit, 3).unwrap());
         });
         println!(
             "{unit:?}: nth start {seek:.2?}, units before {before:.2?}, 3rd start after {next3:.2?}"
         );
     }
     let chapter = time(1_000, |i| {
-        black_box(t.section_count(chapters[i as usize % chapters.len()], Unit::Word));
+        black_box(t.content().unwrap().section_count(chapters[i as usize % chapters.len()], Unit::Word));
     });
     let all = time(10, |_| {
-        black_box(t.section_counts(Unit::Word));
+        black_box(t.content().unwrap().section_counts(Unit::Word));
     });
     println!(
         "one chapter's word count {chapter:.2?}; every section's ({} of them) {all:.2?}",
-        t.sections().len()
+        t.content().unwrap().sections().len()
     );
 }
