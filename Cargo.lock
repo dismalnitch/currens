@@ -300,8 +300,8 @@ dependencies = [
 
 [[package]]
 name = "meitar"
-version = "0.1.1"
-source = "git+https://github.com/dismalnitch/meitar?tag=v0.1.1#c52d72421c7b84213f1fdf345363a2531759ba05"
+version = "0.2.0"
+source = "git+https://github.com/dismalnitch/meitar?tag=v0.2.0#20a7866196182f481f652b5c9fbde0536a1162da"
 dependencies = [
  "arrayvec",
  "unicode-properties",
