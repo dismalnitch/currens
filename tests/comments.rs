@@ -45,9 +45,9 @@ impl Writer {
 fn big() -> (OpLog<char>, Writer, Lv) {
     let mut log = OpLog::new();
     let mut w = Writer::new(&mut log, "w");
-    let v = log.add_insert(w.me, &[], 0, "the big dog".chars());
+    let v = log.add_insert(None, w.me, &[], 0, "the big dog".chars());
     w.merge(&log, &v);
-    let v = log.add_comment(w.me, w.books.version(), w.item(4), w.item(6));
+    let v = log.add_comment(None, w.me, w.books.version(), w.item(4), w.item(6));
     let c = v[0];
     w.merge(&log, &v);
     assert_eq!(w.books.comment(c).map(|c| c.span), Some(4..7));
@@ -57,11 +57,11 @@ fn big() -> (OpLog<char>, Writer, Lv) {
 #[test]
 fn a_comment_on_big_follows_it_to_large() {
     let (mut log, mut w, c) = big();
-    let v = log.add_delete(w.me, w.books.version(), 4..7);
+    let v = log.add_delete(None, w.me, w.books.version(), 4..7);
     w.merge(&log, &v);
     // Every item of it gone: it falls back to where they were.
     assert_eq!(w.books.comment(c).map(|c| c.span), Some(4..4));
-    let v = log.add_insert(w.me, w.books.version(), 4, "large".chars());
+    let v = log.add_insert(None, w.me, w.books.version(), 4, "large".chars());
     w.merge(&log, &v);
     let span = w.books.comment(c).unwrap().span;
     assert_eq!(w.text(span), "large");
@@ -72,7 +72,7 @@ fn a_comment_on_big_follows_it_to_large() {
 fn an_undo_of_the_delete_brings_it_back_exactly() {
     let (mut log, mut w, c) = big();
     let ids_before: Vec<Lv> = (0..w.doc.len()).map(|p| w.item(p)).collect();
-    let v = log.add_delete(w.me, w.books.version(), 4..7);
+    let v = log.add_delete(None, w.me, w.books.version(), 4..7);
     let deletes: Vec<Lv> = (v[0] - 2..=v[0]).collect();
     w.merge(&log, &v);
     let v = log.add_undo(w.me, w.books.version(), deletes);
@@ -86,7 +86,7 @@ fn an_undo_of_the_delete_brings_it_back_exactly() {
 fn a_comment_goes_with_a_moved_section() {
     let (mut log, mut w, c) = big();
     // "big " to the end.
-    let v = log.add_move(w.me, w.books.version(), 4..8, 11);
+    let v = log.add_move(None, w.me, w.books.version(), 4..8, 11);
     w.merge(&log, &v);
     assert_eq!(w.doc.iter().collect::<String>(), "the dogbig ");
     let span = w.books.comment(c).unwrap().span;
@@ -152,11 +152,11 @@ fn resolving_and_undoing_by_step() {
     let mut log = OpLog::new();
     let mut w = Writer::new(&mut log, "w");
     log.begin_group(w.me);
-    let v = log.add_insert(w.me, &[], 0, "the big dog".chars());
+    let v = log.add_insert(None, w.me, &[], 0, "the big dog".chars());
     w.merge(&log, &v);
     log.end_group(w.me);
     log.begin_group(w.me);
-    let v = log.add_comment(w.me, w.books.version(), w.item(4), w.item(6));
+    let v = log.add_comment(None, w.me, w.books.version(), w.item(4), w.item(6));
     let c = v[0];
     w.merge(&log, &v);
     log.end_group(w.me);
@@ -243,12 +243,12 @@ proptest! {
             }
             match act {
                 Act::Type(_, p, c) => {
-                    let v = log.add_insert(me, ws[w].books.version(), p.index(len + 1), [c]);
+                    let v = log.add_insert(None, me, ws[w].books.version(), p.index(len + 1), [c]);
                     ws[w].merge(&log, &v);
                 }
                 Act::Delete(_, p) if len > 0 => {
                     let at = p.index(len);
-                    let v = log.add_delete(me, ws[w].books.version(), at..at + 1);
+                    let v = log.add_delete(None, me, ws[w].books.version(), at..at + 1);
                     ws[w].merge(&log, &v);
                 }
                 Act::Move(_, a, b, t) if len > 0 => {
@@ -256,14 +256,14 @@ proptest! {
                     let (a, b) = (a.min(b), a.max(b) + 1);
                     let to = t.index(len + 1);
                     if to <= a || to >= b {
-                        let v = log.add_move(me, ws[w].books.version(), a..b, to);
+                        let v = log.add_move(None, me, ws[w].books.version(), a..b, to);
                         ws[w].merge(&log, &v);
                     }
                 }
                 Act::Comment(_, a, b) if len > 0 => {
                     let (a, b) = (a.index(len), b.index(len));
                     let (s, e) = (ws[w].item(a.min(b)), ws[w].item(a.max(b)));
-                    let v = log.add_comment(me, ws[w].books.version(), s, e);
+                    let v = log.add_comment(None, me, ws[w].books.version(), s, e);
                     made.push(v[0]);
                     ws[w].merge(&log, &v);
                 }
@@ -272,11 +272,11 @@ proptest! {
                     if !shown.is_empty() {
                         let c = shown[k.index(shown.len())].clone();
                         if !c.span.is_empty() {
-                            let v = log.add_delete(me, ws[w].books.version(), c.span.clone());
+                            let v = log.add_delete(None, me, ws[w].books.version(), c.span.clone());
                             ws[w].merge(&log, &v);
                         }
                         let new: String = std::iter::repeat_n('R', n as usize).collect();
-                        let v = log.add_insert(me, ws[w].books.version(), c.span.start, new.chars());
+                        let v = log.add_insert(None, me, ws[w].books.version(), c.span.start, new.chars());
                         ws[w].merge(&log, &v);
                         // A comment that covered something holds just the new
                         // word. (One whose end a move put before its start

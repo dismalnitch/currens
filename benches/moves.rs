@@ -47,7 +47,7 @@ fn book(chars: usize, moves: usize) -> (OpLog<char>, Vec<Lv>) {
     for p in 0..paragraphs {
         // Somewhere at a paragraph's start.
         let at = 80 * rng.next(len / 80 + 1);
-        v = log.add_insert(me, &v, at, paragraph.chars());
+        v = log.add_insert(None, me, &v, at, paragraph.chars());
         len += 80;
         if p % every == every - 1 && len >= 800 {
             // A section of a few paragraphs, somewhere else.
@@ -58,7 +58,7 @@ fn book(chars: usize, moves: usize) -> (OpLog<char>, Vec<Lv>) {
                 to = from;
             }
             if to != from && to != from + n {
-                v = log.add_move(me, &v, from..from + n, to);
+                v = log.add_move(None, me, &v, from..from + n, to);
             }
         }
     }
@@ -102,10 +102,10 @@ fn apart(
     let mut steps = Vec::new();
     for k in 0..edits {
         let at = rng.next(len + k + 1);
-        va = log.add_insert(a, &va, at, ['x']);
+        va = log.add_insert(None, a, &va, at, ['x']);
         steps.push(va.clone());
         let at = rng.next(len + k + 1);
-        vb = log.add_insert(b, &vb, at, ['y']);
+        vb = log.add_insert(None, b, &vb, at, ['y']);
     }
     (log, va, vb, steps)
 }

@@ -144,7 +144,7 @@ fn run(replicas: usize, acts: &[Act]) -> Result<(), String> {
                 let pos = frac(rep.doc.len(), at);
                 let items: Vec<u32> = (0..n as u32).map(|k| next_item + k).collect();
                 next_item += n as u32;
-                rep.version = rep.log.add_insert(agent, &rep.version, pos, items.clone());
+                rep.version = rep.log.add_insert(None, agent, &rep.version, pos, items.clone());
                 rep.ids.insert(pos, rep.version[0] + 1 - n, n);
                 rep.anchors.insert(pos, n);
                 rep.doc.splice(pos..pos, items);
@@ -156,7 +156,7 @@ fn run(replicas: usize, acts: &[Act]) -> Result<(), String> {
                 let (a, b) = (frac(rep.doc.len(), a), frac(rep.doc.len(), b));
                 let range = a.min(b)..a.max(b);
                 if !range.is_empty() {
-                    rep.version = rep.log.add_delete(agent, &rep.version, range.clone());
+                    rep.version = rep.log.add_delete(None, agent, &rep.version, range.clone());
                     rep.ids
                         .delete(range.start, rep.version[0] + 1 - range.len(), range.len());
                     rep.anchors.delete(range.clone());
@@ -282,12 +282,12 @@ proptest! {
 fn concurrent_inserts_at_one_place() {
     let mut a: OpLog<char> = OpLog::new();
     let alice = a.agent("alice");
-    let base = a.add_insert(alice, &[], 0, "xz".chars());
+    let base = a.add_insert(None, alice, &[], 0, "xz".chars());
     let mut b = a.clone();
     let bob = b.agent("bob");
 
-    let va = a.add_insert(alice, &base, 1, "A".chars());
-    let vb = b.add_insert(bob, &base, 1, "B".chars());
+    let va = a.add_insert(None, alice, &base, 1, "A".chars());
+    let vb = b.add_insert(None, bob, &base, 1, "B".chars());
     a.pull(b.view());
     b.pull(a.view());
     let both_a = a.union(&va, &a.view().translate(b.view(), &vb).unwrap());
@@ -303,12 +303,12 @@ fn concurrent_inserts_at_one_place() {
 fn insert_inside_a_concurrent_delete() {
     let mut a: OpLog<char> = OpLog::new();
     let alice = a.agent("alice");
-    let base = a.add_insert(alice, &[], 0, "hello".chars());
+    let base = a.add_insert(None, alice, &[], 0, "hello".chars());
     let mut b = a.clone();
     let bob = b.agent("bob");
 
-    let va = a.add_delete(alice, &base, 1..4); // "ho"
-    let vb = b.add_insert(bob, &base, 2, "X".chars()); // "heXllo"
+    let va = a.add_delete(None, alice, &base, 1..4); // "ho"
+    let vb = b.add_insert(None, bob, &base, 2, "X".chars()); // "heXllo"
     a.pull(b.view());
     let both = a.union(&va, &a.view().translate(b.view(), &vb).unwrap());
     let text: String = a.view().checkout(&both).into_iter().collect();
@@ -346,8 +346,8 @@ fn revived(log: &OpLog<char>, from: &[Lv], to: &[Lv]) -> Vec<(String, u64)> {
 fn undo_brings_back_the_same_items() {
     let mut a: OpLog<char> = OpLog::new();
     let alice = a.agent("alice");
-    let typed = a.add_insert(alice, &[], 0, "hello".chars());
-    let gone = a.add_delete(alice, &typed, 1..4);
+    let typed = a.add_insert(None, alice, &[], 0, "hello".chars());
+    let gone = a.add_delete(None, alice, &typed, 1..4);
     let undone = a.add_undelete(alice, &gone, gone[0] - 2..=gone[0]);
     assert_eq!(text(&a, &gone), "ho");
     assert_eq!(text(&a, &undone), "hello");
@@ -368,8 +368,8 @@ fn undo_brings_back_the_same_items() {
 fn concurrent_undos_of_one_delete_agree() {
     let mut a: OpLog<char> = OpLog::new();
     let alice = a.agent("alice");
-    let typed = a.add_insert(alice, &[], 0, "hello".chars());
-    let gone = a.add_delete(alice, &typed, 1..4);
+    let typed = a.add_insert(None, alice, &[], 0, "hello".chars());
+    let gone = a.add_delete(None, alice, &typed, 1..4);
     let mut b = a.clone();
     let bob = b.agent("bob");
     let deletes: Vec<Lv> = (gone[0] - 2..=gone[0]).collect();
@@ -390,11 +390,11 @@ fn concurrent_undos_of_one_delete_agree() {
 fn undo_against_a_concurrent_delete() {
     let mut a: OpLog<char> = OpLog::new();
     let alice = a.agent("alice");
-    let typed = a.add_insert(alice, &[], 0, "hello".chars());
+    let typed = a.add_insert(None, alice, &[], 0, "hello".chars());
     let mut b = a.clone();
     let bob = b.agent("bob");
-    let gone = a.add_delete(alice, &typed, 1..4);
-    let vb = b.add_delete(bob, &typed, 3..4);
+    let gone = a.add_delete(None, alice, &typed, 1..4);
+    let vb = b.add_delete(None, bob, &typed, 3..4);
     let undone = a.add_undelete(alice, &gone, gone[0] - 2..=gone[0]);
     a.pull(b.view());
     let both = a.union(&undone, &a.view().translate(b.view(), &vb).unwrap());
@@ -412,10 +412,10 @@ fn undo_against_a_concurrent_delete() {
 fn redo_is_a_new_delete() {
     let mut a: OpLog<char> = OpLog::new();
     let alice = a.agent("alice");
-    let typed = a.add_insert(alice, &[], 0, "hello".chars());
-    let gone = a.add_delete(alice, &typed, 0..5);
+    let typed = a.add_insert(None, alice, &[], 0, "hello".chars());
+    let gone = a.add_delete(None, alice, &typed, 0..5);
     let undone = a.add_undelete(alice, &gone, gone[0] - 4..=gone[0]);
-    let again = a.add_delete(alice, &undone, 1..3);
+    let again = a.add_delete(None, alice, &undone, 1..3);
     assert_eq!(text(&a, &again), "hlo");
     let back = a.add_undelete(alice, &again, again[0] - 1..=again[0]);
     assert_eq!(text(&a, &back), "hello");
@@ -428,12 +428,12 @@ fn redo_is_a_new_delete() {
 fn undo_of_old_text_keeps_identity() {
     let mut a: OpLog<char> = OpLog::new();
     let alice = a.agent("alice");
-    let mut v = a.add_insert(alice, &[], 0, "the quick brown fox".chars());
-    let gone = a.add_delete(alice, &v, 4..10);
+    let mut v = a.add_insert(None, alice, &[], 0, "the quick brown fox".chars());
+    let gone = a.add_delete(None, alice, &v, 4..10);
     v = gone.clone();
     for k in 0..50 {
         let len = a.view().checkout(&v).len();
-        v = a.add_insert(alice, &v, len, format!(" {k}").chars());
+        v = a.add_insert(None, alice, &v, len, format!(" {k}").chars());
     }
     let undone = a.add_undelete(alice, &v, gone[0] - 5..=gone[0]);
     assert!(text(&a, &undone).starts_with("the quick brown fox 0 1"));

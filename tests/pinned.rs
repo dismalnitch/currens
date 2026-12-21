@@ -48,10 +48,10 @@ impl Writer {
     fn move_items(&mut self, log: &mut OpLog<char>, range: std::ops::Range<usize>, to: usize) {
         let sources: Vec<Lv> = range.clone().map(|p| self.item(p)).collect();
         log.begin_group(self.me);
-        let v = log.add_delete(self.me, self.books.version(), range.clone());
+        let v = log.add_delete(None, self.me, self.books.version(), range.clone());
         self.merge(log, &v);
         let at = if to > range.start { to - range.len() } else { to };
-        let v = log.add_paste(self.me, self.books.version(), at, &sources);
+        let v = log.add_paste(None, self.me, self.books.version(), at, &sources);
         self.merge(log, &v);
         log.end_group(self.me);
     }
@@ -67,12 +67,12 @@ fn three() -> (OpLog<char>, Writer, Lv, Lv) {
     let mut log = OpLog::new();
     let mut w = Writer::new(&mut log, "w");
     log.begin_group(w.me);
-    let v = log.add_insert(w.me, &[], 0, "one two three".chars());
+    let v = log.add_insert(None, w.me, &[], 0, "one two three".chars());
     w.merge(&log, &v);
-    let v = log.add_comment(w.me, w.books.version(), w.item(4), w.item(6));
+    let v = log.add_comment(None, w.me, w.books.version(), w.item(4), w.item(6));
     let c = v[0];
     w.merge(&log, &v);
-    let v = log.add_range(w.me, w.books.version(), w.item(8), w.item(12), "pov");
+    let v = log.add_range(None, w.me, w.books.version(), w.item(8), w.item(12), "pov");
     let r = v[0];
     w.merge(&log, &v);
     log.end_group(w.me);
@@ -165,7 +165,7 @@ fn one_made_while_it_moved_follows() {
     other.merge(&log, w.books.version());
     let before = w.books.version().to_vec();
     w.move_items(&mut log, 4..8, 13);
-    let v = log.add_comment(other.me, &before, other.item(4), other.item(6));
+    let v = log.add_comment(None, other.me, &before, other.item(4), other.item(6));
     let c = v[0];
     let all = log.union(w.books.version(), &v);
     w.merge(&log, &all);
@@ -243,9 +243,9 @@ fn a_merge_says_what_its_moves_touched() {
 fn edits_that_arent_moves_touch_nothing() {
     let (mut log, mut w, _, _) = three();
     for v in [
-        log.add_insert(w.me, w.books.version(), 5, ['x']),
-        log.add_delete(w.me, w.books.version(), 0..2),
-        log.add_paste(w.me, w.books.version(), 0, &[4, 5, 6]),
+        log.add_insert(None, w.me, w.books.version(), 5, ['x']),
+        log.add_delete(None, w.me, w.books.version(), 0..2),
+        log.add_paste(None, w.me, w.books.version(), 0, &[4, 5, 6]),
     ] {
         let (changes, got) = w.books.merge_noting_pins(log.view(), &v);
         w.apply(changes);
@@ -408,14 +408,14 @@ proptest! {
             match act {
                 Act::Type(_, p, c) => {
                     log.begin_group(me);
-                    let v = log.add_insert(me, ws[w].books.version(), p.index(len + 1), [c]);
+                    let v = log.add_insert(None, me, ws[w].books.version(), p.index(len + 1), [c]);
                     ws[w].merge(&log, &v);
                     log.end_group(me);
                 }
                 Act::Delete(_, p) if len > 0 => {
                     log.begin_group(me);
                     let at = p.index(len);
-                    let v = log.add_delete(me, ws[w].books.version(), at..at + 1);
+                    let v = log.add_delete(None, me, ws[w].books.version(), at..at + 1);
                     ws[w].merge(&log, &v);
                     log.end_group(me);
                 }
@@ -432,9 +432,9 @@ proptest! {
                     let (s, e) = (ws[w].item(a.min(b)), ws[w].item(a.max(b)));
                     log.begin_group(me);
                     let v = if matches!(act, Act::Comment(..)) {
-                        log.add_comment(me, ws[w].books.version(), s, e)
+                        log.add_comment(None, me, ws[w].books.version(), s, e)
                     } else {
-                        log.add_range(me, ws[w].books.version(), s, e, "tag")
+                        log.add_range(None, me, ws[w].books.version(), s, e, "tag")
                     };
                     ws[w].merge(&log, &v);
                     log.end_group(me);

@@ -136,7 +136,7 @@ fn main() {
                     to = from;
                 }
                 if to != from && to != from + n {
-                    let v = log.add_move(me, books.version(), from..from + n, to);
+                    let v = log.add_move(None, me, books.version(), from..from + n, to);
                     for change in books.merge(log.view(), &v) {
                         change.apply(&mut doc);
                     }
@@ -146,14 +146,14 @@ fn main() {
                 let a = rng.next(len);
                 let b = (a + 1 + rng.next(4)).min(len);
                 doc.drain(a..b);
-                let v = log.add_delete(me, books.version(), a..b);
+                let v = log.add_delete(None, me, books.version(), a..b);
                 books.record(log.view(), &v);
             } else {
                 let at = rng.next(len + 1);
                 let n = 1 + rng.next(5);
                 let text: Vec<char> = (0..n).map(|_| letters[rng.next(letters.len())]).collect();
                 doc.splice(at..at, text.iter().copied());
-                let v = log.add_insert(me, books.version(), at, text);
+                let v = log.add_insert(None, me, books.version(), at, text);
                 books.record(log.view(), &v);
             }
             made += 1;

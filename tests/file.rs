@@ -76,7 +76,7 @@ fn act(reps: &mut [Replica], act: &Act, next: &mut u32) {
             // A local edit: made on the document, then recorded.
             let v = rep
                 .log
-                .add_insert(agent, rep.books.version(), pos, items.clone());
+                .add_insert(None, agent, rep.books.version(), pos, items.clone());
             rep.doc.splice(pos..pos, items);
             rep.books.record(rep.log.view(), &v);
             assert_eq!(rep.books.len(), rep.doc.len());
@@ -89,7 +89,7 @@ fn act(reps: &mut [Replica], act: &Act, next: &mut u32) {
                 let agent = rep.log.agent(&rep.name.clone());
                 let v = rep
                     .log
-                    .add_delete(agent, rep.books.version(), range.clone());
+                    .add_delete(None, agent, rep.books.version(), range.clone());
                 rep.doc.drain(range);
                 rep.books.record(rep.log.view(), &v);
             }
@@ -341,8 +341,8 @@ proptest! {
 fn a_chunk_needs_what_came_before() {
     let mut a: OpLog<char> = OpLog::new();
     let alice = a.agent("alice");
-    let v = a.add_insert(alice, &[], 0, "hello".chars());
-    a.add_insert(alice, &v, 5, " world".chars());
+    let v = a.add_insert(None, alice, &[], 0, "hello".chars());
+    a.add_insert(None, alice, &v, 5, " world".chars());
     let mut chunk = Vec::new();
     a.view().encode_chunk(5..a.len(), &mut chunk);
     let mut empty: OpLog<char> = OpLog::new();

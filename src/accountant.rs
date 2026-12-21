@@ -503,7 +503,7 @@ impl Accountant {
     ///
     /// // The user types: the document has it already.
     /// doc.insert_str(0, "hello");
-    /// let v = log.add_insert(me, books.version(), 0, "hello".chars());
+    /// let v = log.add_insert(None, me, books.version(), 0, "hello".chars());
     /// books.record(log.view(), &v);
     /// assert_eq!(books.len(), doc.chars().count());
     /// ```
@@ -637,8 +637,8 @@ mod tests {
     fn the_books_round_trip() {
         let mut log = OpLog::<char>::new();
         let a = log.agent("a");
-        let v = log.add_insert(a, &[], 0, "abcdef".chars());
-        let v = log.add_move(a, &v, 1..3, 5);
+        let v = log.add_insert(None, a, &[], 0, "abcdef".chars());
+        let v = log.add_move(None, a, &v, 1..3, 5);
         let mut books = Accountant::new();
         books.merge(log.view(), &v);
         books.watch(2);
@@ -661,10 +661,10 @@ mod outline_tests {
     fn the_outline_round_trips() {
         let mut log = OpLog::<char>::new();
         let a = log.agent("a");
-        let v = log.add_insert(a, &[], 0, "abcdef".chars());
-        let v = log.add_mark(a, &v, 1, 2);
-        let v = log.add_mark(a, &v, 4, 1);
-        let v = log.add_delete(a, &v, 4..5);
+        let v = log.add_insert(None, a, &[], 0, "abcdef".chars());
+        let v = log.add_mark(None, a, &v, 1, 2);
+        let v = log.add_mark(None, a, &v, 4, 1);
+        let v = log.add_delete(None, a, &v, 4..5);
         let mut books = Accountant::new();
         books.merge(log.view(), &v);
         let mut bytes = Vec::new();

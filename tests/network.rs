@@ -175,7 +175,7 @@ fn run(n: usize, acts: &[Act]) -> Result<(), String> {
                     .collect();
                 next += n as u32;
                 let v = peer.version();
-                peer.log.add_insert(agent, &v, pos, items.clone());
+                peer.log.add_insert(None, agent, &v, pos, items.clone());
                 peer.ids.insert(pos, peer.log.len() - n, n);
                 peer.doc.splice(pos..pos, items);
                 vec![p]
@@ -187,7 +187,7 @@ fn run(n: usize, acts: &[Act]) -> Result<(), String> {
                 if !range.is_empty() {
                     let agent = peer.log.agent(&peer.name.clone());
                     let v = peer.version();
-                    peer.log.add_delete(agent, &v, range.clone());
+                    peer.log.add_delete(None, agent, &v, range.clone());
                     peer.ids
                         .delete(range.start, peer.log.len() - range.len(), range.len());
                     peer.doc.drain(range);
@@ -217,7 +217,7 @@ fn run(n: usize, acts: &[Act]) -> Result<(), String> {
                     let sources: Vec<Lv> = range.clone().map(|k| peer.ids.item(k)).collect();
                     let pos = frac(peer.doc.len(), at);
                     let v = peer.version();
-                    peer.log.add_paste(agent, &v, pos, &sources);
+                    peer.log.add_paste(None, agent, &v, pos, &sources);
                     let n = range.len();
                     peer.ids.insert(pos, peer.log.len() - n, n);
                     let items: Vec<char> = peer.doc[range].to_vec();
@@ -408,7 +408,7 @@ proptest! {
                 let agent = log.agent(names[p]);
                 let v = log.union(&versions[p], &[]);
                 let len = log.view().checkout(&v).len();
-                versions[p] = log.add_insert(agent, &v, frac(len, at), (0..n).map(|_| 'x'));
+                versions[p] = log.add_insert(None, agent, &v, frac(len, at), (0..n).map(|_| 'x'));
             }
         }
         // Another replica's summary: a prefix of each agent's events.

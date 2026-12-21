@@ -509,7 +509,7 @@ impl Accountant {
         let mut revived_marks = Vec::new();
         for (item, level) in self.old_levels(log.view(), &events, &marks) {
             match self.identities().positions(&[item].into()).first() {
-                Some(&(_, pos)) => v = log.add_mark(agent, &v, pos, level),
+                Some(&(_, pos)) => v = log.add_mark(None, agent, &v, pos, level),
                 None => revived_marks.push((item, level)),
             }
         }
@@ -528,7 +528,7 @@ impl Accountant {
                 first -= 1;
             }
             at.pop();
-            v = log.add_delete(agent, &v, first..last + 1);
+            v = log.add_delete(None, agent, &v, first..last + 1);
         }
         // Deletes and moves undone, by identity: one kind-2 run.
         if !to_undo.is_empty() {
@@ -539,7 +539,7 @@ impl Accountant {
             let at: HashMap<Lv, usize> = self.shown_after(log.view(), &v, &items).into_iter().collect();
             for (item, level) in revived_marks {
                 if let Some(&pos) = at.get(&item) {
-                    v = log.add_mark(agent, &v, pos, level);
+                    v = log.add_mark(None, agent, &v, pos, level);
                 }
             }
         }

@@ -33,9 +33,9 @@ fn lineage(log: &OpLog<char>) -> Vec<((String, u64), (String, u64))> {
 fn a_paste_right_after_what_it_copies_round_trips() {
     let mut log = OpLog::new();
     let a = log.agent("a");
-    let v = log.add_insert(a, &[], 0, ['x']);
-    let v = log.add_paste(a, &v, 1, &[0]);
-    let v = log.add_paste(a, &v, 1, &[0, 1]);
+    let v = log.add_insert(None, a, &[], 0, ['x']);
+    let v = log.add_paste(None, a, &v, 1, &[0]);
+    let v = log.add_paste(None, a, &v, 1, &[0, 1]);
     assert_eq!(text(&log), "xxxx");
     let _ = v;
     let other = round_trip(&log);
@@ -51,9 +51,9 @@ fn a_paste_right_after_what_it_copies_round_trips() {
 fn a_paste_of_the_paste_just_before_it_in_one_run_round_trips() {
     let mut log = OpLog::new();
     let a = log.agent("a");
-    let v = log.add_insert(a, &[], 0, ['x']);
-    let v = log.add_paste(a, &v, 1, &[0]);
-    log.add_paste(a, &v, 2, &[0, 1]);
+    let v = log.add_insert(None, a, &[], 0, ['x']);
+    let v = log.add_paste(None, a, &v, 1, &[0]);
+    log.add_paste(None, a, &v, 2, &[0, 1]);
     assert_eq!(log.runs(), 1, "typing and both pastes are one run");
     let other = round_trip(&log);
     assert_eq!(text(&other), "xxxx");
@@ -66,8 +66,8 @@ fn a_paste_of_the_paste_just_before_it_in_one_run_round_trips() {
 fn a_paste_is_inserts_that_remember_their_sources() {
     let mut log = OpLog::new();
     let a = log.agent("a");
-    let v = log.add_insert(a, &[], 0, "hello ".chars());
-    let v = log.add_paste(a, &v, 6, &[0, 1, 2, 3, 4]);
+    let v = log.add_insert(None, a, &[], 0, "hello ".chars());
+    let v = log.add_paste(None, a, &v, 6, &[0, 1, 2, 3, 4]);
     assert_eq!(text(&log), "hello hello");
     assert_eq!(v, [10]);
     assert_eq!((0..6).map(|lv| log.view().source(lv)).collect::<Vec<_>>(), [None; 6]);
@@ -82,9 +82,9 @@ fn a_paste_is_inserts_that_remember_their_sources() {
 fn a_chunk_carries_a_paste_by_its_source() {
     let mut log = OpLog::new();
     let a = log.agent("a");
-    let v = log.add_insert(a, &[], 0, "a long sentence ".chars());
+    let v = log.add_insert(None, a, &[], 0, "a long sentence ".chars());
     let sources: Vec<Lv> = (0..16).collect();
-    log.add_paste(a, &v, 16, &sources);
+    log.add_paste(None, a, &v, 16, &sources);
     let mut chunk = Vec::new();
     log.view().encode_chunk(0..log.len(), &mut chunk);
     let once = chunk.windows(15).filter(|w| *w == b"a long sentence").count();
@@ -101,10 +101,10 @@ fn a_paste_of_two_writers_text_round_trips() {
     let mut log = OpLog::new();
     let a = log.agent("a");
     let b = log.agent("b");
-    let v = log.add_insert(a, &[], 0, "abc".chars());
-    let v = log.add_insert(b, &v, 3, "XYZ".chars());
+    let v = log.add_insert(None, a, &[], 0, "abc".chars());
+    let v = log.add_insert(None, b, &v, 3, "XYZ".chars());
     // "cXa": a's third, b's first, a's first.
-    let v = log.add_paste(a, &v, 6, &[2, 3, 0]);
+    let v = log.add_paste(None, a, &v, 6, &[2, 3, 0]);
     assert_eq!(text(&log), "abcXYZcXa");
     let other = round_trip(&log);
     assert_eq!(text(&other), "abcXYZcXa");
@@ -118,9 +118,9 @@ fn a_paste_of_two_writers_text_round_trips() {
 fn a_paste_of_deleted_text_round_trips() {
     let mut log = OpLog::new();
     let a = log.agent("a");
-    let v = log.add_insert(a, &[], 0, "gone".chars());
-    let v = log.add_delete(a, &v, 0..4);
-    log.add_paste(a, &v, 0, &[0, 1, 2, 3]);
+    let v = log.add_insert(None, a, &[], 0, "gone".chars());
+    let v = log.add_delete(None, a, &v, 0..4);
+    log.add_paste(None, a, &v, 0, &[0, 1, 2, 3]);
     assert_eq!(text(&log), "gone");
     let other = round_trip(&log);
     assert_eq!(text(&other), "gone");
@@ -136,9 +136,9 @@ fn a_paste_of_what_an_earlier_chunk_brought_round_trips() {
     let mut log = OpLog::new();
     let a = log.agent("a");
     let b = log.agent("b");
-    let v = log.add_insert(a, &[], 0, "abc".chars());
+    let v = log.add_insert(None, a, &[], 0, "abc".chars());
     let typed = log.len();
-    log.add_paste(b, &v, 0, &[1, 2]);
+    log.add_paste(None, b, &v, 0, &[1, 2]);
     let (mut first, mut second) = (Vec::new(), Vec::new());
     log.view().encode_chunk(0..typed, &mut first);
     log.view().encode_chunk(typed..log.len(), &mut second);
@@ -157,9 +157,9 @@ fn typing_in_the_source_meanwhile_stays_out_of_the_copy() {
     let mut log = OpLog::new();
     let a = log.agent("a");
     let b = log.agent("b");
-    let v = log.add_insert(a, &[], 0, "ab".chars());
-    let typed = log.add_insert(a, &v, 1, ['-']);
-    let pasted = log.add_paste(b, &v, 2, &[0, 1]);
+    let v = log.add_insert(None, a, &[], 0, "ab".chars());
+    let typed = log.add_insert(None, a, &v, 1, ['-']);
+    let pasted = log.add_paste(None, b, &v, 2, &[0, 1]);
     let both = log.union(&typed, &pasted);
     assert_eq!(
         copies::checkout(log.view(), &both).into_iter().collect::<String>(),

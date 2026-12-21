@@ -339,7 +339,7 @@ fn decoding_refuses_a_map_write_to_a_list_and_a_copy_from_elsewhere() {
     // A list copying the root text's insert.
     let mut log = OpLog::<char>::new();
     let a = log.agent("a");
-    let t = log.add_insert(a, &[], 0, "x".chars());
+    let t = log.add_insert(None, a, &[], 0, "x".chars());
     let v = log.add_set(None, a, &t, "l", Value::New(ContainerKind::List));
     let w = log.add_list_insert(v[0], a, &v, 0, vec![Value::Int(1)]);
     log.add_list_paste(v[0], a, &w, 1, &[w[0]]);

@@ -63,7 +63,7 @@ fn run(acts: &[Act]) -> Result<(), String> {
                 }
                 let len = ours.view().checkout(&versions[*a]).len();
                 let pos = frac(len, *at);
-                let v = ours.add_insert(agents[*a], &versions[*a], pos, t.chars());
+                let v = ours.add_insert(None, agents[*a], &versions[*a], pos, t.chars());
                 docs[*a].splice(pos..pos, t.chars());
                 let d = theirs.add_insert_at(dagents[*a], &versions[*a], pos, t);
                 if v != [d] {
@@ -78,7 +78,7 @@ fn run(acts: &[Act]) -> Result<(), String> {
                 if range.is_empty() {
                     continue;
                 }
-                let v = ours.add_delete(agents[*a], &versions[*a], range.clone());
+                let v = ours.add_delete(None, agents[*a], &versions[*a], range.clone());
                 docs[*a].drain(range.clone());
                 let d = theirs.add_delete_at(dagents[*a], &versions[*a], range);
                 if v != [d] {

@@ -659,8 +659,8 @@ impl<M: Measure> Text<M> {
         check_at(&inner.rope, at)?;
         let pos = inner.rope.offset_to_char(at);
         self.write(|t| {
-            let v = t.log.add_insert_in(
-                text.0,
+            let v = t.log.add_insert(
+                Some(text.0),
                 t.me,
                 t.books.version(),
                 pos,
@@ -682,7 +682,7 @@ impl<M: Measure> Text<M> {
         self.write(|t| {
             Ok((
                 (),
-                t.log.add_delete_in(text.0, t.me, t.books.version(), chars),
+                t.log.add_delete(Some(text.0), t.me, t.books.version(), chars),
             ))
         })
         .map(|(_, c)| c)

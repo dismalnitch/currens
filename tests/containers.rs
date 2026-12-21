@@ -43,19 +43,19 @@ impl Replica {
 
     fn type_root(&mut self, pos: usize, s: &str) {
         let v = self.v();
-        self.log.add_insert(self.me, &v, pos, s.chars());
+        self.log.add_insert(None, self.me, &v, pos, s.chars());
         self.catch_up();
     }
 
     fn type_in(&mut self, text: Lv, pos: usize, s: &str) {
         let v = self.v();
-        self.log.add_insert_in(text, self.me, &v, pos, s.chars());
+        self.log.add_insert(Some(text), self.me, &v, pos, s.chars());
         self.catch_up();
     }
 
     fn delete_in(&mut self, text: Lv, range: std::ops::Range<usize>) {
         let v = self.v();
-        self.log.add_delete_in(text, self.me, &v, range);
+        self.log.add_delete(Some(text), self.me, &v, range);
         self.catch_up();
     }
 
@@ -366,7 +366,7 @@ fn noted() -> (OpLog<char>, Vec<u8>) {
     let mut log = OpLog::new();
     let a = log.agent("a");
     let v = log.add_set(None, a, &[], "n", Value::New(ContainerKind::Text));
-    log.add_insert_in(v[0], a, &v, 0, "x".chars());
+    log.add_insert(Some(v[0]), a, &v, 0, "x".chars());
     let bytes = chunk(&log, 0);
     (log, bytes)
 }

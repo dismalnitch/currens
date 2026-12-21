@@ -9,7 +9,7 @@ fn named() -> (OpLog<char>, Vec<u8>) {
     assert!(log.set_user(a, "ana"));
     log.begin_group(a);
     log.name_step(a, Action::new("title.add").text("Add title"));
-    log.add_insert(a, &[], 0, "xy".chars());
+    log.add_insert(None, a, &[], 0, "xy".chars());
     log.end_group(a);
     let mut bytes = Vec::new();
     log.view().encode_chunk(0..log.len(), &mut bytes);

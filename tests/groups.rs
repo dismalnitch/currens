@@ -41,18 +41,18 @@ impl Writer {
     /// Types `text` at `pos`, a character an event, as the editor would.
     fn type_at(&mut self, log: &mut OpLog<char>, pos: usize, text: &str) {
         for (k, c) in text.chars().enumerate() {
-            let v = log.add_insert(self.me, self.books.version(), pos + k, [c]);
+            let v = log.add_insert(None, self.me, self.books.version(), pos + k, [c]);
             self.merge(log, &v);
         }
     }
 
     fn delete(&mut self, log: &mut OpLog<char>, range: std::ops::Range<usize>) {
-        let v = log.add_delete(self.me, self.books.version(), range);
+        let v = log.add_delete(None, self.me, self.books.version(), range);
         self.merge(log, &v);
     }
 
     fn move_range(&mut self, log: &mut OpLog<char>, range: std::ops::Range<usize>, to: usize) {
-        let v = log.add_move(self.me, self.books.version(), range, to);
+        let v = log.add_move(None, self.me, self.books.version(), range, to);
         self.merge(log, &v);
     }
 
@@ -117,7 +117,7 @@ fn a_paste_over_a_selection_is_one_step() {
     // Select "big", paste "small": a delete and an insert, one step.
     log.begin_group(w.me);
     w.delete(&mut log, 4..7);
-    let v = log.add_insert(w.me, w.books.version(), 4, "small".chars());
+    let v = log.add_insert(None, w.me, w.books.version(), 4, "small".chars());
     w.merge(&log, &v);
     log.end_group(w.me);
     assert_eq!(w.text(), "the small dog");
@@ -205,11 +205,11 @@ fn a_mark_goes_back_to_its_old_level() {
     let mut w = Writer::new(&mut log, "w");
     log.begin_group(w.me);
     w.type_at(&mut log, 0, "Title");
-    let v = log.add_mark(w.me, w.books.version(), 0, 1);
+    let v = log.add_mark(None, w.me, w.books.version(), 0, 1);
     w.merge(&log, &v);
     log.end_group(w.me);
     log.begin_group(w.me);
-    let v = log.add_mark(w.me, w.books.version(), 0, 2);
+    let v = log.add_mark(None, w.me, w.books.version(), 0, 2);
     w.merge(&log, &v);
     log.end_group(w.me);
     assert_eq!(w.books.level(0), 2);
@@ -292,7 +292,7 @@ fn step_ends_round_trip_in_chunks() {
     // A chunk with no step ends is as before: nothing after the runs.
     let mut plain = OpLog::<char>::new();
     let p = plain.agent("p");
-    plain.add_insert(p, &[], 0, "x".chars());
+    plain.add_insert(None, p, &[], 0, "x".chars());
     let mut bytes = Vec::new();
     plain.view().encode_chunk(0..1, &mut bytes);
     assert_eq!(bytes, [0, 1, 1, b'p', 1, 0, 0, 0, 0, 0, 1, 1, b'x']);
@@ -411,7 +411,7 @@ proptest! {
                                 }
                             }
                             Edit::Mark(p, l) if len > 0 => {
-                                let v = log.add_mark(me, ws[w].books.version(), p.index(len), l);
+                                let v = log.add_mark(None, me, ws[w].books.version(), p.index(len), l);
                                 ws[w].merge(&log, &v);
                             }
                             _ => {}
@@ -536,7 +536,7 @@ fn steps_bigger_than_the_books_remember_undo_and_redo() {
         log.begin_group(w.me);
         let sources: Vec<Lv> = (0..5).map(|k| w.books.identities().item(4 + k)).collect();
         w.delete(log, 4..9);
-        let v = log.add_paste(w.me, w.books.version(), 0, &sources);
+        let v = log.add_paste(None, w.me, w.books.version(), 0, &sources);
         w.merge(log, &v);
         log.end_group(w.me);
         assert_eq!(w.text(), "four one five");

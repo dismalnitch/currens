@@ -9,7 +9,7 @@ use currens::{Accountant, Change, Lv, OpLog};
 
 fn typed(log: &mut OpLog<char>, who: &str, text: &str) -> Vec<Lv> {
     let a = log.agent(who);
-    log.add_insert(a, &[], 0, text.chars())
+    log.add_insert(None, a, &[], 0, text.chars())
 }
 
 fn text_at(log: &OpLog<char>, v: &[Lv]) -> String {
@@ -41,7 +41,7 @@ fn an_undo_restores_the_document_exactly() {
     let mut log = OpLog::new();
     let v = typed(&mut log, "a", "abcdef");
     let a = log.agent("a");
-    let moved = log.add_move(a, &v, 1..3, 5);
+    let moved = log.add_move(None, a, &v, 1..3, 5);
     assert_eq!(text_at(&log, &moved), "adebcf");
     let undone = log.add_undo(a, &moved, [moved[0]]);
     assert_eq!(text_at(&log, &undone), "abcdef");
@@ -64,7 +64,7 @@ fn a_redo_brings_back_the_same_copies() {
     let mut log = OpLog::new();
     let v = typed(&mut log, "a", "abcdef");
     let a = log.agent("a");
-    let moved = log.add_move(a, &v, 1..3, 5);
+    let moved = log.add_move(None, a, &v, 1..3, 5);
     let undone = log.add_undo(a, &moved, [moved[0]]);
     let redone = log.add_undo(a, &undone, [undone[0]]);
     assert_eq!(text_at(&log, &redone), "adebcf");
@@ -91,8 +91,8 @@ fn typing_inside_the_block_concurrently_survives_the_undo() {
     let base = typed(&mut log, "a", "abcdef");
     let (u1, u2) = (log.agent("u1"), log.agent("u2"));
     // U1 moves "bc" to the end; U2, not seeing it, types between b and c.
-    let moved = log.add_move(u1, &base, 1..3, 6);
-    let typed_in = log.add_insert(u2, &base, 2, ['X']);
+    let moved = log.add_move(None, u1, &base, 1..3, 6);
+    let typed_in = log.add_insert(None, u2, &base, 2, ['X']);
     let both = log.union(&moved, &typed_in);
     assert_eq!(text_at(&log, &both), "adefbXc");
     // Undone: the X goes back with b and c.
@@ -111,9 +111,9 @@ fn typing_among_the_copies_goes_back_with_the_originals() {
     let mut log = OpLog::new();
     let base = typed(&mut log, "a", "abcdef");
     let (u1, u2) = (log.agent("u1"), log.agent("u2"));
-    let moved = log.add_move(u1, &base, 1..3, 6);
+    let moved = log.add_move(None, u1, &base, 1..3, 6);
     // U2 sees the move, and types between the copies of b and c.
-    let typed_in = log.add_insert(u2, &moved, 5, ['X']);
+    let typed_in = log.add_insert(None, u2, &moved, 5, ['X']);
     assert_eq!(text_at(&log, &typed_in), "adefbXc");
     // U1 undoes the move without seeing it: the X goes back too.
     let undone = log.add_undo(u1, &moved, [moved[0]]);
@@ -132,8 +132,8 @@ fn undoing_a_move_that_lost_changes_nothing() {
     let base = typed(&mut log, "a", "abcdef");
     let (u1, u2) = (log.agent("u1"), log.agent("u2"));
     // The same block moved twice at once: U2's, later, wins.
-    let first = log.add_move(u1, &base, 1..3, 0);
-    let second = log.add_move(u2, &base, 1..3, 6);
+    let first = log.add_move(None, u1, &base, 1..3, 0);
+    let second = log.add_move(None, u2, &base, 1..3, 6);
     let both = log.union(&first, &second);
     let before = text_at(&log, &both);
     assert_eq!(before, "adefbc");
@@ -148,9 +148,9 @@ fn a_section_survives_the_round_trip() {
     let mut log = OpLog::new();
     let v = typed(&mut log, "a", "One.Two.Three.");
     let a = log.agent("a");
-    let v = log.add_mark(a, &v, 0, 1);
-    let v = log.add_mark(a, &v, 4, 1);
-    let v = log.add_mark(a, &v, 8, 1);
+    let v = log.add_mark(None, a, &v, 0, 1);
+    let v = log.add_mark(None, a, &v, 4, 1);
+    let v = log.add_mark(None, a, &v, 8, 1);
     let mut books = Accountant::new();
     let mut doc: Vec<char> = Vec::new();
     for c in books.merge(&log, &v) {
@@ -158,7 +158,7 @@ fn a_section_survives_the_round_trip() {
     }
     let two = books.sections()[1].item;
     let range = books.section_range(two).unwrap();
-    let moved = log.add_move(a, &v, range, 14);
+    let moved = log.add_move(None, a, &v, range, 14);
     for c in books.merge(&log, &moved) {
         c.apply(&mut doc);
     }
@@ -178,9 +178,9 @@ fn undo_and_redo_round_trip_in_a_chunk() {
     let mut log = OpLog::new();
     let v = typed(&mut log, "a", "abcdef");
     let a = log.agent("a");
-    let v = log.add_move(a, &v, 1..3, 5);
+    let v = log.add_move(None, a, &v, 1..3, 5);
     let m = v[0];
-    let v = log.add_delete(a, &v, 0..1);
+    let v = log.add_delete(None, a, &v, 0..1);
     let d = v[0];
     // One undo of both, then a redo of the move.
     let v = log.add_undo(a, &v, [d, m]);
@@ -225,11 +225,11 @@ fn an_undo_of_an_insert_is_refused() {
 fn typing_at_the_edge_of_an_undone_move_stays() {
     let mut log = OpLog::new();
     let a = log.agent("a");
-    let v = log.add_insert(a, &[], 0, ['a']);
-    let v = log.add_insert(a, &v, 0, ['b']);
-    let v = log.add_insert(a, &v, 0, ['c']);
-    let moved = log.add_move(a, &v, 0..1, 2);
-    let typed = log.add_insert(a, &moved, 1, ['x']);
+    let v = log.add_insert(None, a, &[], 0, ['a']);
+    let v = log.add_insert(None, a, &v, 0, ['b']);
+    let v = log.add_insert(None, a, &v, 0, ['c']);
+    let moved = log.add_move(None, a, &v, 0..1, 2);
+    let typed = log.add_insert(None, a, &moved, 1, ['x']);
     assert_eq!(text_at(&log, &typed), "bxca");
     let undone = log.add_undo(a, &typed, [moved[0]]);
     assert_eq!(text_at(&log, &undone), "cbxa");
@@ -245,13 +245,13 @@ fn typing_at_the_edge_of_an_undone_move_stays() {
 fn a_move_made_again_after_an_undo() {
     let mut log = OpLog::new();
     let a = log.agent("a");
-    let v = log.add_insert(a, &[], 0, ['a']);
-    let v = log.add_insert(a, &v, 0, ['b']);
-    let v = log.add_insert(a, &v, 0, ['c']);
-    let moved = log.add_move(a, &v, 1..2, 0);
+    let v = log.add_insert(None, a, &[], 0, ['a']);
+    let v = log.add_insert(None, a, &v, 0, ['b']);
+    let v = log.add_insert(None, a, &v, 0, ['c']);
+    let moved = log.add_move(None, a, &v, 1..2, 0);
     let undone = log.add_undo(a, &moved, [moved[0]]);
-    let again = log.add_move(a, &undone, 1..2, 0);
-    let typed = log.add_insert(a, &again, 0, ['x']);
+    let again = log.add_move(None, a, &undone, 1..2, 0);
+    let typed = log.add_insert(None, a, &again, 0, ['x']);
     assert_eq!(text_at(&log, &typed), "xbca");
     let (text, ids, _) = replica(&log, &[&v, &moved, &undone, &again, &typed]);
     assert_eq!(text, "xbca");

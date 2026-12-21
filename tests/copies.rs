@@ -83,10 +83,10 @@ fn history(actions: &[Action], writers: usize) -> (OpLog<char>, Vec<Vec<Lv>>) {
                 let len = copies::checkout(&log, &v).len();
                 let agent = agents[w];
                 versions[w] = match edit {
-                    Edit::Insert(p, c) => log.add_insert(agent, &v, p.index(len + 1), [c]),
+                    Edit::Insert(p, c) => log.add_insert(None, agent, &v, p.index(len + 1), [c]),
                     Edit::Delete(p) if len > 0 => {
                         let pos = p.index(len);
-                        log.add_delete(agent, &v, pos..pos + 1)
+                        log.add_delete(None, agent, &v, pos..pos + 1)
                     }
                     Edit::Move(a, b, t) if len > 0 => {
                         let (a, b) = (a.index(len), b.index(len));
@@ -95,7 +95,7 @@ fn history(actions: &[Action], writers: usize) -> (OpLog<char>, Vec<Vec<Lv>>) {
                         if to > a && to < b {
                             continue;
                         }
-                        log.add_move(agent, &v, a..b, to)
+                        log.add_move(None, agent, &v, a..b, to)
                     }
                     Edit::Undo(k) => {
                         let deletes: Vec<Lv> = (0..log.len())
@@ -121,11 +121,11 @@ fn history(actions: &[Action], writers: usize) -> (OpLog<char>, Vec<Vec<Lv>>) {
                         }
                         log.add_undo(agent, &v, [undoable[k.index(undoable.len())]])
                     }
-                    Edit::Mark(p, level) if len > 0 => log.add_mark(agent, &v, p.index(len), level),
+                    Edit::Mark(p, level) if len > 0 => log.add_mark(None, agent, &v, p.index(len), level),
                     Edit::Paste(a, b, t) if len > 0 => {
                         let (a, b) = (a.index(len), b.index(len));
                         let sources = copies::identities(&log, &v)[a.min(b)..a.max(b) + 1].to_vec();
-                        log.add_paste(agent, &v, t.index(len + 1), &sources)
+                        log.add_paste(None, agent, &v, t.index(len + 1), &sources)
                     }
                     _ => continue,
                 };
@@ -196,12 +196,12 @@ proptest! {
             match edit {
                 Edit::Insert(p, c) => {
                     let at = p.index(len + 1);
-                    v = log.add_insert(me, &v, at, [c]);
+                    v = log.add_insert(None, me, &v, at, [c]);
                     doc.insert(at, c);
                 }
                 Edit::Delete(p) if len > 0 => {
                     let at = p.index(len);
-                    v = log.add_delete(me, &v, at..at + 1);
+                    v = log.add_delete(None, me, &v, at..at + 1);
                     deletes.push((v[0], doc.remove(at), at));
                 }
                 Edit::Move(a, b, t) if len > 0 => {
@@ -211,7 +211,7 @@ proptest! {
                     if to > a && to < b {
                         continue;
                     }
-                    v = log.add_move(me, &v, a..b, to);
+                    v = log.add_move(None, me, &v, a..b, to);
                     if to < a || to > b {
                         let taken: Vec<char> = doc.drain(a..b).collect();
                         let to = if to > b { to - (b - a) } else { to };
@@ -223,7 +223,7 @@ proptest! {
                     let range = a.min(b)..a.max(b) + 1;
                     let sources = copies::identities(&log, &v)[range.clone()].to_vec();
                     let at = t.index(len + 1);
-                    v = log.add_paste(me, &v, at, &sources);
+                    v = log.add_paste(None, me, &v, at, &sources);
                     let items: Vec<char> = doc[range].to_vec();
                     doc.splice(at..at, items);
                 }
@@ -417,7 +417,7 @@ fn text_at(log: &OpLog<char>, v: &[Lv]) -> String {
 
 fn typed(log: &mut OpLog<char>, who: &str, text: &str) -> Vec<Lv> {
     let me = log.agent(who);
-    log.add_insert(me, &[], 0, text.chars())
+    log.add_insert(None, me, &[], 0, text.chars())
 }
 
 #[test]
@@ -425,7 +425,7 @@ fn a_move_is_cut_and_paste() {
     let mut log = OpLog::new();
     let v = typed(&mut log, "a", "abcdef");
     let a = log.agent("a");
-    let v = log.add_move(a, &v, 1..3, 5);
+    let v = log.add_move(None, a, &v, 1..3, 5);
     assert_eq!(text_at(&log, &v), "adebcf");
 }
 
@@ -435,10 +435,10 @@ fn a_range_cutting_into_a_moved_block_moves() {
     let mut log = OpLog::new();
     let base = typed(&mut log, "a", "AA.BB.CC.");
     let a = log.agent("a");
-    let v = log.add_move(a, &base, 3..6, 0);
+    let v = log.add_move(None, a, &base, 3..6, 0);
     assert_eq!(text_at(&log, &v), "BB.AA.CC.");
     // "B.A": half in the moved block, half out.
-    let w = log.add_move(a, &v, 1..4, 9);
+    let w = log.add_move(None, a, &v, 1..4, 9);
     assert_eq!(text_at(&log, &w), "BA.CC.B.A");
     assert!(copies::losses(&log, &w).is_empty());
 }
@@ -448,8 +448,8 @@ fn concurrent_typing_follows_the_move() {
     let mut log = OpLog::new();
     let base = typed(&mut log, "a", "AAA.BBB.");
     let (a, b) = (log.agent("a"), log.agent("b"));
-    let moved = log.add_move(a, &base, 4..8, 0);
-    let typing = log.add_insert(b, &base, 5, "xy".chars());
+    let moved = log.add_move(None, a, &base, 4..8, 0);
+    let typing = log.add_insert(None, b, &base, 5, "xy".chars());
     assert_eq!(text_at(&log, &log.union(&moved, &typing)), "BxyBB.AAA.");
 }
 
@@ -458,8 +458,8 @@ fn typing_at_the_edge_stays() {
     let mut log = OpLog::new();
     let base = typed(&mut log, "a", "AAA.BBB.CCC.");
     let (a, b) = (log.agent("a"), log.agent("b"));
-    let moved = log.add_move(a, &base, 4..8, 0);
-    let typing = log.add_insert(b, &base, 8, "x".chars());
+    let moved = log.add_move(None, a, &base, 4..8, 0);
+    let typing = log.add_insert(None, b, &base, 8, "x".chars());
     assert_eq!(text_at(&log, &log.union(&moved, &typing)), "BBB.AAA.xCCC.");
 }
 
@@ -470,8 +470,8 @@ fn the_same_block_moved_twice_reports_the_loser() {
     let mut log = OpLog::new();
     let base = typed(&mut log, "a", "AA.BB.CC.");
     let (a, b) = (log.agent("a"), log.agent("b"));
-    let to_front = log.add_move(a, &base, 3..6, 0);
-    let to_end = log.add_move(b, &base, 3..6, 9);
+    let to_front = log.add_move(None, a, &base, 3..6, 0);
+    let to_end = log.add_move(None, b, &base, 3..6, 9);
     let both = log.union(&to_front, &to_end);
     assert_eq!(text_at(&log, &both), "AA.CC.BB.");
     assert_eq!(
@@ -491,10 +491,10 @@ fn typing_in_a_losing_move_follows_the_winner() {
     let mut log = OpLog::new();
     let base = typed(&mut log, "a", "AA.BB.CC.");
     let (a, b) = (log.agent("a"), log.agent("b"));
-    let to_front = log.add_move(a, &base, 3..6, 0);
-    let typing = log.add_insert(a, &to_front, 1, ['x']);
+    let to_front = log.add_move(None, a, &base, 3..6, 0);
+    let typing = log.add_insert(None, a, &to_front, 1, ['x']);
     assert_eq!(text_at(&log, &typing), "BxB.AA.CC.");
-    let to_end = log.add_move(b, &base, 3..6, 9);
+    let to_end = log.add_move(None, b, &base, 3..6, 9);
     assert_eq!(text_at(&log, &log.union(&typing, &to_end)), "AA.CC.BxB.");
 }
 
@@ -503,8 +503,8 @@ fn a_moved_block_moves_again() {
     let mut log = OpLog::new();
     let base = typed(&mut log, "a", "AA.BB.CC.");
     let (a, b) = (log.agent("a"), log.agent("b"));
-    let first = log.add_move(a, &base, 3..6, 0);
-    let second = log.add_move(b, &first, 0..3, 9);
+    let first = log.add_move(None, a, &base, 3..6, 0);
+    let second = log.add_move(None, b, &first, 0..3, 9);
     assert_eq!(text_at(&log, &second), "AA.CC.BB.");
 }
 
@@ -513,8 +513,8 @@ fn moves_into_each_other_drop_the_later() {
     let mut log = OpLog::new();
     let base = typed(&mut log, "a", "AAAA.BBBB.");
     let (a, b) = (log.agent("a"), log.agent("b"));
-    let a_into_b = log.add_move(a, &base, 0..5, 7);
-    let b_into_a = log.add_move(b, &base, 5..10, 2);
+    let a_into_b = log.add_move(None, a, &base, 0..5, 7);
+    let b_into_a = log.add_move(None, b, &base, 5..10, 2);
     let both = log.union(&a_into_b, &b_into_a);
     assert_eq!(text_at(&log, &both), "BBAAAA.BB.");
     let lost = copies::losses(&log, &both);
@@ -530,8 +530,8 @@ fn crossing_moves_drop_the_later() {
     let mut log = OpLog::new();
     let base = typed(&mut log, "a", "AAA.BBB.CCC.DDD.");
     let (a, b) = (log.agent("a"), log.agent("b"));
-    let first = log.add_move(a, &base, 0..12, 16);
-    let last = log.add_move(b, &base, 8..16, 0);
+    let first = log.add_move(None, a, &base, 0..12, 16);
+    let last = log.add_move(None, b, &base, 8..16, 0);
     let both = log.union(&first, &last);
     assert_eq!(text_at(&log, &both), "DDD.AAA.BBB.CCC.");
     assert_eq!(
@@ -549,8 +549,8 @@ fn a_part_moved_out_of_the_middle() {
     let mut log = OpLog::new();
     let base = typed(&mut log, "u", "ABCDEFGH");
     let (u1, u2) = (log.agent("u1"), log.agent("u2"));
-    let whole = log.add_move(u1, &base, 0..6, 8);
-    let part = log.add_move(u2, &base, 2..4, 0);
+    let whole = log.add_move(None, u1, &base, 0..6, 8);
+    let part = log.add_move(None, u2, &base, 2..4, 0);
     assert_eq!(text_at(&log, &log.union(&whole, &part)), "CDGHABEF");
 }
 
@@ -559,8 +559,8 @@ fn something_moved_into_the_middle() {
     let mut log = OpLog::new();
     let base = typed(&mut log, "u", "ABCDEFGH");
     let (u1, u2) = (log.agent("u1"), log.agent("u2"));
-    let block = log.add_move(u1, &base, 0..4, 8);
-    let into = log.add_move(u2, &base, 6..8, 2);
+    let block = log.add_move(None, u1, &base, 0..4, 8);
+    let into = log.add_move(None, u2, &base, 6..8, 2);
     assert_eq!(text_at(&log, &log.union(&block, &into)), "EFABGHCD");
 }
 
@@ -570,8 +570,8 @@ fn an_undo_in_the_middle() {
     let mut log = OpLog::new();
     let base = typed(&mut log, "u", "ABCDEFGH");
     let (u1, u2) = (log.agent("u1"), log.agent("u2"));
-    let deleted = log.add_delete(u2, &base, 2..3);
-    let moved = log.add_move(u1, &deleted, 0..5, 7);
+    let deleted = log.add_delete(None, u2, &base, 2..3);
+    let moved = log.add_move(None, u1, &deleted, 0..5, 7);
     assert_eq!(text_at(&log, &moved), "GHABDEF");
     let undone = log.add_undelete(u2, &deleted, [deleted[0]]);
     assert_eq!(text_at(&log, &log.union(&moved, &undone)), "GHABCDEF");
@@ -584,8 +584,8 @@ fn a_delete_beats_a_move() {
     let mut log = OpLog::new();
     let base = typed(&mut log, "u", "ABCDEF");
     let (u1, u2) = (log.agent("u1"), log.agent("u2"));
-    let moved = log.add_move(u1, &base, 0..2, 6);
-    let deleted = log.add_delete(u2, &base, 0..2);
+    let moved = log.add_move(None, u1, &base, 0..2, 6);
+    let deleted = log.add_delete(None, u2, &base, 0..2);
     let both = log.union(&moved, &deleted);
     assert_eq!(text_at(&log, &both), "CDEF");
     let lost = copies::losses(&log, &both);
@@ -601,8 +601,8 @@ fn a_mark_overruled_is_lost() {
     let mut log = OpLog::new();
     let base = typed(&mut log, "u", "ABC");
     let (u1, u2) = (log.agent("u1"), log.agent("u2"));
-    let one = log.add_mark(u1, &base, 1, 1);
-    let two = log.add_mark(u2, &base, 1, 2);
+    let one = log.add_mark(None, u1, &base, 1, 1);
+    let two = log.add_mark(None, u2, &base, 1, 2);
     let both = log.union(&one, &two);
     assert_eq!(copies::levels(&log, &both).get(&1), Some(&2));
     assert_eq!(
@@ -614,7 +614,7 @@ fn a_mark_overruled_is_lost() {
         }]
     );
     // Marks replaced by one that saw them aren't lost: they were changed.
-    let three = log.add_mark(u1, &both, 1, 3);
+    let three = log.add_mark(None, u1, &both, 1, 3);
     assert!(copies::losses(&log, &three).is_empty());
 }
 
@@ -625,7 +625,7 @@ fn an_inert_move_is_lost_to_nothing() {
     let mut log = OpLog::new();
     let base = typed(&mut log, "u", "ABC");
     let u = log.agent("u");
-    let v = log.add_move(u, &base, 0..2, 2);
+    let v = log.add_move(None, u, &base, 0..2, 2);
     assert_eq!(text_at(&log, &v), "ABC");
     assert_eq!(
         copies::losses(&log, &v),
@@ -643,15 +643,15 @@ fn an_inert_move_is_lost_to_nothing() {
 fn deep_moves_stay_flat() {
     let mut log = OpLog::new();
     let a = log.agent("a");
-    let mut v = log.add_insert(a, &[], 0, ['x']);
+    let mut v = log.add_insert(None, a, &[], 0, ['x']);
     let base = v.clone();
     for _ in 0..30 {
         let len = copies::checkout(&log, &v).len();
-        v = log.add_insert(a, &v, len, ['y']);
-        v = log.add_move(a, &v, 0..len, len + 1);
+        v = log.add_insert(None, a, &v, len, ['y']);
+        v = log.add_move(None, a, &v, 0..len, len + 1);
     }
     let b = log.agent("b");
-    let typed = log.add_insert(b, &base, 0, ['z']);
+    let typed = log.add_insert(None, b, &base, 0, ['z']);
     let both = log.union(&v, &typed);
     let got = copies::checkout(&log, &both);
     assert_eq!(got.len(), 32);
@@ -667,10 +667,10 @@ fn deep_moves_stay_flat() {
 fn an_edge_is_decided_by_what_its_author_saw() {
     let mut log: OpLog<char> = OpLog::new();
     let (a, b) = (log.agent("a"), log.agent("b"));
-    let base = log.add_insert(a, &[], 0, "ZQ".chars());
-    let mut v = log.add_insert(a, &base, 0, "xyz".chars());
-    v = log.add_move(a, &v, 0..4, 5);
-    let typed = log.add_insert(b, &base, 0, ['B']);
+    let base = log.add_insert(None, a, &[], 0, "ZQ".chars());
+    let mut v = log.add_insert(None, a, &base, 0, "xyz".chars());
+    v = log.add_move(None, a, &v, 0..4, 5);
+    let typed = log.add_insert(None, b, &base, 0, ['B']);
     assert_eq!(text_at(&log, &v), "QxyzZ");
     let both = log.union(&v, &typed);
     assert_eq!(text_at(&log, &both), "BQxyzZ");
@@ -746,20 +746,20 @@ fn portal_filter_coverage() {
 fn a_dropped_moves_typing_stays_between_its_neighbours() {
     let mut log: OpLog<char> = OpLog::new();
     let (a, b) = (log.agent("a"), log.agent("b"));
-    let e = log.add_insert(a, &[], 0, ['E']);
-    let f = log.add_insert(b, &[], 0, ['F']);
-    let v = log.add_insert(a, &e, 0, ['D']);
-    let v = log.add_delete(a, &v, 0..1);
-    let v = log.add_insert(a, &v, 0, ['B']);
-    let v = log.add_insert(a, &v, 0, ['A']);
+    let e = log.add_insert(None, a, &[], 0, ['E']);
+    let f = log.add_insert(None, b, &[], 0, ['F']);
+    let v = log.add_insert(None, a, &e, 0, ['D']);
+    let v = log.add_delete(None, a, &v, 0..1);
+    let v = log.add_insert(None, a, &v, 0, ['B']);
+    let v = log.add_insert(None, a, &v, 0, ['A']);
     let base = log.union(&f, &v);
     assert_eq!(text_at(&log, &base), "ABEF");
-    let nothing = log.add_move(b, &base, 0..1, 0);
-    let ef = log.add_move(b, &nothing, 2..4, 1);
+    let nothing = log.add_move(None, b, &base, 0..1, 0);
+    let ef = log.add_move(None, b, &nothing, 2..4, 1);
     assert_eq!(text_at(&log, &ef), "AEFB");
-    let x = log.add_insert(b, &ef, 2, ['X']);
+    let x = log.add_insert(None, b, &ef, 2, ['X']);
     assert_eq!(text_at(&log, &x), "AEXFB");
-    let ab = log.add_move(a, &base, 0..2, 3);
+    let ab = log.add_move(None, a, &base, 0..2, 3);
     assert_eq!(text_at(&log, &ab), "EABF");
     let all = log.union(&x, &ab);
     assert_eq!(text_at(&log, &all), "EABXF");
@@ -773,17 +773,17 @@ fn typing_among_copies_that_gave_way_stays_among_them() {
     let (a, b) = (log.agent("a"), log.agent("b"));
     let mut v = Vec::new();
     for c in "EDCBA".chars() {
-        v = log.add_insert(a, &v, 0, [c]);
+        v = log.add_insert(None, a, &v, 0, [c]);
     }
-    let f = log.add_insert(b, &[], 0, ['F']);
+    let f = log.add_insert(None, b, &[], 0, ['F']);
     let base = log.union(&v, &f);
     assert_eq!(text_at(&log, &base), "ABCDEF");
-    let first = log.add_move(b, &base, 1..4, 0);
+    let first = log.add_move(None, b, &base, 1..4, 0);
     assert_eq!(text_at(&log, &first), "BCDAEF");
-    let second = log.add_move(b, &first, 3..6, 1);
+    let second = log.add_move(None, b, &first, 3..6, 1);
     assert_eq!(text_at(&log, &second), "BAEFCD");
-    let x = log.add_insert(b, &second, 0, ['X']);
-    let inner = log.add_move(a, &base, 1..3, 5);
+    let x = log.add_insert(None, b, &second, 0, ['X']);
+    let inner = log.add_move(None, a, &base, 1..3, 5);
     assert_eq!(text_at(&log, &inner), "ADEBCF");
     let all = log.union(&x, &inner);
     assert_eq!(text_at(&log, &all), "XAEBCFD");
@@ -799,12 +799,12 @@ fn typing_among_copies_that_gave_way_stays_among_them() {
 fn a_copy_that_gave_way_moved_again_moves_nothing() {
     let mut log: OpLog<char> = OpLog::new();
     let (a, b) = (log.agent("a"), log.agent("b"));
-    let abc = log.add_insert(a, &[], 0, "ABC".chars());
-    let first = log.add_move(a, &abc, 1..3, 0);
+    let abc = log.add_insert(None, a, &[], 0, "ABC".chars());
+    let first = log.add_move(None, a, &abc, 1..3, 0);
     assert_eq!(text_at(&log, &first), "BCA");
-    let inner = log.add_move(b, &abc, 2..3, 0);
+    let inner = log.add_move(None, b, &abc, 2..3, 0);
     assert_eq!(text_at(&log, &inner), "CAB");
-    let again = log.add_move(a, &first, 1..2, 0);
+    let again = log.add_move(None, a, &first, 1..2, 0);
     assert_eq!(text_at(&log, &again), "CBA");
     let all = log.union(&again, &inner);
     // Both sent their text to the front: a's B sorts before b's C.
@@ -828,22 +828,22 @@ fn typing_beside_a_moved_tombstone_stays_left_of_it() {
     // 0..4: "3 2 1 0", each typed at the start.
     let mut v = Vec::new();
     for _ in 0..4 {
-        v = log.add_insert(a, &v, 0, ['x']);
+        v = log.add_insert(None, a, &v, 0, ['x']);
     }
     let base = v.clone();
     // 4: "3 2" to the end; 5, 6, 7: typing around it.
-    let v = log.add_move(a, &base, 0..2, 4);
-    let v = log.add_insert(a, &v, 0, ['x']);
-    let v = log.add_insert(a, &v, 5, ['x']);
-    let v7 = log.add_insert(a, &v, 0, ['x']);
+    let v = log.add_move(None, a, &base, 0..2, 4);
+    let v = log.add_insert(None, a, &v, 0, ['x']);
+    let v = log.add_insert(None, a, &v, 5, ['x']);
+    let v7 = log.add_insert(None, a, &v, 0, ['x']);
     // 8: typed between 3 and 2 without seeing the move: it goes with them.
-    let v8 = log.add_insert(b, &base, 1, ['x']);
+    let v8 = log.add_insert(None, b, &base, 1, ['x']);
     // 9: the copy of 2 deleted; 10: typing.
-    let v9 = log.add_delete(a, &v7, 5..6);
-    log.add_insert(a, &v9, 0, ['x']);
+    let v9 = log.add_delete(None, a, &v7, 5..6);
+    log.add_insert(None, a, &v9, 0, ['x']);
     // 11: typed right of 8, where 2's tombstone is next; 12: 2 comes back.
     let both = log.union(&v8, &v9);
-    let v11 = log.add_insert(b, &both, 6, ['x']);
+    let v11 = log.add_insert(None, b, &both, 6, ['x']);
     let v12 = log.add_undelete(b, &v11, [v9[0]]);
     assert_eq!(
         copies::identities(&log, &v12),

@@ -50,9 +50,9 @@ impl Replica {
 fn two_sections() -> (OpLog<char>, Vec<Lv>, Replica) {
     let mut log = OpLog::new();
     let a = log.agent("a");
-    let v = log.add_insert(a, &[], 0, "Helloworld".chars());
-    let v = log.add_mark(a, &v, 0, 1);
-    let v = log.add_mark(a, &v, 5, 1);
+    let v = log.add_insert(None, a, &[], 0, "Helloworld".chars());
+    let v = log.add_mark(None, a, &v, 0, 1);
+    let v = log.add_mark(None, a, &v, 5, 1);
     let mut r = Replica::new();
     r.merge(&log, &v);
     assert!(r.books.take_ambiguities().is_empty());
@@ -63,7 +63,7 @@ fn two_sections() -> (OpLog<char>, Vec<Lv>, Replica) {
 fn a_deleted_heading_leaves_its_section_headless() {
     let (mut log, v, mut r) = two_sections();
     let a = log.agent("a");
-    let v = log.add_delete(a, &v, 5..6);
+    let v = log.add_delete(None, a, &v, 5..6);
     let reports = r.merge(&log, &v);
     assert_eq!(
         reports,
@@ -82,7 +82,7 @@ fn a_deleted_heading_leaves_its_section_headless() {
     assert_eq!(r.books.section_range(5), Some(5..9));
     assert_eq!(r.books.headless(), vec![5]);
     // Reported once: nothing more until something changes.
-    let v = log.add_insert(a, &v, 0, "x".chars());
+    let v = log.add_insert(None, a, &v, 0, "x".chars());
     assert!(r.merge(&log, &v).is_empty());
     assert_eq!(r.books.section_range(5), Some(6..10));
 }
@@ -92,7 +92,7 @@ fn policies_carry_on_or_fold() {
     let (mut log, v, mut r) = two_sections();
     r.books.set_policy(Next::Text, Policy::CarryOn);
     let a = log.agent("a");
-    let v = log.add_delete(a, &v, 5..6);
+    let v = log.add_delete(None, a, &v, 5..6);
     let reports = r.merge(&log, &v);
     assert!(matches!(
         reports[..],
@@ -117,10 +117,10 @@ fn what_follows_a_deleted_heading() {
     let build = || {
         let mut log = OpLog::new();
         let a = log.agent("a");
-        let v = log.add_insert(a, &[], 0, "AbCDe".chars());
-        let v = log.add_mark(a, &v, 0, 1);
-        let v = log.add_mark(a, &v, 2, 1);
-        let v = log.add_mark(a, &v, 3, 2);
+        let v = log.add_insert(None, a, &[], 0, "AbCDe".chars());
+        let v = log.add_mark(None, a, &v, 0, 1);
+        let v = log.add_mark(None, a, &v, 2, 1);
+        let v = log.add_mark(None, a, &v, 3, 2);
         let mut r = Replica::new();
         r.merge(&log, &v);
         (log, v, r)
@@ -128,7 +128,7 @@ fn what_follows_a_deleted_heading() {
     let next_after = |range: std::ops::Range<usize>| {
         let (mut log, v, mut r) = build();
         let a = log.agent("a");
-        let v = log.add_delete(a, &v, range);
+        let v = log.add_delete(None, a, &v, range);
         match r.merge(&log, &v)[..] {
             [Ambiguity::HeadingDeleted { next, .. }] => next,
             ref other => panic!("{other:?}"),
@@ -144,7 +144,7 @@ fn what_follows_a_deleted_heading() {
 fn an_undo_restores_the_heading() {
     let (mut log, v, mut r) = two_sections();
     let a = log.agent("a");
-    let v = log.add_delete(a, &v, 5..6);
+    let v = log.add_delete(None, a, &v, 5..6);
     r.merge(&log, &v);
     let d = v[0];
     let v = log.add_undelete(a, &v, [d]);
@@ -163,8 +163,8 @@ fn an_undo_restores_the_heading() {
 fn a_concurrent_unmark_resolves_it() {
     let (mut log, base, mut r) = two_sections();
     let (a, b) = (log.agent("a"), log.agent("b"));
-    let deleted = log.add_delete(a, &base, 5..6);
-    let unmarked = log.add_mark(b, &base, 5, 0);
+    let deleted = log.add_delete(None, a, &base, 5..6);
+    let unmarked = log.add_mark(None, b, &base, 5, 0);
     r.merge(&log, &deleted);
     assert_eq!(
         r.merge(&log, &unmarked),
@@ -180,16 +180,16 @@ fn a_concurrent_unmark_resolves_it() {
 fn typing_at_the_place_goes_in_the_section_and_a_new_heading_replaces_it() {
     let (mut log, v, mut r) = two_sections();
     let a = log.agent("a");
-    let v = log.add_delete(a, &v, 5..6);
+    let v = log.add_delete(None, a, &v, 5..6);
     r.merge(&log, &v);
     // Typed where the heading was: inside the headless section.
-    let v = log.add_insert(a, &v, 5, "W".chars());
+    let v = log.add_insert(None, a, &v, 5, "W".chars());
     assert!(r.merge(&log, &v).is_empty());
     assert_eq!(r.books.section_range(5), Some(5..10));
     assert_eq!(r.doc.iter().collect::<String>(), "HelloWorld");
     // Marked as the new heading: the ambiguity is over.
     let w = v[0];
-    let v = log.add_mark(a, &v, 5, 1);
+    let v = log.add_mark(None, a, &v, 5, 1);
     assert_eq!(
         r.merge(&log, &v),
         vec![Ambiguity::Resolved {
@@ -208,18 +208,18 @@ fn typing_at_the_place_goes_in_the_section_and_a_new_heading_replaces_it() {
 fn a_headless_section_moves_with_its_text() {
     let mut log = OpLog::new();
     let a = log.agent("a");
-    let v = log.add_insert(a, &[], 0, "AaaBbbCcc".chars());
-    let v = log.add_mark(a, &v, 0, 1);
-    let v = log.add_mark(a, &v, 3, 1);
-    let v = log.add_mark(a, &v, 6, 1);
+    let v = log.add_insert(None, a, &[], 0, "AaaBbbCcc".chars());
+    let v = log.add_mark(None, a, &v, 0, 1);
+    let v = log.add_mark(None, a, &v, 3, 1);
+    let v = log.add_mark(None, a, &v, 6, 1);
     let mut r = Replica::new();
     r.merge(&log, &v);
-    let v = log.add_delete(a, &v, 3..4);
+    let v = log.add_delete(None, a, &v, 3..4);
     r.merge(&log, &v);
     // "bb" is the headless section: moved to the end, it goes along.
     let range = r.books.section_range(3).unwrap();
     assert_eq!(range, 3..5);
-    let v = log.add_move(a, &v, range, 8);
+    let v = log.add_move(None, a, &v, range, 8);
     r.merge(&log, &v);
     assert_eq!(r.doc.iter().collect::<String>(), "AaaCccbb");
     assert_eq!(
@@ -237,9 +237,9 @@ fn headless_sections_are_saved_with_the_books() {
     let (mut log, v, mut r) = two_sections();
     let a = log.agent("a");
     // The heading, and then the end: one ghost mid-text, one at the end.
-    let v = log.add_mark(a, &v, 9, 2);
-    let v = log.add_delete(a, &v, 9..10);
-    let v = log.add_delete(a, &v, 5..6);
+    let v = log.add_mark(None, a, &v, 9, 2);
+    let v = log.add_delete(None, a, &v, 9..10);
+    let v = log.add_delete(None, a, &v, 5..6);
     r.merge(&log, &v);
     let mut file = currens::file::create();
     currens::file::save(&mut file, log.view(), 0, r.doc.iter().cloned(), &r.books);
@@ -303,10 +303,10 @@ fn history(actions: &[Action]) -> (OpLog<char>, Vec<Vec<Lv>>) {
                 let len = copies::checkout(log.view(), &v).len();
                 let agent = agents[w];
                 versions[w] = match edit {
-                    Edit::Insert(p, c) => log.add_insert(agent, &v, p.index(len + 1), [c]),
+                    Edit::Insert(p, c) => log.add_insert(None, agent, &v, p.index(len + 1), [c]),
                     Edit::Delete(p, n) if len > 0 => {
                         let pos = p.index(len);
-                        log.add_delete(agent, &v, pos..(pos + n).min(len))
+                        log.add_delete(None, agent, &v, pos..(pos + n).min(len))
                     }
                     Edit::Move(a, b, t) if len > 0 => {
                         let (a, b) = (a.index(len), b.index(len));
@@ -315,7 +315,7 @@ fn history(actions: &[Action]) -> (OpLog<char>, Vec<Vec<Lv>>) {
                         if to > a && to < b {
                             continue;
                         }
-                        log.add_move(agent, &v, a..b, to)
+                        log.add_move(None, agent, &v, a..b, to)
                     }
                     Edit::Undo(k) => {
                         let deletes: Vec<Lv> = (0..log.len())
@@ -329,7 +329,7 @@ fn history(actions: &[Action]) -> (OpLog<char>, Vec<Vec<Lv>>) {
                         }
                         log.add_undelete(agent, &v, [deletes[k.index(deletes.len())]])
                     }
-                    Edit::Mark(p, level) if len > 0 => log.add_mark(agent, &v, p.index(len), level),
+                    Edit::Mark(p, level) if len > 0 => log.add_mark(None, agent, &v, p.index(len), level),
                     _ => continue,
                 };
             }

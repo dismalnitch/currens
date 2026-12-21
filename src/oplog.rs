@@ -708,39 +708,23 @@ impl<T: Clone> OpLog<T> {
 
 
 
-    /// Puts `items` in at `pos`, in a document at `parents`, as `agent`:
-    /// one event per item, each after the last. Returns the version after.
+    /// Puts `items` in at `pos` of text `text` (`None`: the content, the
+    /// text with no container; else the event that made a text container),
+    /// in a document at `parents`, as `agent`: one event per item, each
+    /// after the last. Returns the version after.
+    ///
+    /// Every text takes every text event (#115): inserts, deletes, pastes,
+    /// marks, ranges and comments. Undos, and events on an earlier range or
+    /// comment, go to the text of what they name.
     pub fn add_insert(
         &mut self,
+        text: Option<Lv>,
         agent: AgentId,
         parents: &[Lv],
         pos: usize,
         items: impl IntoIterator<Item = T>,
     ) -> Vec<Lv> {
-        self.insert_into(None, agent, parents, pos, items)
-    }
-
-    /// [`add_insert`](Self::add_insert), into text container `text` (#69):
-    /// `pos` is in that text.
-    pub fn add_insert_in(
-        &mut self,
-        text: Lv,
-        agent: AgentId,
-        parents: &[Lv],
-        pos: usize,
-        items: impl IntoIterator<Item = T>,
-    ) -> Vec<Lv> {
-        self.insert_into(Some(text), agent, parents, pos, items)
-    }
-
-    fn insert_into(
-        &mut self,
-        target: Option<Lv>,
-        agent: AgentId,
-        parents: &[Lv],
-        pos: usize,
-        items: impl IntoIterator<Item = T>,
-    ) -> Vec<Lv> {
+        let target = text;
         let mut version = normalize(parents.to_vec());
         for (k, item) in items.into_iter().enumerate() {
             let seq = self.next_seq[agent.0 as usize];
@@ -748,11 +732,6 @@ impl<T: Clone> OpLog<T> {
             version = vec![lv];
         }
         version
-    }
-
-    /// [`add_delete`](Self::add_delete), in text container `text` (#69).
-    pub fn add_delete_in(&mut self, text: Lv, agent: AgentId, parents: &[Lv], range: Range<usize>) -> Vec<Lv> {
-        self.delete_from(Some(text), agent, parents, range)
     }
 
     /// Sets `key` to `value` in map `map` (#70; `None`: the root map), in a
@@ -855,7 +834,7 @@ impl<T: Clone> OpLog<T> {
     ///
     /// The sources can be any earlier inserts, deleted ones too: text
     /// copied from an older version.
-    pub fn add_paste(&mut self, agent: AgentId, parents: &[Lv], pos: usize, sources: &[Lv]) -> Vec<Lv> {
+    pub fn add_paste(&mut self, text: Option<Lv>, agent: AgentId, parents: &[Lv], pos: usize, sources: &[Lv]) -> Vec<Lv> {
         let items: Vec<T> = sources
             .iter()
             .map(|&s| {
@@ -863,6 +842,7 @@ impl<T: Clone> OpLog<T> {
                     s < self.len() && matches!(self.view().run_of(s).op, RunOp::Insert { .. }),
                     "a paste's source {s} isn't an insert"
                 );
+                assert!(self.view().target(s) == text, "a paste's source {s} is in another text");
                 self.view().item(s)
             })
             .collect();
@@ -874,7 +854,7 @@ impl<T: Clone> OpLog<T> {
             "a paste's sources are in its document's history"
         );
         let first = self.len();
-        let version = self.add_insert(agent, parents, pos, items);
+        let version = self.add_insert(text, agent, parents, pos, items);
         for (k, &s) in sources.iter().enumerate() {
             self.note_source(first + k, s);
         }
@@ -884,8 +864,8 @@ impl<T: Clone> OpLog<T> {
 
     /// Removes the items in `range`, in a document at `parents`, as `agent`:
     /// one event per item. Returns the version after.
-    pub fn add_delete(&mut self, agent: AgentId, parents: &[Lv], range: Range<usize>) -> Vec<Lv> {
-        self.delete_from(None, agent, parents, range)
+    pub fn add_delete(&mut self, text: Option<Lv>, agent: AgentId, parents: &[Lv], range: Range<usize>) -> Vec<Lv> {
+        self.delete_from(text, agent, parents, range)
     }
 
     pub(crate) fn delete_from(&mut self, target: Option<Lv>, agent: AgentId, parents: &[Lv], range: Range<usize>) -> Vec<Lv> {
@@ -956,6 +936,7 @@ impl<T: Clone> OpLog<T> {
     /// is the event that made it, the version's only entry.
     pub fn add_range(
         &mut self,
+        text: Option<Lv>,
         agent: AgentId,
         parents: &[Lv],
         start: Lv,
@@ -968,7 +949,7 @@ impl<T: Clone> OpLog<T> {
             end,
             tag: tag.to_string(),
         });
-        vec![self.push(agent, seq, normalize(parents.to_vec()), op)]
+        vec![self.push_in(text, agent, seq, normalize(parents.to_vec()), op)]
     }
 
     /// Sets range `range`'s tag, or removes it (`None`), in a document at
@@ -999,8 +980,9 @@ impl<T: Clone> OpLog<T> {
     /// Adds a comment (#33) on items `start` to `end`, both included, in a
     /// document at `parents`, as `agent`. Returns the version after: its
     /// only entry is the comment.
-    pub fn add_comment(&mut self, agent: AgentId, parents: &[Lv], start: Lv, end: Lv) -> Vec<Lv> {
-        self.add_aside(agent, parents, Aside::CommentAdd { start, end })
+    pub fn add_comment(&mut self, text: Option<Lv>, agent: AgentId, parents: &[Lv], start: Lv, end: Lv) -> Vec<Lv> {
+        let seq = self.next_seq[agent.0 as usize];
+        vec![self.push_in(text, agent, seq, normalize(parents.to_vec()), Op::Aside(Aside::CommentAdd { start, end }))]
     }
 
 
@@ -1067,6 +1049,7 @@ impl<T: Clone> OpLog<T> {
     /// research (their tests: `--features range-moves`).
     pub fn add_move(
         &mut self,
+        text: Option<Lv>,
         agent: AgentId,
         parents: &[Lv],
         range: Range<usize>,
@@ -1082,16 +1065,16 @@ impl<T: Clone> OpLog<T> {
             len: range.len(),
             to,
         };
-        vec![self.push(agent, seq, normalize(parents.to_vec()), op)]
+        vec![self.push_in(text, agent, seq, normalize(parents.to_vec()), op)]
     }
 
     /// Marks the item at `pos` as starting a section at `level` (0 to
     /// unmark), in a document at `parents`, as `agent`. Returns the version
     /// after.
-    pub fn add_mark(&mut self, agent: AgentId, parents: &[Lv], pos: usize, level: u8) -> Vec<Lv> {
+    pub fn add_mark(&mut self, text: Option<Lv>, agent: AgentId, parents: &[Lv], pos: usize, level: u8) -> Vec<Lv> {
         let seq = self.next_seq[agent.0 as usize];
         let op = Op::Mark { pos, level };
-        vec![self.push(agent, seq, normalize(parents.to_vec()), op)]
+        vec![self.push_in(text, agent, seq, normalize(parents.to_vec()), op)]
     }
 
     /// Adds an event made elsewhere: `agent`'s event number `seq`, after
@@ -1224,16 +1207,33 @@ impl<T: Clone> OpLog<T> {
     /// undo's target is its delete's or move's container, whatever
     /// `target` says.
     fn push_in(&mut self, target: Option<Lv>, agent: AgentId, seq: u64, parents: Vec<Lv>, op: Op<T>) -> Lv {
-        let target = match op {
-            Op::Undelete { target: t } | Op::Undo { target: t } if t < self.len() => self.view().target(t),
+        // An event that names an earlier one goes to that one's text.
+        let named = match &op {
+            Op::Undelete { target: t } | Op::Undo { target: t } => Some(*t),
+            Op::Aside(Aside::RangeSet { range, .. }) => Some(*range),
+            Op::Aside(Aside::Repin { link, .. }) => Some(*link),
+            Op::Aside(a) => a.comment(),
+            _ => None,
+        };
+        let target = match named {
+            Some(t) if t < self.len() => self.view().target(t),
             _ => target,
         };
+        // A range's, a comment's and a re-pin's items are its text's.
+        let ends = match &op {
+            Op::Aside(Aside::RangeAdd { start, end, .. } | Aside::CommentAdd { start, end } | Aside::Repin { start, end, .. }) => {
+                vec![*start, *end]
+            }
+            _ => Vec::new(),
+        };
+        assert!(
+            ends.iter().all(|&i| i < self.len() && self.view().target(i) == target),
+            "an aside's items are in its own text"
+        );
         if let Some(c) = target {
             match self.view().container_kind(c) {
-                Some(ContainerKind::Text) => assert!(
-                    matches!(op, Op::Insert { .. } | Op::Delete { .. } | Op::Undelete { .. }),
-                    "only inserts, deletes and undeletes edit a text container so far"
-                ),
+                // Every text takes every text event (#115).
+                Some(ContainerKind::Text) => {}
                 // A list's inserts are values (`add_list_insert`).
                 Some(ContainerKind::List) => assert!(
                     matches!(op, Op::Delete { .. } | Op::Undelete { .. }),
@@ -1453,11 +1453,11 @@ impl<'a, T: Clone> Log<'a, T> {
                     item,
                 }) if c == comment => {
                     let a = body.agent(&agent());
-                    Some(body.add_insert(a, &before, pos, [item]))
+                    Some(body.add_insert(None, a, &before, pos, [item]))
                 }
                 Op::Aside(Aside::BodyDelete { comment: c, pos }) if c == comment => {
                     let a = body.agent(&agent());
-                    Some(body.add_delete(a, &before, pos..pos + 1))
+                    Some(body.add_delete(None, a, &before, pos..pos + 1))
                 }
                 _ => None,
             };
@@ -1749,9 +1749,9 @@ mod tests {
         let alice = log.agent("alice");
         let mut v = Vec::new();
         for (i, c) in "hello world".chars().enumerate() {
-            v = log.add_insert(alice, &v, i, [c]);
+            v = log.add_insert(None, alice, &v, i, [c]);
         }
-        v = log.add_delete(alice, &v, 0..6);
+        v = log.add_delete(None, alice, &v, 0..6);
         assert_eq!(log.len(), 17);
         assert_eq!(log.runs(), 2, "one run of typing, one of deleting");
         assert_eq!(log.view().event(4).op, Op::Insert { pos: 4, item: 'o' });
@@ -1765,9 +1765,9 @@ mod tests {
     fn a_jump_or_another_agent_starts_a_run() {
         let mut log: OpLog<char> = OpLog::new();
         let (alice, bob) = (log.agent("alice"), log.agent("bob"));
-        let v = log.add_insert(alice, &[], 0, "abc".chars());
-        let v = log.add_insert(alice, &v, 0, "x".chars()); // jumped back
-        let v = log.add_insert(bob, &v, 4, "yz".chars());
+        let v = log.add_insert(None, alice, &[], 0, "abc".chars());
+        let v = log.add_insert(None, alice, &v, 0, "x".chars()); // jumped back
+        let v = log.add_insert(None, bob, &v, 4, "yz".chars());
         assert_eq!(log.runs(), 3);
         assert_eq!(log.view().checkout(&v).into_iter().collect::<String>(), "xabcyz");
     }
@@ -1778,7 +1778,7 @@ mod tests {
         let alice = a.agent("alice");
         let mut v = Vec::new();
         for (i, c) in "hello".chars().enumerate() {
-            v = a.add_insert(alice, &v, i, [c]);
+            v = a.add_insert(None, alice, &v, i, [c]);
         }
         let mut b: OpLog<char> = OpLog::new();
         b.pull(a.view());

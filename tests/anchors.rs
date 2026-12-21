@@ -37,7 +37,7 @@ impl Replica {
     fn type_at(&mut self, who: &str, pos: usize, text: &str) {
         let agent = self.log.agent(who);
         let n = text.chars().count();
-        self.version = self.log.add_insert(agent, &self.version, pos, text.chars());
+        self.version = self.log.add_insert(None, agent, &self.version, pos, text.chars());
         self.ids.insert(pos, self.version[0] + 1 - n, n);
         self.anchors.insert(pos, n);
         self.doc.splice(pos..pos, text.chars());
@@ -46,7 +46,7 @@ impl Replica {
     /// Deletes `range`; returns the deletes, for undoing.
     fn delete(&mut self, who: &str, range: std::ops::Range<usize>) -> Vec<Lv> {
         let agent = self.log.agent(who);
-        self.version = self.log.add_delete(agent, &self.version, range.clone());
+        self.version = self.log.add_delete(None, agent, &self.version, range.clone());
         let first = self.version[0] + 1 - range.len();
         self.ids.delete(range.start, first, range.len());
         self.anchors.delete(range.clone());

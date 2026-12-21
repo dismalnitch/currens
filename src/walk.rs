@@ -2076,10 +2076,10 @@ mod tests {
         let bob = log.agent("bob");
         let mut v = Vec::new();
         for i in 0..200 {
-            v = log.add_insert(alice, &v, i as usize, [i]);
+            v = log.add_insert(None, alice, &v, i as usize, [i]);
         }
-        let a = log.add_insert(alice, &v, 50, [1000, 1001]);
-        let b = log.add_delete(bob, &v, 10..13);
+        let a = log.add_insert(None, alice, &v, 50, [1000, 1001]);
+        let b = log.add_delete(None, bob, &v, 10..13);
         let (changes, stats) = log.view().walk(&a, &b);
         let replayed = stats.replayed;
         // Bob's three deletes are new, and Alice's two inserts are
@@ -2102,13 +2102,13 @@ mod tests {
         let bob = log.agent("bob");
         let mut v = Vec::new();
         for i in 0..200 {
-            v = log.add_insert(alice, &v, i as usize, [i]);
+            v = log.add_insert(None, alice, &v, i as usize, [i]);
         }
         let mut a = v.clone();
         let mut b = v.clone();
         for k in 0..5 {
-            a = log.add_insert(alice, &a, k * 3, [500 + k as u32]);
-            b = log.add_delete(bob, &b, 100..101);
+            a = log.add_insert(None, alice, &a, k * 3, [500 + k as u32]);
+            b = log.add_delete(None, bob, &b, 100..101);
         }
         let (changes, stats) = log.view().walk(&a, &b);
         let replayed = stats.replayed;
@@ -2129,15 +2129,15 @@ mod tests {
         let (alice, bob, carol) = (log.agent("alice"), log.agent("bob"), log.agent("carol"));
         let mut v = Vec::new();
         for i in 0..100 {
-            v = log.add_insert(alice, &v, i, [i as u32]);
+            v = log.add_insert(None, alice, &v, i, [i as u32]);
         }
         // Bob's draft, forked from early on, never merged by anyone.
-        log.add_insert(bob, &[10], 3, [900, 901, 902]);
+        log.add_insert(None, bob, &[10], 3, [900, 901, 902]);
         for i in 100..200 {
-            v = log.add_insert(alice, &v, i, [i as u32]);
+            v = log.add_insert(None, alice, &v, i, [i as u32]);
         }
-        let a = log.add_insert(alice, &v, 50, [1000, 1001]);
-        let c = log.add_delete(carol, &v, 20..21);
+        let a = log.add_insert(None, alice, &v, 50, [1000, 1001]);
+        let c = log.add_delete(None, carol, &v, 20..21);
         let (changes, stats) = log.view().walk(&a, &c);
         assert_eq!(stats.replayed, 3, "Alice's two inserts and Carol's delete");
         let mut doc = log.view().checkout(&a);
@@ -2157,8 +2157,8 @@ mod tests {
         let mut worst = 0;
         for round in 0..50u32 {
             // Each types three items at the start of their own copy.
-            a = log.add_insert(alice, &a, 0, [round * 10, round * 10 + 1, round * 10 + 2]);
-            b = log.add_insert(
+            a = log.add_insert(None, alice, &a, 0, [round * 10, round * 10 + 1, round * 10 + 2]);
+            b = log.add_insert(None, 
                 bob,
                 &b,
                 0,
@@ -2186,12 +2186,12 @@ mod tests {
     fn a_base_every_replayed_event_includes() {
         let mut log: OpLog<u32> = OpLog::new();
         let (alice, bob) = (log.agent("alice"), log.agent("bob"));
-        let a = log.add_insert(alice, &[], 0, [1]);
-        let b = log.add_insert(bob, &[], 0, [2]);
-        let c = log.add_insert(alice, &a, 1, [3]);
-        let d = log.add_insert(bob, &b, 1, [4]);
+        let a = log.add_insert(None, alice, &[], 0, [1]);
+        let b = log.add_insert(None, bob, &[], 0, [2]);
+        let c = log.add_insert(None, alice, &a, 1, [3]);
+        let d = log.add_insert(None, bob, &b, 1, [4]);
         let from = log.union(&c, &d);
-        let n = log.add_insert(alice, &c, 0, [5]);
+        let n = log.add_insert(None, alice, &c, 0, [5]);
         let (old, new, base) = log.view().conflict(&from, &n);
         assert!(base.is_empty(), "nothing is under every replayed event");
         let count = |spans: &[Range<Lv>]| spans.iter().map(|s| s.len()).sum::<usize>();
@@ -2209,10 +2209,10 @@ mod tests {
     fn typing_alone_is_all_critical() {
         let mut log: OpLog<char> = OpLog::new();
         let alice = log.agent("alice");
-        let mut v = log.add_insert(alice, &[], 0, "hello world".chars());
-        v = log.add_delete(alice, &v, 5..11);
-        v = log.add_insert(alice, &v, 0, "oh, ".chars());
-        v = log.add_delete(alice, &v, 0..1);
+        let mut v = log.add_insert(None, alice, &[], 0, "hello world".chars());
+        v = log.add_delete(None, alice, &v, 5..11);
+        v = log.add_insert(None, alice, &v, 0, "oh, ".chars());
+        v = log.add_delete(None, alice, &v, 0..1);
         let (changes, stats) = log.view().walk(&[], &v);
         assert_eq!(stats.stepped, 0);
         assert_eq!(stats.replayed, log.len());
@@ -2227,9 +2227,9 @@ mod tests {
     fn a_concurrent_run_steps_once() {
         let mut log: OpLog<char> = OpLog::new();
         let (alice, bob) = (log.agent("alice"), log.agent("bob"));
-        let a = log.add_insert(alice, &[], 0, "hello".chars());
-        let b = log.add_insert(bob, &[], 0, "world".chars());
-        let mut gone = log.add_delete(bob, &b, 1..4);
+        let a = log.add_insert(None, alice, &[], 0, "hello".chars());
+        let b = log.add_insert(None, bob, &[], 0, "world".chars());
+        let mut gone = log.add_delete(None, bob, &b, 1..4);
         gone = log.union(&a, &gone);
         let (_, stats) = log.view().walk(&[], &gone);
         assert_eq!(stats.replayed, log.len());
@@ -2279,11 +2279,11 @@ mod tests {
         let mut log: OpLog<char> = OpLog::new();
         let (alice, bob) = (log.agent("alice"), log.agent("bob"));
         let mut ids = Identities::new();
-        let typed = log.add_insert(alice, &[], 0, "hello world".chars());
+        let typed = log.add_insert(None, alice, &[], 0, "hello world".chars());
         ids.insert(0, 0, 11);
         // Bob types at the end meanwhile, so merges have old events.
-        let theirs = log.add_insert(bob, &typed, 11, "!".chars());
-        let gone = log.add_delete(alice, &typed, 1..4);
+        let theirs = log.add_insert(None, bob, &typed, 11, "!".chars());
+        let gone = log.add_delete(None, alice, &typed, 1..4);
         ids.delete(1, gone[0] - 2, 3);
         // Alice's replica: her own undo.
         let undone = log.add_undelete(alice, &gone, gone[0] - 2..=gone[0]);
@@ -2311,13 +2311,13 @@ mod tests {
         assert_eq!(doc.into_iter().collect::<String>(), "hello world!");
 
         // Many fresh starts later, undoing the same text again.
-        let again = log.add_delete(alice, &all, 1..4);
+        let again = log.add_delete(None, alice, &all, 1..4);
         let mut v = again.clone();
         let mut ids = Identities::new();
         log.view().changes_with(&[], &v, &mut ids);
         for k in 0..40 {
             let len = ids.len();
-            v = log.add_insert(alice, &v, len, [char::from(b'a' + k % 26)]);
+            v = log.add_insert(None, alice, &v, len, [char::from(b'a' + k % 26)]);
             ids.insert(len, v[0], 1);
         }
         let back = log.add_undelete(alice, &v, again[0] - 2..=again[0]);
@@ -2335,7 +2335,7 @@ mod tests {
         let mut len = 0;
         for (at, text) in [(0, "hello world"), (5, ", dear"), (0, "Oh, "), (21, "!")] {
             for (k, c) in text.chars().enumerate() {
-                v = log.add_insert(alice, &v, at + k, [c]);
+                v = log.add_insert(None, alice, &v, at + k, [c]);
             }
             len += text.len();
         }
@@ -2378,12 +2378,12 @@ mod tests {
         let me = log.agent("me");
         let mut books = crate::Accountant::new();
         let mut doc: Vec<char> = Vec::new();
-        let v = log.add_insert(me, &[], 0, "one two three four five".chars());
+        let v = log.add_insert(None, me, &[], 0, "one two three four five".chars());
         for c in books.merge(log.view(), &v) {
             c.apply(&mut doc);
         }
         log.begin_group(me);
-        let v = log.add_delete(me, books.version(), 4..14);
+        let v = log.add_delete(None, me, books.version(), 4..14);
         for c in books.merge(log.view(), &v) {
             c.apply(&mut doc);
         }
@@ -2437,19 +2437,19 @@ mod tests {
         let (me, them) = (log.agent("me"), log.agent("them"));
         let mut books = crate::Accountant::new();
         let mut doc: Vec<char> = Vec::new();
-        let typed = log.add_insert(me, &[], 0, "hello world".chars());
+        let typed = log.add_insert(None, me, &[], 0, "hello world".chars());
         for c in books.merge(log.view(), &typed) {
             c.apply(&mut doc);
         }
         log.begin_group(me);
-        let v = log.add_delete(me, books.version(), 0..6);
+        let v = log.add_delete(None, me, books.version(), 0..6);
         for c in books.merge(log.view(), &v) {
             c.apply(&mut doc);
         }
         log.end_group(me);
         assert!(books.identities().graves.is_some());
         // Typed elsewhere before the delete arrived there.
-        let theirs = log.add_insert(them, &typed, 5, ",".chars());
+        let theirs = log.add_insert(None, them, &typed, 5, ",".chars());
         for c in books.merge(log.view(), &theirs) {
             c.apply(&mut doc);
         }
@@ -2462,7 +2462,7 @@ mod tests {
         assert_eq!(doc.iter().collect::<String>(), "hello, world");
         // A delete along a line: kept again, knowing only what's new.
         log.begin_group(me);
-        let v = log.add_delete(me, books.version(), 5..7);
+        let v = log.add_delete(None, me, books.version(), 5..7);
         for c in books.merge(log.view(), &v) {
             c.apply(&mut doc);
         }

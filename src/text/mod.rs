@@ -1040,7 +1040,7 @@ impl<M: Measure> Text<M> {
         }
         self.rope.insert(at, text);
         self.markers.inserted(pos, text.chars().count());
-        let v = self.log.add_insert(
+        let v = self.log.add_insert(None, 
             self.me,
             self.books.version(),
             pos,
@@ -1100,7 +1100,7 @@ impl<M: Measure> Text<M> {
         for run in runs.into_iter().rev() {
             let v = self
                 .log
-                .add_delete(self.me, self.books.version(), run.clone());
+                .add_delete(None, self.me, self.books.version(), run.clone());
             self.books.record(self.log.view(), &v);
             isolates |= !self.markers.deleted(run).is_empty();
         }
@@ -1235,12 +1235,12 @@ impl<M: Measure> Text<M> {
         for &(k, _) in &marks {
             let v = self
                 .log
-                .add_mark(self.me, self.books.version(), items.start + k, 0);
+                .add_mark(None, self.me, self.books.version(), items.start + k, 0);
             edits.extend(self.catch_up(&v));
         }
         let v = self
             .log
-            .add_delete(self.me, self.books.version(), items.clone());
+            .add_delete(None, self.me, self.books.version(), items.clone());
         edits.extend(self.catch_up(&v));
         let at = if to > items.start {
             to - items.len()
@@ -1250,13 +1250,13 @@ impl<M: Measure> Text<M> {
         let first = self.log.len();
         let v = self
             .log
-            .add_paste(self.me, self.books.version(), at, &sources);
+            .add_paste(None, self.me, self.books.version(), at, &sources);
         edits.extend(self.catch_up(&v));
         let runs = self.log.view().copied(first..first + items.len());
         for &(k, level) in &marks {
             let v = self
                 .log
-                .add_mark(self.me, self.books.version(), at + k, level);
+                .add_mark(None, self.me, self.books.version(), at + k, level);
             edits.extend(self.catch_up(&v));
         }
         let hints = self.hints(&runs, &before, &edits);
@@ -1395,7 +1395,7 @@ impl<M: Measure> Text<M> {
         }
         let pos = self.markers.last_at(self.rope.offset_to_char(at));
         let item = self.books.identities().item(pos);
-        let v = self.log.add_mark(self.me, self.books.version(), pos, level);
+        let v = self.log.add_mark(None, self.me, self.books.version(), pos, level);
         Ok((SectionId(root(&self.books, item)), self.catch_up(&v)))
     }
 

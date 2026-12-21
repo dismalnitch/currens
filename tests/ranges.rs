@@ -39,7 +39,7 @@ impl Writer {
 }
 
 fn typed(log: &mut OpLog<char>, w: &mut Writer, text: &str) {
-    let v = log.add_insert(w.me, w.books.version(), w.doc.len(), text.chars());
+    let v = log.add_insert(None, w.me, w.books.version(), w.doc.len(), text.chars());
     w.merge(log, &v);
 }
 
@@ -53,14 +53,14 @@ fn a_range_follows_its_text() {
     let mut w = Writer::new(&mut log, "w");
     typed(&mut log, &mut w, "the big dog ran");
     let (s, e) = (w.item(4), w.item(10));
-    let v = log.add_range(w.me, w.books.version(), s, e, "pov");
+    let v = log.add_range(None, w.me, w.books.version(), s, e, "pov");
     let id = v[0];
     w.merge(&log, &v);
     assert_eq!(w.books.range(id).map(|r| r.span), Some(4..11));
     // Typing before it, and inside it.
-    let v = log.add_insert(w.me, w.books.version(), 0, "so ".chars());
+    let v = log.add_insert(None, w.me, w.books.version(), 0, "so ".chars());
     w.merge(&log, &v);
-    let v = log.add_insert(w.me, w.books.version(), 11, "brown ".chars());
+    let v = log.add_insert(None, w.me, w.books.version(), 11, "brown ".chars());
     w.merge(&log, &v);
     assert_eq!(w.doc.iter().collect::<String>(), "so the big brown dog ran");
     assert_eq!(w.books.range(id).map(|r| r.span), Some(7..20));
@@ -85,10 +85,10 @@ fn a_range_follows_a_moved_section() {
     let mut log = OpLog::new();
     let mut w = Writer::new(&mut log, "w");
     typed(&mut log, &mut w, "AaaBbbCcc");
-    let v = log.add_range(w.me, w.books.version(), w.item(4), w.item(5), "needs work");
+    let v = log.add_range(None, w.me, w.books.version(), w.item(4), w.item(5), "needs work");
     let id = v[0];
     w.merge(&log, &v);
-    let v = log.add_move(w.me, w.books.version(), 3..6, 9);
+    let v = log.add_move(None, w.me, w.books.version(), 3..6, 9);
     w.merge(&log, &v);
     assert_eq!(w.doc.iter().collect::<String>(), "AaaCccBbb");
     assert_eq!(w.books.range(id).map(|r| r.span), Some(7..9));
@@ -99,15 +99,15 @@ fn a_deleted_end_falls_back_inside() {
     let mut log = OpLog::new();
     let mut w = Writer::new(&mut log, "w");
     typed(&mut log, &mut w, "abcdefgh");
-    let v = log.add_range(w.me, w.books.version(), w.item(2), w.item(5), "t");
+    let v = log.add_range(None, w.me, w.books.version(), w.item(2), w.item(5), "t");
     let id = v[0];
     w.merge(&log, &v);
     assert_eq!(w.books.range(id).map(|r| r.span), Some(2..6));
     // Its last item, and its first, deleted: the nearest survivors inside.
-    let v = log.add_delete(w.me, w.books.version(), 5..6);
+    let v = log.add_delete(None, w.me, w.books.version(), 5..6);
     w.merge(&log, &v);
     assert_eq!(w.books.range(id).map(|r| r.span), Some(2..5));
-    let v = log.add_delete(w.me, w.books.version(), 2..3);
+    let v = log.add_delete(None, w.me, w.books.version(), 2..3);
     w.merge(&log, &v);
     assert_eq!(w.books.range(id).map(|r| r.span), Some(2..4));
     assert_eq!(w.doc[2..4].iter().collect::<String>(), "de");
@@ -119,7 +119,7 @@ fn the_latest_set_wins_everywhere() {
     let mut a = Writer::new(&mut log, "a");
     let mut b = Writer::new(&mut log, "b");
     typed(&mut log, &mut a, "hello world");
-    let v = log.add_range(a.me, a.books.version(), a.item(0), a.item(4), "x");
+    let v = log.add_range(None, a.me, a.books.version(), a.item(0), a.item(4), "x");
     let id = v[0];
     a.merge(&log, &v);
     b.merge(&log, a.books.version());
@@ -142,7 +142,7 @@ fn ranges_undo_with_their_group() {
     typed(&mut log, &mut w, "some text here");
     log.end_group(w.me);
     log.begin_group(w.me);
-    let v = log.add_range(w.me, w.books.version(), w.item(5), w.item(8), "scene");
+    let v = log.add_range(None, w.me, w.books.version(), w.item(5), w.item(8), "scene");
     let id = v[0];
     w.merge(&log, &v);
     log.end_group(w.me);
@@ -178,8 +178,8 @@ fn ranges_undo_with_their_group() {
 fn ranges_round_trip_in_chunks() {
     let mut log = OpLog::new();
     let a = log.agent("alice");
-    let v = log.add_insert(a, &[], 0, "abc".chars());
-    let v = log.add_range(a, &v, 0, 2, "POV: Ann");
+    let v = log.add_insert(None, a, &[], 0, "abc".chars());
+    let v = log.add_range(None, a, &v, 0, 2, "POV: Ann");
     let id = v[0];
     let v = log.set_range(a, &v, id, Some("flashback"));
     log.set_range(a, &v, id, None);
@@ -213,8 +213,8 @@ fn ranges_round_trip_in_chunks() {
 fn a_range_naming_what_it_cant_is_refused() {
     let mut log = OpLog::new();
     let a = log.agent("a");
-    let v = log.add_insert(a, &[], 0, "ab".chars());
-    log.add_range(a, &v, 0, 1, "t");
+    let v = log.add_insert(None, a, &[], 0, "ab".chars());
+    log.add_range(None, a, &v, 0, 1, "t");
     let mut good = Vec::new();
     log.view().encode_chunk(0..log.len(), &mut good);
     let swap = |from: &str, to: &str| {
@@ -304,12 +304,12 @@ proptest! {
             }
             match act {
                 Act::Type(_, p, c) => {
-                    let v = log.add_insert(me, &v, p.index(len + 1), [c]);
+                    let v = log.add_insert(None, me, &v, p.index(len + 1), [c]);
                     ws[w].merge(&log, &v);
                 }
                 Act::Delete(_, p) if len > 0 => {
                     let at = p.index(len);
-                    let v = log.add_delete(me, &v, at..at + 1);
+                    let v = log.add_delete(None, me, &v, at..at + 1);
                     ws[w].merge(&log, &v);
                 }
                 Act::Move(_, a, b, t) if len > 0 => {
@@ -317,14 +317,14 @@ proptest! {
                     let (a, b) = (a.min(b), a.max(b) + 1);
                     let to = t.index(len + 1);
                     if to <= a || to >= b {
-                        let v = log.add_move(me, &v, a..b, to);
+                        let v = log.add_move(None, me, &v, a..b, to);
                         ws[w].merge(&log, &v);
                     }
                 }
                 Act::Add(_, a, b, t) if len > 0 => {
                     let (a, b) = (a.index(len), b.index(len));
                     let (s, e) = (ws[w].item(a.min(b)), ws[w].item(a.max(b)));
-                    let v = log.add_range(me, &v, s, e, &format!("t{t}"));
+                    let v = log.add_range(None, me, &v, s, e, &format!("t{t}"));
                     ws[w].merge(&log, &v);
                 }
                 Act::Set(_, k, t) => {

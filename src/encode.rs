@@ -1980,7 +1980,7 @@ mod tests {
     fn one_insert() -> Vec<u8> {
         let mut log = OpLog::<char>::new();
         let a = log.agent("a");
-        log.add_insert(a, &[], 0, "x".chars());
+        log.add_insert(None, a, &[], 0, "x".chars());
         let mut out = Vec::new();
         log.view().encode_chunk(0..1, &mut out);
         // compression, agents, "a", runs, agent, seq, parents, tag, pos, count, "x"
@@ -2094,9 +2094,9 @@ mod move_tests {
     fn a_move_round_trips() {
         let mut log = OpLog::<char>::new();
         let a = log.agent("a");
-        let v = log.add_insert(a, &[], 0, "abcdef".chars());
-        let v = log.add_move(a, &v, 1..3, 5);
-        log.add_insert(a, &v, 0, "x".chars());
+        let v = log.add_insert(None, a, &[], 0, "abcdef".chars());
+        let v = log.add_move(None, a, &v, 1..3, 5);
+        log.add_insert(None, a, &v, 0, "x".chars());
         let mut bytes = Vec::new();
         log.view().encode_chunk(0..log.len(), &mut bytes);
         let mut back = OpLog::<char>::new();
@@ -2121,16 +2121,16 @@ mod golden {
         let mut log = OpLog::<char>::new();
         let a = log.agent("alice");
         let b = log.agent("bob");
-        let v = log.add_insert(a, &[], 0, "hello world".chars());
-        let va = log.add_delete(a, &v, 2..5);
-        let vb = log.add_insert(b, &v, 11, "!?".chars());
-        let vb = log.add_mark(b, &vb, 0, 2);
+        let v = log.add_insert(None, a, &[], 0, "hello world".chars());
+        let va = log.add_delete(None, a, &v, 2..5);
+        let vb = log.add_insert(None, b, &v, 11, "!?".chars());
+        let vb = log.add_mark(None, b, &vb, 0, 2);
         let both = log.union(&va, &vb);
-        let v = log.add_move(a, &both, 0..3, 7);
+        let v = log.add_move(None, a, &both, 0..3, 7);
         let dels: Vec<Lv> = (11..14).collect();
         let v = log.add_undelete(b, &v, dels);
-        let v = log.add_insert(b, &v, 1, "é".chars());
-        log.add_delete(a, &v, 0..1);
+        let v = log.add_insert(None, b, &v, 1, "é".chars());
+        log.add_delete(None, a, &v, 0..1);
         log
     }
 

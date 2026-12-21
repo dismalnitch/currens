@@ -303,7 +303,7 @@ mod tests {
             let mut log = OpLog::new();
             let me = log.agent("me");
             let mut books = Accountant::new();
-            let v = log.add_insert(me, &[], 0, text.chars());
+            let v = log.add_insert(None, me, &[], 0, text.chars());
             books.merge(log.view(), &v);
             let doc: Vec<char> = text.chars().collect();
 
@@ -334,8 +334,8 @@ mod tests {
         let mut log = OpLog::new();
         let a = log.agent("alice");
         let mut books = Accountant::new();
-        let v = log.add_insert(a, &[], 0, "hello".chars());
-        let v = log.add_delete(a, &v, 1..2);
+        let v = log.add_insert(None, a, &[], 0, "hello".chars());
+        let v = log.add_delete(None, a, &v, 1..2);
         books.merge(log.view(), &v);
         let mut file = create();
         save(&mut file, log.view(), 0, "hllo".chars(), &books);
@@ -362,8 +362,8 @@ mod tests {
         let mut log = OpLog::new();
         let a = log.agent("alice");
         let mut books = Accountant::new();
-        let v = log.add_insert(a, &[], 0, "hi ".chars());
-        let v = log.add_paste(a, &v, 3, &[0, 1]);
+        let v = log.add_insert(None, a, &[], 0, "hi ".chars());
+        let v = log.add_paste(None, a, &v, 3, &[0, 1]);
         books.merge(log.view(), &v);
         let mut file = create();
         save(&mut file, log.view(), 0, "hi hi".chars(), &books);
@@ -387,7 +387,7 @@ mod tests {
         let mut log = OpLog::new();
         let a = log.agent("a");
         let mut books = Accountant::new();
-        let v = log.add_insert(a, &[], 0, "hello".chars());
+        let v = log.add_insert(None, a, &[], 0, "hello".chars());
         books.merge(log.view(), &v);
         let mut file = create();
         assert_eq!(last_document::<char>(&file), Ok(None), "no snapshot");
@@ -395,7 +395,7 @@ mod tests {
         let hello: Vec<char> = "hello".chars().collect();
         assert_eq!(last_document::<char>(&file), Ok(Some(hello.clone())));
 
-        let v = log.add_delete(a, &v, 0..1);
+        let v = log.add_delete(None, a, &v, 0..1);
         books.merge(log.view(), &v);
         let whole = file.len();
         save(&mut file, log.view(), saved, "ello".chars(), &books);
@@ -418,7 +418,7 @@ mod tests {
         let mut log = OpLog::new();
         let a = log.agent("a");
         let mut books = Accountant::new();
-        let v = log.add_insert(a, &[], 0, "hi".chars());
+        let v = log.add_insert(None, a, &[], 0, "hi".chars());
         books.merge(log.view(), &v);
         let mut file = create();
         save(&mut file, log.view(), 0, "hi".chars(), &books);
@@ -436,7 +436,7 @@ mod tests {
         let mut log = OpLog::new();
         let a = log.agent("a");
         let mut books = Accountant::new();
-        let v = log.add_insert(a, &[], 0, "hi".chars());
+        let v = log.add_insert(None, a, &[], 0, "hi".chars());
         books.merge(log.view(), &v);
         let mut file = create();
         let mut body = Vec::new();
@@ -463,9 +463,9 @@ mod tests {
     fn a_headless_section_saves_and_loads() {
         let mut log = OpLog::new();
         let a = log.agent("a");
-        let v = log.add_insert(a, &[], 0, "abcdef".chars());
-        let v = log.add_mark(a, &v, 4, 1);
-        let v = log.add_delete(a, &v, 4..5);
+        let v = log.add_insert(None, a, &[], 0, "abcdef".chars());
+        let v = log.add_mark(None, a, &v, 4, 1);
+        let v = log.add_delete(None, a, &v, 4..5);
         let mut books = Accountant::new();
         books.merge(log.view(), &v);
         let mut file = create();
@@ -488,7 +488,7 @@ mod tests {
         let mut log = OpLog::new();
         let a = log.agent("a");
         let mut books = Accountant::new();
-        let v = log.add_insert(a, &[], 0, "hi".chars());
+        let v = log.add_insert(None, a, &[], 0, "hi".chars());
         books.merge(log.view(), &v);
         let mut file = create();
         let mut body = Vec::new();
