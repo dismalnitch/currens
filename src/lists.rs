@@ -500,7 +500,7 @@ impl Container for ListState {
         v: Vec<Lv>,
     ) -> Vec<Lv> {
         let items = log.view().items_touched(id, evs, r.now);
-        let (at, to_undo) = r.books.text_reversal(log.view().list_view(id), r.now, evs);
+        let (at, to_undo) = r.books.list_reversal(log.view().list_view(id), r.now, evs);
         let mut v = crate::undo::reverse_text(log, agent, v, id, at, to_undo);
         if !items.is_empty() {
             let mut lists = kept;

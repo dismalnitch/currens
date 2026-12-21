@@ -847,7 +847,7 @@ mod tests {
             maps.catch_up(log.view());
             let version = log.version().to_vec();
             books.merge(log.view(), &version);
-            let kept = Some(Kept { lists: &mut lists, maps: &mut maps, trees: ts });
+            let kept = Some(Kept { lists: &mut lists, maps: &mut maps, trees: ts, texts: Default::default() });
             if undo {
                 books.make_undo_kept(log, a, None, kept).expect("an undo");
             } else {

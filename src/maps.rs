@@ -287,7 +287,7 @@ mod tests {
         let version = log.version().to_vec();
         books.merge(log.view(), &version);
         let undo = log.len();
-        books.make_undo_kept(&mut log, a, None, Some(crate::Kept { lists: &mut lists, maps: &mut maps, trees: &mut trees })).expect("an undo");
+        books.make_undo_kept(&mut log, a, None, Some(crate::Kept { lists: &mut lists, maps: &mut maps, trees: &mut trees, texts: Default::default() })).expect("an undo");
         maps.catch_up(log.view());
         assert_eq!(value(&log, &maps, "k"), Some(Value::Int(1)));
         // The undo's own step noted what it replaced, for its redo.
@@ -295,7 +295,7 @@ mod tests {
 
         let version = log.version().to_vec();
         books.merge(log.view(), &version);
-        books.make_redo_kept(&mut log, a, None, Some(crate::Kept { lists: &mut lists, maps: &mut maps, trees: &mut trees })).expect("a redo");
+        books.make_redo_kept(&mut log, a, None, Some(crate::Kept { lists: &mut lists, maps: &mut maps, trees: &mut trees, texts: Default::default() })).expect("a redo");
         maps.catch_up(log.view());
         assert_eq!(value(&log, &maps, "k"), Some(Value::Int(2)));
     }

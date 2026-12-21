@@ -140,7 +140,7 @@ pub(crate) struct Inner {
     rope: Rope<Plain>,
     /// Always empty: a text container holds characters only.
     markers: isolates::Markers,
-    books: Accountant,
+    pub(crate) books: Accountant,
 }
 
 impl Inner {

@@ -929,7 +929,7 @@ impl<M: Measure> Text<M> {
     /// Inside a group.
     pub fn undo(&mut self) -> Option<Changes> {
         let fresh = self.log.len();
-        let v = self.books.make_undo_kept(&mut self.log, self.me, None, Some(crate::Kept { lists: &mut self.lists, maps: &mut self.maps, trees: &mut self.trees }))?;
+        let v = self.books.make_undo_kept(&mut self.log, self.me, None, Some(crate::Kept { lists: &mut self.lists, maps: &mut self.maps, trees: &mut self.trees, texts: self.texts.iter().map(|(&c, t)| (c, &t.books)).collect() }))?;
         let edits = self.catch_up_hinting(fresh, &v);
         Some(self.changes(fresh, edits, true))
     }
@@ -942,7 +942,7 @@ impl<M: Measure> Text<M> {
     /// Inside a group.
     pub fn redo(&mut self) -> Option<Changes> {
         let fresh = self.log.len();
-        let v = self.books.make_redo_kept(&mut self.log, self.me, None, Some(crate::Kept { lists: &mut self.lists, maps: &mut self.maps, trees: &mut self.trees }))?;
+        let v = self.books.make_redo_kept(&mut self.log, self.me, None, Some(crate::Kept { lists: &mut self.lists, maps: &mut self.maps, trees: &mut self.trees, texts: self.texts.iter().map(|(&c, t)| (c, &t.books)).collect() }))?;
         let edits = self.catch_up_hinting(fresh, &v);
         Some(self.changes(fresh, edits, true))
     }
@@ -967,7 +967,7 @@ impl<M: Measure> Text<M> {
     /// Inside a group.
     pub fn undo_in(&mut self, scope: &str) -> Option<Changes> {
         let fresh = self.log.len();
-        let v = self.books.make_undo_kept(&mut self.log, self.me, Some(scope), Some(crate::Kept { lists: &mut self.lists, maps: &mut self.maps, trees: &mut self.trees }))?;
+        let v = self.books.make_undo_kept(&mut self.log, self.me, Some(scope), Some(crate::Kept { lists: &mut self.lists, maps: &mut self.maps, trees: &mut self.trees, texts: self.texts.iter().map(|(&c, t)| (c, &t.books)).collect() }))?;
         let edits = self.catch_up_hinting(fresh, &v);
         Some(self.changes(fresh, edits, true))
     }
@@ -980,7 +980,7 @@ impl<M: Measure> Text<M> {
     /// Inside a group.
     pub fn redo_in(&mut self, scope: &str) -> Option<Changes> {
         let fresh = self.log.len();
-        let v = self.books.make_redo_kept(&mut self.log, self.me, Some(scope), Some(crate::Kept { lists: &mut self.lists, maps: &mut self.maps, trees: &mut self.trees }))?;
+        let v = self.books.make_redo_kept(&mut self.log, self.me, Some(scope), Some(crate::Kept { lists: &mut self.lists, maps: &mut self.maps, trees: &mut self.trees, texts: self.texts.iter().map(|(&c, t)| (c, &t.books)).collect() }))?;
         let edits = self.catch_up_hinting(fresh, &v);
         Some(self.changes(fresh, edits, true))
     }

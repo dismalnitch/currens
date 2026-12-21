@@ -172,7 +172,7 @@ impl Doc {
     fn undo_or_redo(&mut self, undo: bool, mode: Mode) {
         self.catch_up();
         self.books.reverse_units_backwards(mode == Mode::KeptBackwards);
-        let kept = (mode != Mode::History).then_some(Kept { lists: &mut self.lists, maps: &mut self.maps, trees: &mut self.trees });
+        let kept = (mode != Mode::History).then_some(Kept { lists: &mut self.lists, maps: &mut self.maps, trees: &mut self.trees, texts: Default::default() });
         if undo {
             self.books.make_undo_kept(&mut self.log, self.me, None, kept);
         } else {

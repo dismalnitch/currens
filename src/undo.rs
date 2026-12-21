@@ -358,9 +358,9 @@ impl Accountant {
         // Kept states are read container by container, each only while
         // it's trusted: caught up when the undo began, and nothing of its
         // own landed since (see `container.rs`).
-        let (mut lists, mut maps, mut trees) = match kept {
-            Some(k) => (Some(k.lists), Some(k.maps), Some(k.trees)),
-            None => (None, None, None),
+        let (mut lists, mut maps, mut trees, texts) = match kept {
+            Some(k) => (Some(k.lists), Some(k.maps), Some(k.trees), k.texts),
+            None => (None, None, None, HashMap::new()),
         };
         // This undo's own step: its first event, and the version it begins
         // at, where its redo finds what it touched (currens#113).
@@ -385,205 +385,42 @@ impl Accountant {
                 }
             }
         }
-        let mut to_delete: BTreeSet<Lv> = BTreeSet::new();
-        let mut to_undo: Vec<Lv> = Vec::new();
-        let mut marks: Vec<(Lv, Vec<Lv>)> = Vec::new();
-        // Ranges: the step's own removed; its sets put back, where they're
-        // still the latest.
-        let mut ranges: Vec<(Lv, Option<String>)> = Vec::new();
-        let added: HashSet<Lv> = events
-            .iter()
-            .copied()
-            .filter(|&e| matches!(log.view().event(e).op, Op::Aside(Aside::RangeAdd { .. })))
-            .collect();
-        let mut sets: Vec<(Lv, Lv)> = Vec::new();
-        // Comments: the step's own taken back; its states put back.
-        let mut comments: Vec<(Lv, CommentState)> = Vec::new();
-        let mut states: Vec<Lv> = Vec::new();
-        // Re-pins (#85): put back to the ends before the step, where
-        // they're still the latest.
-        let mut repins: Vec<Lv> = Vec::new();
-        let mut repinned: Vec<(Lv, Lv, Lv)> = Vec::new();
-        // Events elsewhere (#69): each text container's, and map writes.
-        let mut texts: BTreeMap<Lv, Vec<Lv>> = BTreeMap::new();
+        // Each container's share of the step: every text's (the content's
+        // too, `None`), each list's, the maps' writes and the trees' moves.
+        let mut texts_of: BTreeMap<Option<Lv>, Vec<Lv>> = BTreeMap::new();
+        let mut lists_of: BTreeMap<Lv, Vec<Lv>> = BTreeMap::new();
         let mut writes: Vec<Lv> = Vec::new();
-        // And tree moves (#115).
         let mut moves: Vec<Lv> = Vec::new();
-        let commented: HashSet<Lv> = events
-            .iter()
-            .copied()
-            .filter(|&e| matches!(log.view().event(e).op, Op::Aside(Aside::CommentAdd { .. })))
-            .collect();
-        // What the step's undeletes brought back, read all at once.
-        let undeleted: Vec<Lv> = events
-            .iter()
-            .filter(|e| !cancelled.contains(e))
-            .filter_map(|&e| match log.view().op(e) {
-                Op::Undelete { target } => Some(target),
-                _ => None,
-            })
-            .collect();
-        let brought: HashMap<Lv, Lv> = undeleted
-            .iter()
-            .copied()
-            .zip(self.deleted_by_each(log.view(), &undeleted))
-            .collect();
         for &e in &events {
             if cancelled.contains(&e) {
                 continue;
             }
-            match log.view().event(e).op {
-                Op::Insert { .. } => {
-                    to_delete.insert(e);
-                }
-                Op::Delete { .. } => to_undo.push(e),
-                // The latest of a chain of undos in the step (or a move
-                // nothing in it undid): undone, so the chain's state goes
-                // back to what it was. But a chain from a move the step
-                // made, left cancelled, is as if never made: nothing to do.
-                Op::Move { .. } | Op::Undo { .. } => {
-                    let mut x = e;
-                    let mut hops = 0;
-                    while let Op::Undo { target } = log.view().event(x).op
-                        && in_step.contains(&target)
-                    {
-                        x = target;
-                        hops += 1;
-                    }
-                    if !(log.view().kind(x) == Kind::Move && hops % 2 == 1) {
-                        to_undo.push(e);
-                    }
-                }
-                Op::Undelete { target } => {
-                    to_delete.insert(brought[&target]);
-                }
-                Op::Mark { .. } => marks.push((e, log.view().event(e).parents)),
-                Op::Aside(Aside::RangeAdd { .. }) => {
-                    if self.ranges.tag(e).is_some_and(|t| t.is_some()) {
-                        ranges.push((e, None));
-                    }
-                }
-                Op::Aside(Aside::RangeSet { range, .. }) => {
-                    if !added.contains(&range) && self.ranges.set_by(range) == Some(e) {
-                        sets.push((range, e));
-                    }
-                }
-                Op::Aside(Aside::CommentAdd { .. }) => {
-                    if self
-                        .comments
-                        .state(e)
-                        .is_some_and(|s| s != CommentState::Removed)
-                    {
-                        comments.push((e, CommentState::Removed));
-                    }
-                }
-                Op::Aside(Aside::CommentSet { comment, .. }) => {
-                    if !commented.contains(&comment) && self.comments.set_by(comment) == Some(e) {
-                        states.push(comment);
-                    }
-                }
-                // A body's edits aren't undone with the step yet: its
-                // undo needs undeletes of body deletes (a follow-up).
-                Op::Aside(Aside::BodyInsert { .. } | Aside::BodyDelete { .. }) => {}
-                Op::Aside(Aside::Repin { link, .. }) => {
-                    let latest = self.ranges.pinned_by(link).or(self.comments.pinned_by(link));
-                    if !added.contains(&link) && !commented.contains(&link) && latest == Some(e) {
-                        repins.push(link);
-                    }
-                }
-                Op::Elsewhere => match log.view().target(e) {
-                    _ if log.view().write(e).is_some() => writes.push(e),
-                    _ if log.view().tree_move(e).is_some() => moves.push(e),
-                    Some(c) => texts.entry(c).or_default().push(e),
+            let log = log.view();
+            match log.event(e).op {
+                Op::Elsewhere => match log.target(e) {
+                    _ if log.write(e).is_some() => writes.push(e),
+                    _ if log.tree_move(e).is_some() => moves.push(e),
+                    Some(c) if log.container_kind(c) == Some(ContainerKind::List) => lists_of.entry(c).or_default().push(e),
+                    Some(c) => texts_of.entry(Some(c)).or_default().push(e),
                     None => unreachable!("only a map's writes are elsewhere without a target"),
                 },
+                _ => texts_of.entry(None).or_default().push(e),
             }
         }
         let start = log.next_seq[agent.index()];
         let mut v = self.version().to_vec();
         let now = v.clone();
         log.begin_group(agent);
-        // Marks back where they were before the step: positions don't move.
-        // An item that's deleted now (a move's original, #68) gets its
-        // mark back once the undo below has revived it.
-        let mut revived_marks = Vec::new();
-        for (item, level) in self.old_levels(log.view(), &events, &marks) {
-            match self.identities().positions(&[item].into()).first() {
-                Some(&(_, pos)) => v = log.add_mark(None, agent, &v, pos, level),
-                None => revived_marks.push((item, level)),
-            }
-        }
-        // Its items out, from the end, so the positions stay put.
-        let mut at: Vec<usize> = self
-            .identities()
-            .positions(&to_delete)
-            .into_iter()
-            .map(|(_, p)| p)
-            .collect();
-        at.sort_unstable();
-        while let Some(&last) = at.last() {
-            let mut first = last;
-            while at.len() > 1 && at[at.len() - 2] + 1 == first {
-                at.pop();
-                first -= 1;
-            }
-            at.pop();
-            v = log.add_delete(None, agent, &v, first..last + 1);
-        }
-        // Deletes and moves undone, by identity: one kind-2 run.
-        if !to_undo.is_empty() {
-            v = log.add_undo(agent, &v, to_undo);
-        }
-        if !revived_marks.is_empty() {
-            let items: BTreeSet<Lv> = revived_marks.iter().map(|&(item, _)| item).collect();
-            let at: HashMap<Lv, usize> = self.shown_after(log.view(), &v, &items).into_iter().collect();
-            for (item, level) in revived_marks {
-                if let Some(&pos) = at.get(&item) {
-                    v = log.add_mark(None, agent, &v, pos, level);
-                }
-            }
-        }
-        // Sets and states put back to what they were before the step: the
-        // books there.
-        if !sets.is_empty() || !states.is_empty() || !repins.is_empty() {
-            let mut before = Accountant::new();
-            before.merge(log.view(), &log.view().event(events[0]).parents);
-            for (range, _) in sets {
-                ranges.push((range, before.ranges.tag(range).flatten()));
-            }
-            for comment in states {
-                let was = before
-                    .comments
-                    .state(comment)
-                    .unwrap_or(CommentState::Removed);
-                comments.push((comment, was));
-            }
-            for link in repins {
-                if let Some((s, e)) = before.ranges.ends(link).or(before.comments.ends(link)) {
-                    repinned.push((link, s, e));
-                }
-            }
-        }
-        for (comment, state) in comments {
-            v = log.set_comment(agent, &v, comment, state);
-        }
-        for (range, tag) in ranges {
-            v = log.set_range(agent, &v, range, tag.as_deref());
-        }
-        for (link, s, e) in repinned {
-            v = log.add_repin(agent, &v, link, s, e);
-        }
         // Each container the step touched reverses its own events. They
         // commute (see `container.rs`): any order makes the same document,
         // and this one, the order the step last touched them, is the one
         // the step's own events are in.
         let mut units: Vec<(Lv, Unit)> = Vec::new();
-        for (c, evs) in texts {
-            let unit = match log.view().container_kind(c) {
-                Some(ContainerKind::List) => Unit::List(c, evs),
-                _ => Unit::Text(c, evs),
-            };
-            units.push((unit.last(), unit));
+        for (t, evs) in texts_of {
+            units.push((*evs.last().expect("an event"), Unit::Text(t, evs)));
+        }
+        for (c, evs) in lists_of {
+            units.push((*evs.last().expect("an event"), Unit::List(c, evs)));
         }
         let mut by_map: BTreeMap<Option<Lv>, Vec<Lv>> = BTreeMap::new();
         for w in writes {
@@ -612,9 +449,21 @@ impl Accountant {
         };
         for (_, unit) in units {
             v = match unit {
-                Unit::Text(c, evs) => {
-                    let (at, to_undo) = self.text_reversal(log.view().view_of(c), &now, &evs);
-                    reverse_text(log, agent, v, c, at, to_undo)
+                Unit::Text(None, evs) => self.reverse_in_text(log, agent, v, None, &evs, &in_step),
+                Unit::Text(Some(c), evs) => {
+                    // The text's own books, if they're at the undo's start;
+                    // else built there.
+                    let built;
+                    let books = match texts.get(&c) {
+                        Some(&b) if b.version() == now.as_slice() => b,
+                        _ => {
+                            let mut b = Accountant::new();
+                            b.merge(log.view().view_of(c), &now);
+                            built = b;
+                            &built
+                        }
+                    };
+                    books.reverse_in_text(log, agent, v, Some(c), &evs, &in_step)
                 }
                 Unit::List(c, evs) => {
                     let kept = trusted(lists.as_deref_mut(), log.view(), &r, c);
@@ -634,6 +483,195 @@ impl Accountant {
         (start..log.next_seq[agent.index()], v)
     }
 
+    /// Reverses `evs`, a step's events in text `text` (`None`: the
+    /// content), over these books, that text's at the undo's start: its
+    /// marks put back, its inserts deleted where they show, its deletes and
+    /// moves undone, its ranges' and comments' sets and re-pins put back.
+    /// Returns the version after, from `v`.
+    #[allow(clippy::too_many_arguments)]
+    fn reverse_in_text<T: Clone>(
+        &self,
+        log: &mut OpLog<T>,
+        agent: AgentId,
+        mut v: Vec<Lv>,
+        text: Option<Lv>,
+        evs: &[Lv],
+        in_step: &HashSet<Lv>,
+    ) -> Vec<Lv> {
+        let mut to_delete: BTreeSet<Lv> = BTreeSet::new();
+        let mut to_undo: Vec<Lv> = Vec::new();
+        let mut marks: Vec<(Lv, Vec<Lv>)> = Vec::new();
+        // Ranges: the step's own removed; its sets put back, where they're
+        // still the latest.
+        let mut ranges: Vec<(Lv, Option<String>)> = Vec::new();
+        let added: HashSet<Lv> = evs
+            .iter()
+            .copied()
+            .filter(|&e| matches!(own(log, text).event(e).op, Op::Aside(Aside::RangeAdd { .. })))
+            .collect();
+        let mut sets: Vec<(Lv, Lv)> = Vec::new();
+        // Comments: the step's own taken back; its states put back.
+        let mut comments: Vec<(Lv, CommentState)> = Vec::new();
+        let mut states: Vec<Lv> = Vec::new();
+        // Re-pins (#85): put back to the ends before the step, where
+        // they're still the latest.
+        let mut repins: Vec<Lv> = Vec::new();
+        let mut repinned: Vec<(Lv, Lv, Lv)> = Vec::new();
+        let commented: HashSet<Lv> = evs
+            .iter()
+            .copied()
+            .filter(|&e| matches!(own(log, text).event(e).op, Op::Aside(Aside::CommentAdd { .. })))
+            .collect();
+        // What the step's undeletes brought back, read all at once.
+        let undeleted: Vec<Lv> = evs
+            .iter()
+                        .filter_map(|&e| match own(log, text).op(e) {
+                Op::Undelete { target } => Some(target),
+                _ => None,
+            })
+            .collect();
+        let brought: HashMap<Lv, Lv> = undeleted
+            .iter()
+            .copied()
+            .zip(self.deleted_by_each(own(log, text), &undeleted))
+            .collect();
+        for &e in evs {
+            match own(log, text).event(e).op {
+                Op::Insert { .. } => {
+                    to_delete.insert(e);
+                }
+                Op::Delete { .. } => to_undo.push(e),
+                // The latest of a chain of undos in the step (or a move
+                // nothing in it undid): undone, so the chain's state goes
+                // back to what it was. But a chain from a move the step
+                // made, left cancelled, is as if never made: nothing to do.
+                Op::Move { .. } | Op::Undo { .. } => {
+                    let mut x = e;
+                    let mut hops = 0;
+                    while let Op::Undo { target } = own(log, text).event(x).op
+                        && in_step.contains(&target)
+                    {
+                        x = target;
+                        hops += 1;
+                    }
+                    if !(own(log, text).kind(x) == Kind::Move && hops % 2 == 1) {
+                        to_undo.push(e);
+                    }
+                }
+                Op::Undelete { target } => {
+                    to_delete.insert(brought[&target]);
+                }
+                Op::Mark { .. } => marks.push((e, own(log, text).event(e).parents)),
+                Op::Aside(Aside::RangeAdd { .. }) => {
+                    if self.ranges.tag(e).is_some_and(|t| t.is_some()) {
+                        ranges.push((e, None));
+                    }
+                }
+                Op::Aside(Aside::RangeSet { range, .. }) => {
+                    if !added.contains(&range) && self.ranges.set_by(range) == Some(e) {
+                        sets.push((range, e));
+                    }
+                }
+                Op::Aside(Aside::CommentAdd { .. }) => {
+                    if self
+                        .comments
+                        .state(e)
+                        .is_some_and(|s| s != CommentState::Removed)
+                    {
+                        comments.push((e, CommentState::Removed));
+                    }
+                }
+                Op::Aside(Aside::CommentSet { comment, .. }) => {
+                    if !commented.contains(&comment) && self.comments.set_by(comment) == Some(e) {
+                        states.push(comment);
+                    }
+                }
+                // Another container's: not in this text's own history.
+                Op::Elsewhere => unreachable!("a text's own events"),
+                // A body's edits aren't undone with the step yet: its
+                // undo needs undeletes of body deletes (a follow-up).
+                Op::Aside(Aside::BodyInsert { .. } | Aside::BodyDelete { .. }) => {}
+                Op::Aside(Aside::Repin { link, .. }) => {
+                    let latest = self.ranges.pinned_by(link).or(self.comments.pinned_by(link));
+                    if !added.contains(&link) && !commented.contains(&link) && latest == Some(e) {
+                        repins.push(link);
+                    }
+                }
+            }
+        }
+        // Marks back where they were before the step: positions don't move.
+        // An item that's deleted now (a move's original, #68) gets its
+        // mark back once the undo below has revived it.
+        let mut revived_marks = Vec::new();
+        for (item, level) in self.old_levels(own(log, text), evs, &marks) {
+            match self.identities().positions(&[item].into()).first() {
+                Some(&(_, pos)) => v = log.add_mark(text, agent, &v, pos, level),
+                None => revived_marks.push((item, level)),
+            }
+        }
+        // Its items out, from the end, so the positions stay put.
+        let mut at: Vec<usize> = self
+            .identities()
+            .positions(&to_delete)
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect();
+        at.sort_unstable();
+        while let Some(&last) = at.last() {
+            let mut first = last;
+            while at.len() > 1 && at[at.len() - 2] + 1 == first {
+                at.pop();
+                first -= 1;
+            }
+            at.pop();
+            v = log.add_delete(text, agent, &v, first..last + 1);
+        }
+        // Deletes and moves undone, by identity: one kind-2 run.
+        if !to_undo.is_empty() {
+            v = log.add_undo(agent, &v, to_undo);
+        }
+        if !revived_marks.is_empty() {
+            let items: BTreeSet<Lv> = revived_marks.iter().map(|&(item, _)| item).collect();
+            let at: HashMap<Lv, usize> = self.shown_after(own(log, text), &v, &items).into_iter().collect();
+            for (item, level) in revived_marks {
+                if let Some(&pos) = at.get(&item) {
+                    v = log.add_mark(text, agent, &v, pos, level);
+                }
+            }
+        }
+        // Sets and states put back to what they were before the step: the
+        // books there.
+        if !sets.is_empty() || !states.is_empty() || !repins.is_empty() {
+            let mut before = Accountant::new();
+            before.merge(own(log, text), &own(log, text).event(evs[0]).parents);
+            for (range, _) in sets {
+                ranges.push((range, before.ranges.tag(range).flatten()));
+            }
+            for comment in states {
+                let was = before
+                    .comments
+                    .state(comment)
+                    .unwrap_or(CommentState::Removed);
+                comments.push((comment, was));
+            }
+            for link in repins {
+                if let Some((s, e)) = before.ranges.ends(link).or(before.comments.ends(link)) {
+                    repinned.push((link, s, e));
+                }
+            }
+        }
+        for (comment, state) in comments {
+            v = log.set_comment(agent, &v, comment, state);
+        }
+        for (range, tag) in ranges {
+            v = log.set_range(agent, &v, range, tag.as_deref());
+        }
+        for (link, s, e) in repinned {
+            v = log.add_repin(agent, &v, link, s, e);
+        }
+        v
+    }
+
     /// Reverses a step's events `evs` in text container `text` (#69), as
     /// the root text's are: its inserts deleted where they show, its
     /// deletes undone, its undeletes deleted again. Over the container's own
@@ -643,7 +681,7 @@ impl Accountant {
     /// What undoing `evs`, one container's events of a step, takes there:
     /// the positions (as of `now`) to delete again, and the deletes to
     /// undo. Read from `own`, the container's own view.
-    pub(crate) fn text_reversal<U: Clone>(&self, own: Log<'_, U>, now: &[Lv], evs: &[Lv]) -> (Vec<usize>, Vec<Lv>) {
+    pub(crate) fn list_reversal<U: Clone>(&self, own: Log<'_, U>, now: &[Lv], evs: &[Lv]) -> (Vec<usize>, Vec<Lv>) {
         let mut books = Accountant::new();
         books.merge(own, now);
         let mut to_delete: BTreeSet<Lv> = BTreeSet::new();
@@ -665,7 +703,7 @@ impl Accountant {
                 Op::Undelete { .. } => {
                     to_delete.insert(brought.next().expect("one for each undelete"));
                 }
-                _ => unreachable!("a text container holds only inserts, deletes and undeletes"),
+                _ => unreachable!("a list holds only inserts, deletes and undeletes"),
             }
         }
         let mut at: Vec<usize> = books
@@ -845,21 +883,10 @@ impl Accountant {
 /// events.
 /// One container's share of a step being undone: its events.
 enum Unit {
-    Text(Lv, Vec<Lv>),
+    Text(Option<Lv>, Vec<Lv>),
     List(Lv, Vec<Lv>),
     Map(Option<Lv>, Vec<Lv>),
     Tree(Lv, Vec<Lv>),
-}
-
-impl Unit {
-    /// The step's last event in the container.
-    fn last(&self) -> Lv {
-        let evs = match self {
-            Unit::Text(_, e) | Unit::List(_, e) | Unit::Tree(_, e) => e,
-            Unit::Map(_, e) => e,
-        };
-        *evs.last().expect("a container the step touched")
-    }
 }
 
 /// `kept`, if it's trusted for container `id` now: caught up when the undo
@@ -877,13 +904,16 @@ pub struct Kept<'a> {
     pub lists: &'a mut crate::ListState,
     pub maps: &'a mut crate::MapState,
     pub trees: &'a mut crate::TreeState,
+    /// Each text container's own books, by the event that made it (the
+    /// content's are the books the undo is made on).
+    pub texts: HashMap<Lv, &'a Accountant>,
 }
 
 
 
 
 
-/// Undoes one container's part of a step, as [`Accountant::text_reversal`]
+/// Undoes one container's part of a step, as [`Accountant::list_reversal`]
 /// read it: deletes `at` again, in runs from the end, and undoes
 /// `to_undo`.
 pub(crate) fn reverse_text<T: Clone>(
@@ -907,4 +937,12 @@ pub(crate) fn reverse_text<T: Clone>(
         v = log.add_undo(agent, &v, to_undo);
     }
     v
+}
+
+/// Text `text` of `log` (`None`: the content) as its own history.
+fn own<T: Clone>(log: &OpLog<T>, text: Option<Lv>) -> Log<'_, T> {
+    match text {
+        Some(c) => log.view().view_of(c),
+        None => log.view(),
+    }
 }
