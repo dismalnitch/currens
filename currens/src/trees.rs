@@ -29,7 +29,7 @@
 //!
 //! [`MapState`]: crate::MapState
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use crate::key::Key;
@@ -95,19 +95,61 @@ impl Was {
     }
 }
 
+/// How far back, in Lamport time, a tree keeps the moves it took in: a
+/// move arriving later than that, from a peer offline that long, rebuilds
+/// the tree from the log instead. Every event ticks the clock, keystrokes
+/// too, so this is wide; the moves in it are 16 bytes each. A stopgap until
+/// sync knows what every peer has seen, when a move is dropped once they
+/// all have it (#115).
+const KEEP: u64 = 1 << 16;
+
+/// A move's place in the order moves take effect in, owned: what pruned
+/// moves leave behind, the latest of them.
+type Order = (u64, Arc<str>, u64);
+
 /// One tree, as its moves so far make it.
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Tree {
     nodes: HashMap<Lv, At>,
     children: HashMap<TreeParent, BTreeMap<Spot, Lv>>,
-    /// Every move, in the order they take effect: what a late one undoes
-    /// and redoes. Compressed ([`Applied`]).
-    applied: Vec<Applied>,
+    /// The moves in the last `keep` of Lamport time, in the order they
+    /// take effect: what a late one undoes and redoes. Compressed
+    /// ([`Applied`]).
+    applied: VecDeque<Applied>,
+    keep: u64,
+    /// The latest move dropped from `applied`, if any: a move ordered
+    /// before it rebuilds the tree.
+    floor: Option<Order>,
+    /// The latest Lamport time of a move taken in.
+    newest: u64,
+}
+
+impl Default for Tree {
+    fn default() -> Self {
+        Tree::keeping(KEEP)
+    }
 }
 
 impl Tree {
-    /// Takes in move `lv`, in its place in the order.
-    fn take<T: Clone>(&mut self, log: Log<'_, T>, lv: Lv) {
+    fn keeping(keep: u64) -> Self {
+        Tree { nodes: HashMap::new(), children: HashMap::new(), applied: VecDeque::new(), keep, floor: None, newest: 0 }
+    }
+
+    /// Takes in move `lv` of tree `tree`, in its place in the order.
+    fn take<T: Clone>(&mut self, log: Log<'_, T>, tree: Lv, lv: Lv) {
+        let order = |x: Lv| (log.lamport(x), log.order_key(x));
+        let before_floor = self.floor.as_ref().is_some_and(|(l, agent, seq)| order(lv) < (*l, (&**agent, *seq)));
+        if before_floor {
+            self.rebuild(log, tree, lv);
+        } else {
+            self.insert(log, lv);
+        }
+        self.newest = self.newest.max(log.lamport(lv));
+        self.prune(log);
+    }
+
+    /// Takes in move `lv` among the moves kept.
+    fn insert<T: Clone>(&mut self, log: Log<'_, T>, lv: Lv) {
         let order = |x: Lv| (log.lamport(x), log.order_key(x));
         let at = self.applied.partition_point(|a| order(a.lv) < order(lv));
         for k in (at..self.applied.len()).rev() {
@@ -118,6 +160,30 @@ impl Tree {
         self.applied.insert(at, Applied { lv, was });
         for k in at + 1..self.applied.len() {
             self.applied[k].was = self.apply(log, self.applied[k].lv);
+        }
+    }
+
+    /// Makes the tree again from every move of it in the log up to `lv`:
+    /// for a move older than the moves kept, which undoing them can't reach.
+    fn rebuild<T: Clone>(&mut self, log: Log<'_, T>, tree: Lv, lv: Lv) {
+        let mut moves: Vec<Lv> = (0..=lv).filter(|&m| log.tree_move(m).is_some() && log.target(m) == Some(tree)).collect();
+        moves.sort_by_cached_key(|&m| (log.lamport(m), log.order_key(m)));
+        *self = Tree::keeping(self.keep);
+        for m in moves {
+            let was = self.apply(log, m);
+            self.applied.push_back(Applied { lv: m, was });
+            self.newest = self.newest.max(log.lamport(m));
+        }
+    }
+
+    /// Drops the moves older than the window.
+    fn prune<T: Clone>(&mut self, log: Log<'_, T>) {
+        while let Some(a) = self.applied.front()
+            && log.lamport(a.lv) + self.keep <= self.newest
+        {
+            let (agent, seq) = log.order_key(a.lv);
+            self.floor = Some((log.lamport(a.lv), agent.into(), seq));
+            self.applied.pop_front();
         }
     }
 
@@ -220,9 +286,11 @@ impl Tree {
 }
 
 /// Every tree of a document, at the log's latest version.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct TreeState {
     trees: HashMap<Lv, Tree>,
+    /// Each tree's window of moves kept ([`KEEP`]).
+    keep: u64,
     /// The events taken in: the log's first `seen`.
     seen: usize,
     /// For each step (by its first event) and node it moved, where the node
@@ -230,9 +298,22 @@ pub struct TreeState {
     notes: HashMap<(Lv, Lv), Option<(TreeParent, Key)>>,
 }
 
+impl Default for TreeState {
+    fn default() -> Self {
+        TreeState { trees: HashMap::new(), keep: KEEP, seen: 0, notes: HashMap::new() }
+    }
+}
+
 impl TreeState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Trees that keep only `keep` of Lamport time's moves: for tests, to
+    /// rebuild often.
+    #[cfg(test)]
+    fn keeping(keep: u64) -> Self {
+        TreeState { keep, ..Self::default() }
     }
 
     /// Takes in the log's events since last time: the trees they changed,
@@ -242,10 +323,12 @@ impl TreeState {
         for lv in self.seen..log.len() {
             if log.tree_move(lv).is_some() {
                 let tree = log.target(lv).expect("a move is in its tree");
-                self.trees.entry(tree).or_default().take(log, lv);
+                let keep = self.keep;
+                self.trees.entry(tree).or_insert_with(|| Tree::keeping(keep)).take(log, tree, lv);
                 touched.insert(tree);
             } else if let Some((_, _, Some(Value::New(ContainerKind::Tree)))) = log.write(lv) {
-                self.trees.entry(lv).or_default();
+                let keep = self.keep;
+                self.trees.entry(lv).or_insert_with(|| Tree::keeping(keep));
                 touched.insert(lv);
             }
         }
@@ -442,7 +525,7 @@ impl<'a, T: Clone> Log<'a, T> {
         moves.sort_by_key(|&lv| (self.lamport(lv), self.order_key(lv)));
         let mut t = Tree::default();
         for lv in moves {
-            t.take(*self, lv);
+            t.take(*self, tree, lv);
         }
         t
     }
@@ -534,6 +617,113 @@ mod tests {
         // One of the two moves happened, never both.
         let (px, py) = shape(&ts1, &one);
         assert!(px.is_some() != py.is_some());
+    }
+
+    /// A tree as it is: each node's parent and spot.
+    fn dump(ts: &TreeState, tree: Lv) -> BTreeMap<Lv, (TreeParent, Spot)> {
+        ts.tree(tree).map(|t| t.nodes.iter().map(|(&n, a)| (n, (a.parent, a.spot.clone()))).collect()).unwrap_or_default()
+    }
+
+    #[derive(Clone, Debug)]
+    enum Act {
+        Create(usize, usize, usize),
+        Move(usize, usize, usize, usize),
+        Delete(usize, usize),
+        Send(usize, usize),
+    }
+
+    fn act() -> impl proptest::strategy::Strategy<Value = Act> {
+        use proptest::prelude::*;
+        let w = 0..3usize;
+        let n = any::<usize>();
+        prop_oneof![
+            2 => (w.clone(), n, n).prop_map(|(w, p, i)| Act::Create(w, p, i)),
+            3 => (w.clone(), n, n, n).prop_map(|(w, x, p, i)| Act::Move(w, x, p, i)),
+            1 => (w.clone(), n).prop_map(|(w, x)| Act::Delete(w, x)),
+            2 => (w.clone(), w).prop_map(|(a, b)| Act::Send(a, b)),
+        ]
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig { cases: 200, ..Default::default() })]
+
+        /// However few moves a tree keeps, late ones rebuilding it, it's
+        /// the tree that keeping them all makes, and the history's.
+        #[test]
+        fn a_tree_keeping_few_moves_is_the_same_tree(acts in proptest::collection::vec(act(), 1..80)) {
+            let mut first = OpLog::<char>::new();
+            let a0 = first.agent("setup");
+            let tree = first.add_set(None, a0, &[], "t", Value::New(ContainerKind::Tree))[0];
+            let mut logs: Vec<OpLog<char>> = vec![first.clone(), first.clone(), first];
+            let agents: Vec<AgentId> = logs.iter_mut().zip(["a", "b", "c"]).map(|(l, n)| l.agent(n)).collect();
+            // Per replica: the writer's state, and states keeping 0, 1 and 3.
+            let mut states: Vec<Vec<TreeState>> = (0..3)
+                .map(|_| {
+                    let mut v = vec![TreeState::new(), TreeState::keeping(0), TreeState::keeping(1), TreeState::keeping(3)];
+                    for s in &mut v {
+                        s.catch_up(logs[0].view());
+                    }
+                    v
+                })
+                .collect();
+            let all = |ts: &TreeState, log: &OpLog<char>| -> Vec<Lv> {
+                (0..log.len()).filter(|&n| ts.parent(log.view(), n).is_some()).collect()
+            };
+            let parent_of = |ts: &TreeState, log: &OpLog<char>, k: usize| {
+                let ns: Vec<Lv> = all(ts, log).into_iter().filter(|&n| ts.is_live(log.view(), n)).collect();
+                match k % (ns.len() + 1) {
+                    0 => TreeParent::Root,
+                    i => TreeParent::Node(ns[i - 1]),
+                }
+            };
+            for act in acts {
+                let touched = match act {
+                    Act::Create(w, p, i) => {
+                        let (log, ts) = (&mut logs[w], &mut states[w][0]);
+                        let parent = parent_of(ts, log, p);
+                        let len = ts.children(tree, parent).len();
+                        ts.create(log, tree, agents[w], parent, i % (len + 1));
+                        w
+                    }
+                    Act::Move(w, x, p, i) => {
+                        let (log, ts) = (&mut logs[w], &mut states[w][0]);
+                        let live: Vec<Lv> = all(ts, log).into_iter().filter(|&n| ts.is_live(log.view(), n)).collect();
+                        if live.is_empty() { continue; }
+                        let node = live[x % live.len()];
+                        let parent = parent_of(ts, log, p);
+                        if ts.would_cycle(log.view(), node, parent) { continue; }
+                        let len = ts.children(tree, parent).into_iter().filter(|&c| c != node).count();
+                        ts.move_node(log, node, agents[w], parent, i % (len + 1));
+                        w
+                    }
+                    Act::Delete(w, x) => {
+                        let (log, ts) = (&mut logs[w], &mut states[w][0]);
+                        let live: Vec<Lv> = all(ts, log).into_iter().filter(|&n| ts.is_live(log.view(), n)).collect();
+                        if live.is_empty() { continue; }
+                        ts.delete(log, live[x % live.len()], agents[w]);
+                        w
+                    }
+                    Act::Send(from, to) => {
+                        if from == to { continue; }
+                        let mut out = Vec::new();
+                        logs[from].view().encode_chunk(0..logs[from].len(), &mut out);
+                        logs[to].decode_chunk(&out).expect("decodes");
+                        to
+                    }
+                };
+                let log = &logs[touched];
+                for s in &mut states[touched] {
+                    s.catch_up(log.view());
+                }
+                let full = dump(&states[touched][0], tree);
+                for s in &states[touched][1..] {
+                    proptest::prop_assert_eq!(&dump(s, tree), &full);
+                }
+                let mut h = TreeState::new();
+                h.trees.insert(tree, log.view().tree_at(tree, log.version()));
+                proptest::prop_assert_eq!(&dump(&h, tree), &full);
+            }
+        }
     }
 
     #[test]
