@@ -37,7 +37,7 @@
 use std::cmp::Reverse;
 use std::ops::Range;
 
-use mamre::codec::{DecodeError, get_usize, put_usize};
+use crate::codec::{DecodeError, get_usize, put_usize};
 
 use crate::oplog::Lv;
 use crate::walk::{BASE_ITEM, UNDERWATER};

@@ -15,7 +15,7 @@
 
 use std::fmt;
 
-use crate::{Item, SumTree};
+use meitar::sumtree::{Item, SumTree};
 
 /// Why bytes couldn't be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -249,18 +249,16 @@ impl Codec for String {
     }
 }
 
-impl<T: Item + Codec, const CAP: usize> SumTree<T, CAP> {
-    /// Appends the tree's bytes: how many items, then the items as a run.
-    /// Summaries aren't written; they're rebuilt on load.
-    pub fn encode(&self, out: &mut Vec<u8>) {
+/// A tree's bytes: how many items, then the items as a run. Summaries
+/// aren't written; they're rebuilt on load.
+impl<T: Item + Codec, const CAP: usize> Codec for SumTree<T, CAP> {
+    fn encode(&self, out: &mut Vec<u8>) {
         let items = self.items();
         put_usize(out, items.len());
         T::encode_run(&items, out);
     }
 
-    /// Reads a tree written by [`encode`](Self::encode), rebuilding its
-    /// summaries.
-    pub fn decode(input: &mut &[u8]) -> Result<Self, DecodeError> {
+    fn decode(input: &mut &[u8]) -> Result<Self, DecodeError> {
         let n = get_usize(input)?;
         Ok(T::decode_run(n, input)?.into_iter().collect())
     }
@@ -357,7 +355,7 @@ fn crc32c_table(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Summary;
+    use meitar::sumtree::Summary;
     use proptest::prelude::*;
 
     /// A number as a tree item, summed.

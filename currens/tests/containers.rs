@@ -391,7 +391,7 @@ fn a_chunk_with_a_container_reads_back_byte_for_byte() {
 
 fn refused(bytes: &[u8]) -> String {
     match OpLog::<char>::new().decode_chunk(bytes) {
-        Err(mamre::codec::DecodeError::Invalid(why)) => why.to_string(),
+        Err(currens::codec::DecodeError::Invalid(why)) => why.to_string(),
         other => panic!("not refused: {:?}", other.map(|_| ())),
     }
 }
@@ -461,7 +461,7 @@ fn many_writes_into_a_container_decode_and_a_branch_that_never_saw_it_doesnt() {
     wrong.add_set(Some(made[0]), b, &before, "k", Value::Int(-1));
     assert_eq!(
         match OpLog::<char>::new().decode_chunk(&chunk(&wrong, 0)) {
-            Err(mamre::codec::DecodeError::Invalid(why)) => why,
+            Err(currens::codec::DecodeError::Invalid(why)) => why,
             other => panic!("not refused: {:?}", other.map(|_| ())),
         },
         "a target that isn't an earlier container its run saw"

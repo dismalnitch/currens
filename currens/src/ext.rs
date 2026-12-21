@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 
-use mamre::codec::{DecodeError, get_str, put_str};
+use crate::codec::{DecodeError, get_str, put_str};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 

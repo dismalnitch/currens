@@ -285,7 +285,7 @@ fn listed() -> Vec<u8> {
 
 fn refused(bytes: &[u8]) -> String {
     match OpLog::<char>::new().decode_chunk(bytes) {
-        Err(mamre::codec::DecodeError::Invalid(why)) => why.to_string(),
+        Err(currens::codec::DecodeError::Invalid(why)) => why.to_string(),
         other => panic!("not refused: {:?}", other.map(|_| ())),
     }
 }

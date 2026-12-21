@@ -27,9 +27,9 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
-use mamre::codec::{DecodeError, get_usize, put_usize};
-use mamre::cursor::Bias;
-use mamre::{Item, SeekTarget, SumTree, Summary};
+use crate::codec::{DecodeError, get_usize, put_usize};
+use meitar::sumtree::cursor::Bias;
+use meitar::sumtree::{Item, SeekTarget, SumTree, Summary};
 
 use crate::key::Key;
 use crate::oplog::Lv;

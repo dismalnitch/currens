@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use diamond_types::list::OpLog as Diamond;
 use diamond_types::list::operation::OpKind;
 use currens::{Lv, Op, OpLog, Sequence};
-use mamre_rope::Rope;
+use meitar::Rope;
 
 const TRACES: [(&str, &str); 7] = [
     ("S1", "sequential"),

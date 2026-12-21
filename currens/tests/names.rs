@@ -25,7 +25,7 @@ fn find(bytes: &[u8], what: &str) -> usize {
 
 fn refused(bytes: &[u8]) -> &'static str {
     match OpLog::<char>::new().decode_chunk(bytes) {
-        Err(mamre::codec::DecodeError::Invalid(why)) => why,
+        Err(currens::codec::DecodeError::Invalid(why)) => why,
         other => panic!("not refused: {:?}", other.map(|_| ())),
     }
 }

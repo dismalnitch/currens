@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use mamre::codec::{
+use crate::codec::{
     Codec, DecodeError, get_frame, get_str, get_usize, get_varint, put_frame, put_str, put_usize,
     put_varint,
 };

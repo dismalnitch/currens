@@ -435,7 +435,7 @@ proptest! {
 /// A summary saying how many events of each agent: built by decoding, the
 /// way one arrives.
 fn summary_of(counts: &[(&str, u64)]) -> currens::sync::Summary {
-    use mamre::codec::{Codec, put_str, put_usize, put_varint};
+    use currens::codec::{Codec, put_str, put_usize, put_varint};
     let mut bytes = Vec::new();
     let counts: Vec<_> = counts.iter().filter(|(_, n)| *n > 0).collect();
     put_usize(&mut bytes, counts.len());

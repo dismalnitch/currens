@@ -17,7 +17,7 @@
 //! handing the edit back. Everything from elsewhere is
 //! [`merge`](Accountant::merge)d, and its changes applied.
 
-use mamre::codec::{DecodeError, get_usize, put_usize};
+use crate::codec::{DecodeError, get_usize, put_usize};
 
 use crate::anchors::Anchors;
 use crate::oplog::Log;

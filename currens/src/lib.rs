@@ -61,7 +61,7 @@
 //! - the walk's records, [`Identities`] and [`Anchors`] are mamre
 //!   `SumTree`s, sought by their summaries;
 //! - the log, sync messages, files and the accountant's books are written
-//!   with `mamre::codec`, whose `DecodeError` the decoding functions return.
+//!   with [`codec`], whose `DecodeError` the decoding functions return.
 //!
 //! The parts that don't need either are the reference ([`reference`](mod@reference)) and
 //! the simple walk: plain lists, correct and slow. A CRDT without mamre
@@ -71,6 +71,7 @@ mod accountant;
 mod action;
 mod anchors;
 mod comments;
+pub mod codec;
 pub mod container;
 // Kept in the books' format until it's cleaned out (#20): always empty.
 #[allow(dead_code)]

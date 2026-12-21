@@ -6,7 +6,7 @@
 use diamond_types::list::OpLog;
 use diamond_types::{LocalVersion, Time};
 use mamre_diamond::merge;
-use mamre_rope::{Markdown, Rope};
+use meitar::{Rope, Units};
 use proptest::prelude::*;
 
 #[derive(Clone, Debug)]
@@ -97,7 +97,7 @@ fn play(acts: &[Act]) -> Result<(), String> {
     let want_tip = oplog.checkout_tip().content().to_string();
 
     // From scratch to the tip.
-    let mut rope: Rope<Markdown, 8> = Rope::new();
+    let mut rope: Rope<Units, 8> = Rope::new();
     merge(&mut rope, &oplog, &[], &tip);
     rope.check()?;
     if rope.to_string() != want_tip {
@@ -111,7 +111,7 @@ fn play(acts: &[Act]) -> Result<(), String> {
     // replica does when everyone else's edits arrive.
     for (r, version) in versions.iter().enumerate() {
         let want = oplog.checkout(version).content().to_string();
-        let mut rope: Rope<Markdown, 8> = Rope::new();
+        let mut rope: Rope<Units, 8> = Rope::new();
         merge(&mut rope, &oplog, &[], version);
         if rope.to_string() != want {
             return Err(format!(
@@ -127,7 +127,7 @@ fn play(acts: &[Act]) -> Result<(), String> {
                 rope.to_string()
             ));
         }
-        if *rope.summary() != mamre_rope::TextSummary::of(&want_tip) {
+        if *rope.summary() != meitar::TextSummary::of(&want_tip) {
             return Err(format!("replica {r}: summary differs"));
         }
     }

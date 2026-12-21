@@ -22,8 +22,8 @@
 
 use std::cmp::Ordering;
 
-use mamre::cursor::Bias;
-use mamre::{Dimension, Item, SeekTarget, SumTree, Summary};
+use meitar::sumtree::cursor::Bias;
+use meitar::sumtree::{Dimension, Item, SeekTarget, SumTree, Summary};
 
 use crate::ids::Ids;
 use crate::oplog::Lv;

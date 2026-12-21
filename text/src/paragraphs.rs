@@ -16,7 +16,7 @@
 
 use std::ops::Range;
 
-use mamre_rope::Measure;
+use meitar::Measure;
 
 use crate::{Changes, SectionId, Text, TextError};
 

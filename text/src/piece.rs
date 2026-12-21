@@ -13,7 +13,7 @@
 //! aside as never a character; a text that holds that code point itself
 //! has it written twice.
 
-use mamre::codec::{Codec, DecodeError, get_str, get_varint, put_str, put_usize, put_varint};
+use currens::codec::{Codec, DecodeError, get_str, get_varint, put_str, put_usize, put_varint};
 
 use crate::Direction;
 

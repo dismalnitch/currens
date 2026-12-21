@@ -13,7 +13,7 @@
 
 use std::ops::Range;
 
-use mamre_rope::{Measure, Unit};
+use meitar::{Measure, Unit};
 
 use crate::{SectionId, Text, TextError};
 

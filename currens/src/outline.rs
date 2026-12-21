@@ -30,7 +30,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use mamre::codec::{DecodeError, get_usize, put_usize};
+use crate::codec::{DecodeError, get_usize, put_usize};
 
 use crate::anchors::Anchors;
 use crate::oplog::Lv;

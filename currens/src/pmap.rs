@@ -6,8 +6,8 @@
 
 use std::cmp::Ordering;
 
-use mamre::cursor::Bias;
-use mamre::{Item, SeekTarget, SumTree, Summary};
+use meitar::sumtree::cursor::Bias;
+use meitar::sumtree::{Item, SeekTarget, SumTree, Summary};
 
 #[derive(Clone, Debug)]
 struct Entry<K, V> {

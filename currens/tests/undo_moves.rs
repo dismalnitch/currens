@@ -211,7 +211,7 @@ fn an_undo_of_an_insert_is_refused() {
     let mut log = OpLog::<char>::new();
     assert_eq!(
         log.decode_chunk(&bytes),
-        Err(mamre::codec::DecodeError::Invalid(
+        Err(currens::codec::DecodeError::Invalid(
             "an undo of something not a delete, a move or an undo of a move"
         ))
     );

@@ -52,5 +52,5 @@ fn decoding_refuses_a_move_of_what_isnt_a_node() {
     // itself (back 3 from event 3 is event 0).
     b[at + 3] = 3 << 1;
     let mut log = OpLog::<char>::new();
-    assert_eq!(log.decode_chunk(&b), Err(mamre::codec::DecodeError::Invalid("a move of something that isn't a node of its tree")));
+    assert_eq!(log.decode_chunk(&b), Err(currens::codec::DecodeError::Invalid("a move of something that isn't a node of its tree")));
 }

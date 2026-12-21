@@ -1,21 +1,11 @@
-[package]
-name = "mamre"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
-description = "A sum tree: a B+ tree that keeps running totals, and can be a Merkle tree too"
-repository = "https://github.com/dismalnitch/mamre"
-publish = false
-
-# The tree is this root package; mixins built on its public API are members.
+# The CRDT and what's built on it. The sum tree and the rope they stand on
+# are meitar (github.com/dismalnitch/meitar), pinned by tag.
 [workspace]
-members = ["rope", "diamond", "currens", "text"]
+members = ["diamond", "currens", "text"]
+resolver = "3"
 
-[dev-dependencies]
-proptest = "1.12"
-
-[dependencies]
-arrayvec = "0.7.8"
+[workspace.dependencies]
+meitar = { git = "https://github.com/dismalnitch/meitar", tag = "v0.1.0" }
 
 # The property tests check every operation against slow models; unoptimized,
 # they take minutes. Debug assertions and overflow checks stay on.

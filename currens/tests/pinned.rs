@@ -317,7 +317,7 @@ fn a_repin_round_trips_in_a_chunk() {
     wrong[k] = bad.as_bytes()[k];
     assert_eq!(
         OpLog::<char>::new().decode_chunk(&wrong),
-        Err(mamre::codec::DecodeError::Invalid(
+        Err(currens::codec::DecodeError::Invalid(
             "a re-pin of something not an earlier comment or range"
         ))
     );

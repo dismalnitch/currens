@@ -35,7 +35,7 @@
 use std::ops::Range;
 
 use currens::{ContainerKind, Follow, Lv, Value};
-use mamre_rope::Measure;
+use meitar::Measure;
 
 use crate::containers::{Changes, ListId, MapId};
 use crate::{Text, TextError};

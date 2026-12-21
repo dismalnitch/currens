@@ -26,7 +26,7 @@
 //! numbers them, and a snapshot refers to them by number. Loading reads the
 //! chunks in order, which numbers them the same.
 
-use mamre::codec::{Codec, DecodeError, get_frame, get_usize, put_frame, put_usize};
+use crate::codec::{Codec, DecodeError, get_frame, get_usize, put_frame, put_usize};
 
 use crate::accountant::Accountant;
 use crate::oplog::Log;

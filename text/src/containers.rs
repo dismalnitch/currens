@@ -13,7 +13,7 @@ use std::ops::Range;
 
 use currens::sync::Message;
 use currens::{Accountant, ContainerKind, Lv, TreeParent, Value};
-use mamre_rope::{Measure, Plain, Rope};
+use meitar::{Measure, Plain, Rope};
 
 use crate::piece::Piece;
 use crate::{Edit, Text, TextError, apply, isolates};

@@ -14,9 +14,9 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use mamre::codec::{Codec, DecodeError, get_usize, put_usize};
-use mamre::cursor::Bias;
-use mamre::{Item, SumTree, Summary};
+use crate::codec::{Codec, DecodeError, get_usize, put_usize};
+use meitar::sumtree::cursor::Bias;
+use meitar::sumtree::{Item, SumTree, Summary};
 
 use crate::graves::Graves;
 use crate::oplog::Lv;

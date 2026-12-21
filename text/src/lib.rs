@@ -47,8 +47,8 @@ use std::ops::Range;
 
 use currens::sync::Message;
 use currens::{Accountant, AgentId, Change, Copied, Follow, Lv, OpLog, Sequence, file};
-use mamre_rope::Measure;
-pub use mamre_rope::{Plain, Rope, Unit, Units};
+use meitar::Measure;
+pub use meitar::{Plain, Rope, Unit, Units};
 
 mod containers;
 mod isolates;

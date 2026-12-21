@@ -138,8 +138,7 @@ name = "currens"
 version = "0.1.0"
 dependencies = [
  "diamond-types",
- "mamre",
- "mamre-rope",
+ "meitar",
  "proptest",
  "serde",
  "serde_json",
@@ -281,31 +280,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "mamre"
-version = "0.1.0"
-dependencies = [
- "arrayvec",
- "proptest",
-]
-
-[[package]]
 name = "mamre-diamond"
 version = "0.1.0"
 dependencies = [
  "diamond-types",
- "mamre-rope",
+ "meitar",
  "proptest",
-]
-
-[[package]]
-name = "mamre-rope"
-version = "0.1.0"
-dependencies = [
- "arrayvec",
- "mamre",
- "proptest",
- "unicode-properties",
- "unicode-segmentation",
 ]
 
 [[package]]
@@ -313,10 +293,19 @@ name = "mamre-text"
 version = "0.1.0"
 dependencies = [
  "currens",
- "mamre",
- "mamre-rope",
+ "meitar",
  "proptest",
  "unicode-bidi",
+]
+
+[[package]]
+name = "meitar"
+version = "0.1.0"
+source = "git+https://github.com/dismalnitch/meitar?tag=v0.1.0#995aa37e968aeec5cb7528af1602487eb18b1bf2"
+dependencies = [
+ "arrayvec",
+ "unicode-properties",
+ "unicode-segmentation",
 ]
 
 [[package]]

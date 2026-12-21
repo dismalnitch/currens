@@ -21,7 +21,7 @@ perf = []
 range-moves = []
 
 [dependencies]
-mamre = { path = ".." }
+meitar.workspace = true
 # Side data (ranges, comments, undo steps, the history index) is written as
 # JSON, beside the core log's own bytes: see `ext.rs`.
 serde = { version = "1", features = ["derive"] }
@@ -32,7 +32,6 @@ proptest = "1.12"
 # The reference implementation of the paper: an independent oracle.
 diamond-types = "1.0.0"
 # A real document for the benchmarks to apply changes to.
-mamre-rope = { path = "../rope" }
 
 # Benchmarks on the Eg-walker paper's editing traces: fetch them first with
 # benchmark_data/fetch.sh.

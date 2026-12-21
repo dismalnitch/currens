@@ -12,7 +12,7 @@
 //!
 //! ```
 //! use diamond_types::list::OpLog;
-//! use mamre_rope::Rope;
+//! use meitar::Rope;
 //!
 //! let mut oplog = OpLog::new();
 //! let fred = oplog.get_or_create_agent_id("fred");
@@ -28,7 +28,7 @@
 use diamond_types::Time;
 use diamond_types::list::OpLog;
 use diamond_types::list::operation::{OpKind, Operation};
-use mamre_rope::{Measure, Rope};
+use meitar::{Measure, Rope};
 
 /// Brings `rope`, which holds the document at version `from`, up to version
 /// `to`.

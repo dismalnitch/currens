@@ -16,7 +16,7 @@ fn backspaces_come_out_reversed_and_play() {
         .filter(|op| !op.loc.fwd)
         .count();
     assert!(reversed > 0, "expected a reversed run of backspaces");
-    let mut rope: mamre_rope::Rope = mamre_rope::Rope::new();
+    let mut rope: meitar::Rope = meitar::Rope::new();
     mamre_diamond::merge(&mut rope, &oplog, &[], &oplog.local_version());
     assert_eq!(rope.to_string(), oplog.checkout_tip().content().to_string());
 }

@@ -12,8 +12,8 @@
 use std::cmp::Ordering;
 use std::ops::Range;
 
-use mamre::cursor::Bias;
-use mamre::{Item, SeekTarget, SumTree, Summary};
+use meitar::sumtree::cursor::Bias;
+use meitar::sumtree::{Item, SeekTarget, SumTree, Summary};
 
 use crate::key::Key;
 use crate::list::Place;
