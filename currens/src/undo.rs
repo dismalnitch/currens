@@ -580,11 +580,12 @@ impl Accountant {
             v = match log.view().container_kind(c) {
                 Some(ContainerKind::List) => {
                     let own = log.view().list_log(c);
-                    self.reverse_text(log, own.view(), agent, &now, v, c, &evs)
+                    let (at, to_undo) = self.text_reversal(own.view(), &now, &evs);
+                    reverse_text(log, agent, v, c, at, to_undo)
                 }
                 _ => {
-                    let own = log.view().container_log(c);
-                    self.reverse_text(log, own.view(), agent, &now, v, c, &evs)
+                    let (at, to_undo) = self.text_reversal(log.view().view_of(c), &now, &evs);
+                    reverse_text(log, agent, v, c, at, to_undo)
                 }
             };
         }
@@ -609,16 +610,10 @@ impl Accountant {
     /// books at `now`, the version before the undo. Returns the version
     /// after, from `v`.
     #[allow(clippy::too_many_arguments)]
-    fn reverse_text<T: Clone, U: Clone>(
-        &self,
-        log: &mut OpLog<T>,
-        own: Log<'_, U>,
-        agent: AgentId,
-        now: &[Lv],
-        mut v: Vec<Lv>,
-        text: Lv,
-        evs: &[Lv],
-    ) -> Vec<Lv> {
+    /// What undoing `evs`, one container's events of a step, takes there:
+    /// the positions (as of `now`) to delete again, and the deletes to
+    /// undo. Read from `own`, the container's own view.
+    fn text_reversal<U: Clone>(&self, own: Log<'_, U>, now: &[Lv], evs: &[Lv]) -> (Vec<usize>, Vec<Lv>) {
         let mut books = Accountant::new();
         books.merge(own, now);
         let mut to_delete: BTreeSet<Lv> = BTreeSet::new();
@@ -650,19 +645,7 @@ impl Accountant {
             .map(|(_, p)| p)
             .collect();
         at.sort_unstable();
-        while let Some(&last) = at.last() {
-            let mut first = last;
-            while at.len() > 1 && at[at.len() - 2] + 1 == first {
-                at.pop();
-                first -= 1;
-            }
-            at.pop();
-            v = log.delete_from(Some(text), agent, &v, first..last + 1);
-        }
-        if !to_undo.is_empty() {
-            v = log.add_undo(agent, &v, to_undo);
-        }
-        v
+        (at, to_undo)
     }
 
     /// Where each of `items` shows at version `v`, a line of this
@@ -876,6 +859,32 @@ fn reverse_writes<T: Clone>(
                 None => log.add_remove(map, agent, &v, &key),
             };
         }
+    }
+    v
+}
+
+/// Undoes one container's part of a step, as [`Accountant::text_reversal`]
+/// read it: deletes `at` again, in runs from the end, and undoes
+/// `to_undo`.
+fn reverse_text<T: Clone>(
+    log: &mut OpLog<T>,
+    agent: AgentId,
+    mut v: Vec<Lv>,
+    text: Lv,
+    mut at: Vec<usize>,
+    to_undo: Vec<Lv>,
+) -> Vec<Lv> {
+    while let Some(&last) = at.last() {
+        let mut first = last;
+        while at.len() > 1 && at[at.len() - 2] + 1 == first {
+            at.pop();
+            first -= 1;
+        }
+        at.pop();
+        v = log.delete_from(Some(text), agent, &v, first..last + 1);
+    }
+    if !to_undo.is_empty() {
+        v = log.add_undo(agent, &v, to_undo);
     }
     v
 }

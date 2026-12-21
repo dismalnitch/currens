@@ -27,7 +27,7 @@
 //! A document's log holds more than its text (#69): a root map beside the
 //! root text, and containers made by writing a new one to a map, each a
 //! text or a map of its own ([`OpLog::add_set`], [`OpLog::text_in`],
-//! [`OpLog::container_log`]). They share the one log: one order, one sync,
+//! [`Log::view_of`]). They share the one log: one order, one sync,
 //! one file and one undo history, with steps that span them. A map's key
 //! takes its latest write, and reports the ones it beat ([`Written`]). A
 //! list (#82) holds values in order, edited as a text is, and shows a

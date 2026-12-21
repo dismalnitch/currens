@@ -102,6 +102,6 @@ impl<'a, T: Clone> Log<'a, T> {
 
     /// Text container `text`'s items at `version` (#69).
     pub fn text_in(&self, text: Lv, version: &[Lv]) -> Vec<T> {
-        self.container_log(text).view().checkout(version)
+        self.view_of(text).checkout(version)
     }
 }

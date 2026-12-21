@@ -210,7 +210,7 @@ impl<M: Measure> Text<M> {
         let lists = self.lists.catch_up(self.log.view());
         let mut texts = Vec::new();
         for t in dirty {
-            let log = self.log.view().container_log(t);
+            let log = self.log.view().view_of(t);
             let inner = self.texts.entry(t).or_insert_with(Inner::new);
             let changes = inner.books.merge(log.view(), self.log.version());
             let edits = apply(&mut inner.rope, &mut inner.markers, &inner.books, &changes);

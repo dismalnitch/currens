@@ -439,10 +439,24 @@ impl<T> OpLog<T> {
 }
 
 impl<'a, T> Log<'a, T> {
-    /// Run `i`, as the graph numbers its entries.
+    /// Run `i`, as the graph numbers its entries. In a view of a
+    /// container, its own runs are the text's (no target), and every
+    /// other is foreign: only its numbers count.
     pub(crate) fn run(&self, i: usize) -> Run<'a, T> {
         let o = &self.ops[i];
-        Run { entry: &self.graph.entries[i], target: o.target, op: &o.op }
+        let entry = &self.graph.entries[i];
+        match self.me {
+            None => Run { entry, target: o.target, op: &o.op },
+            Some(_) if o.target == self.me => Run { entry, target: None, op: &o.op },
+            Some(me) => Run { entry, target: Some(me), op: &RunOp::Foreign { len: 0 } },
+        }
+    }
+
+
+    /// Whether lineage starting at `first` is this view's own: all of it
+    /// for the root's view, as the root's log holds every container's.
+    fn own_lineage(&self, first: Lv) -> bool {
+        self.me.is_none() || self.ops[self.graph.entry_index(first)].target == self.me
     }
 
     pub(crate) fn run_get(&self, i: usize) -> Option<Run<'a, T>> {
@@ -1194,6 +1208,15 @@ impl<T: Clone> OpLog<T> {
 }
 
 impl<'a, T: Clone> Log<'a, T> {
+    /// Text container `text` as the root text is read (#69): its events
+    /// are the text's, every other is [`Op::Elsewhere`], with the same
+    /// numbers, parents, agents and Lamport times, so it merges and walks
+    /// exactly as the root does. A view: it copies nothing.
+    pub fn view_of(&self, text: Lv) -> Log<'a, T> {
+        assert_eq!(self.container_kind(text), Some(ContainerKind::Text), "{text} isn't a text container");
+        Log { me: Some(text), ..*self }
+    }
+
     /// Event `lv`, as the root text sees it: an event elsewhere (another
     /// container's, or the root map's) is [`Op::Elsewhere`].
     pub fn event(&self, lv: Lv) -> Event<T> {
@@ -1264,35 +1287,6 @@ impl<'a, T: Clone> Log<'a, T> {
             RunOp::Remove { key } => Some((run.target, key, None)),
             _ => None,
         }
-    }
-
-    /// Text container `text`'s own log (#69), to read it as the root text
-    /// is read: its events are the root text's here, and every other event
-    /// is [`Op::Elsewhere`], with the same numbers, parents, agents and
-    /// Lamport times, so it merges and walks exactly as the root does.
-    /// Read it, check it out, keep an [`Accountant`](crate::Accountant) of
-    /// it; never add to it: add to this log with the `_in` functions.
-    pub fn container_log(&self, text: Lv) -> OpLog<T> {
-        assert_eq!(self.container_kind(text), Some(ContainerKind::Text), "{text} isn't a text container");
-        let ops = self
-            .ops
-            .iter()
-            .zip(&self.graph.entries)
-            .map(|(o, e)| {
-                if o.target == Some(text) {
-                    OpRun { target: None, op: o.op.clone() }
-                } else {
-                    OpRun { target: Some(text), op: RunOp::Foreign { len: e.len } }
-                }
-            })
-            .collect();
-        let lineage = self
-            .lineage
-            .iter()
-            .filter(|&(&first, _)| self.target(first) == Some(text))
-            .map(|(&k, &v)| (k, v))
-            .collect();
-        OpLog { graph: self.graph.clone(), ops, lineage }
     }
 
     /// The kind of container event `lv` made (#69), if it made one: a map
@@ -1529,7 +1523,7 @@ impl<'a, T> Log<'a, T> {
     /// `None` for anything else, typed text included.
     pub fn source(&self, lv: Lv) -> Option<Lv> {
         let (&first, &(source, len)) = self.lineage.range(..=lv).next_back()?;
-        (lv < first + len).then(|| source + (lv - first))
+        (lv < first + len && self.own_lineage(first)).then(|| source + (lv - first))
     }
 
     /// The pastes' copies among events `range` (#36), in runs: a move's
@@ -1551,6 +1545,7 @@ impl<'a, T> Log<'a, T> {
             .map_or(range.start, |(&first, _)| first);
         self.lineage
             .range(start..range.end)
+            .filter(|&(&first, _)| self.own_lineage(first))
             .filter_map(|(&first, &(source, len))| {
                 let from = first.max(range.start);
                 let to = (first + len).min(range.end);
