@@ -52,6 +52,9 @@ pub struct Accountant {
     /// and the level that item had just before. For an undo, which puts
     /// back the levels its step's marks replaced: memory only.
     pub(crate) marked: std::collections::HashMap<Lv, (Lv, u8)>,
+    /// Whether an undo reverses its step's containers last-touched first:
+    /// for tests that their reversals commute.
+    pub(crate) units_backwards: bool,
 }
 
 impl Default for Accountant {
@@ -64,6 +67,13 @@ impl Accountant {
     /// The books of an empty document.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Makes undos reverse their steps' containers in the opposite order:
+    /// for tests that container reversals commute (`container.rs`).
+    #[doc(hidden)]
+    pub fn reverse_units_backwards(&mut self, on: bool) {
+        self.units_backwards = on;
     }
 
     /// The books of an empty document, remembering the latest `window`
@@ -81,6 +91,7 @@ impl Accountant {
             comments: crate::comments::Comments::new(0),
             moves: Default::default(),
             marked: Default::default(),
+            units_backwards: false,
         }
     }
 
@@ -563,6 +574,7 @@ impl Accountant {
             comments: crate::comments::Comments::stale(),
             moves: crate::follow::Moves::stale(),
             marked: Default::default(),
+            units_backwards: false,
         })
     }
 }

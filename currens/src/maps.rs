@@ -18,6 +18,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::container::{Container, Reversal};
 use crate::lists::ListState;
 use crate::oplog::{AgentId, Log, Lv, OpLog};
 use crate::value::Value;
@@ -70,11 +71,6 @@ impl MapState {
         }
         self.seen = log.len();
         written
-    }
-
-    /// Whether every write in `log` is taken in.
-    pub(crate) fn caught_up<T>(&self, log: Log<'_, T>) -> bool {
-        self.seen == log.len()
     }
 
     /// Takes write `lv` to `key` of `map`: the key's winner if it beats the
@@ -145,6 +141,122 @@ impl MapState {
     pub(crate) fn note_held(&mut self, step: Lv, map: Option<Lv>, key: &str, held: Option<Lv>) {
         self.notes.entry((step, map, key.to_string())).or_insert(held);
     }
+}
+
+impl Container for MapState {
+    type Id = Option<Lv>;
+    type Changed = (Option<Lv>, String);
+
+    fn catch_up<T: Clone>(&mut self, log: Log<'_, T>) -> Vec<(Option<Lv>, String)> {
+        MapState::catch_up(self, log)
+    }
+
+    fn seen(&self) -> usize {
+        self.seen
+    }
+
+    fn container_of<T: Clone>(log: Log<'_, T>, e: Lv) -> Option<Option<Lv>> {
+        log.write(e).map(|(map, _, _)| map)
+    }
+
+    /// Puts back what a step's map writes its writes to map `id` changed (#70): each key
+    /// they wrote whose winning write at `now` is still the step's (`in_step`)
+    /// goes back to what it held at `before`, the step's start. A container it
+    /// held comes back by reference, so it's the same container. Returns the
+    /// version after, from `v`.
+    ///
+    /// With `kept` (trusted), the winners now and the writes noted
+    /// when the step began are read from it, not the history (#113), and the
+    /// undo's own step notes what each key it writes held, for its redo.
+    fn reverse<T: Clone>(
+        kept: Option<&mut Self>,
+        log: &mut OpLog<T>,
+        agent: AgentId,
+        r: &Reversal<'_>,
+        id: Self::Id,
+        evs: &[Lv],
+        v: Vec<Lv>,
+    ) -> Vec<Lv> {
+        let _ = id;
+        let (now, before, in_step) = (r.now, r.before, r.in_step);
+        let writes = evs;
+        let mut maps = kept;
+        let mut v = v;
+        // The step's last write to each key.
+        let mut keys: BTreeMap<Option<Lv>, BTreeMap<String, Lv>> = BTreeMap::new();
+        for &w in writes {
+            let (map, key, _) = log.view().write(w).expect("a map's write");
+            let last = keys.entry(map).or_default().entry(key.to_string()).or_insert(w);
+            *last = (*last).max(w);
+        }
+        // What a write set, a new container named by its write.
+        let set = |log: Log<'_, T>, w: Lv| match log.write(w).expect("a map's write").2 {
+            Some(Value::New(_)) => Some(Value::Ref(w)),
+            other => other.cloned(),
+        };
+        // Each key's winner now and when the step began, from the kept maps
+        // where they have it, else from the history (read once per map).
+        let mut puts: Vec<(Option<Lv>, String, Option<Lv>)> = Vec::new();
+        for (map, keys) in keys {
+            // Each key's winner now and at `before`, by the history.
+            let mut history: Option<(BTreeMap<String, Lv>, BTreeMap<String, Lv>)> = None;
+            for (key, mine) in keys {
+                let kept = maps.as_deref().map(|ms| (ms.get(map, &key).map(|e| e.by), ms.noted(r.step, map, &key)));
+                if !matches!(kept, Some((_, Some(_)))) && history.is_none() {
+                    history = Some((winners(log.view(), map, now), winners(log.view(), map, before)));
+                }
+                let (then, was) = match kept {
+                    Some((then, Some(was))) => {
+                        debug_assert_eq!(then, winners(log.view(), map, now).get(&key).copied(), "kept maps differ from the history");
+                        debug_assert_eq!(was, winners(log.view(), map, before).get(&key).copied(), "a map note differs from the history");
+                        (then, was)
+                    }
+                    Some((then, None)) => (then, history.as_ref().expect("read").1.get(&key).copied()),
+                    None => {
+                        let (t, w) = history.as_ref().expect("read");
+                        (t.get(&key).copied(), w.get(&key).copied())
+                    }
+                };
+                // Put back only what's still the step's: its write wins, or this
+                // agent's own undo or redo since put the step's value back (an
+                // undo of the step after it). Anyone else's write since stays.
+                let still = then.is_some_and(|by| {
+                    in_step.contains(&by) || (log.view().event(by).agent == agent && set(log.view(), by) == set(log.view(), mine))
+                });
+                if still {
+                    if let Some(ms) = maps.as_deref_mut() {
+                        ms.note_held(r.undo, map, &key, then);
+                    }
+                    puts.push((map, key, was));
+                }
+            }
+        }
+        for (map, key, was) in puts {
+            v = match was.map(|w| (w, log.view().write(w).expect("a map's write").2.cloned())) {
+                Some((w, Some(Value::New(_)))) => log.add_set(map, agent, &v, &key, Value::Ref(w)),
+                Some((_, Some(value))) => log.add_set(map, agent, &v, &key, value),
+                Some((_, None)) | None => log.add_remove(map, agent, &v, &key),
+            };
+        }
+        v
+    }
+
+    fn check<T: Clone>(&self, log: Log<'_, T>, id: Option<Lv>) {
+        let kept: BTreeMap<String, Lv> = self.keys(id).map(|(k, w)| (k.to_string(), w.by)).collect();
+        assert_eq!(kept, winners(log, id, log.version()), "a kept map differs from the history");
+    }
+
+    fn growth(&self) -> usize {
+        self.notes
+            .keys()
+            .map(|(_, _, key)| std::mem::size_of::<((Lv, Option<Lv>, String), Option<Lv>)>() + key.len())
+            .sum()
+    }
+}
+
+/// Each key of `map` written by `version`, with its winning write.
+fn winners<T: Clone>(log: Log<'_, T>, map: Option<Lv>, version: &[Lv]) -> BTreeMap<String, Lv> {
+    log.map_writes(map, version).into_iter().map(|(k, w)| (k, w.by)).collect()
 }
 
 #[cfg(test)]

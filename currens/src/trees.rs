@@ -32,6 +32,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
+use crate::container::{Container, Reversal};
 use crate::key::Key;
 use crate::lists::ListState;
 use crate::oplog::{AgentId, Log, Lv, OpLog, RunOp, normalize};
@@ -336,11 +337,6 @@ impl TreeState {
         touched.into_iter().collect()
     }
 
-    /// Whether every event in `log` is taken in.
-    pub(crate) fn caught_up<T>(&self, log: Log<'_, T>) -> bool {
-        self.seen == log.len()
-    }
-
     fn tree(&self, tree: Lv) -> Option<&Tree> {
         self.trees.get(&tree)
     }
@@ -540,6 +536,108 @@ impl Tree {
     /// Where `node` is, and the move that put it there.
     pub(crate) fn now_of(&self, node: Lv) -> Option<((TreeParent, Key), Lv)> {
         self.nodes.get(&node).map(|a| ((a.parent, a.spot.key.clone()), a.by))
+    }
+}
+
+impl Container for TreeState {
+    type Id = Lv;
+    type Changed = Lv;
+
+    fn catch_up<T: Clone>(&mut self, log: Log<'_, T>) -> Vec<Lv> {
+        TreeState::catch_up(self, log)
+    }
+
+    fn seen(&self) -> usize {
+        self.seen
+    }
+
+    fn container_of<T: Clone>(log: Log<'_, T>, e: Lv) -> Option<Lv> {
+        log.moved_in(e)
+    }
+
+    /// Puts back where a step's tree moves its events in tree `id` took their nodes (#115):
+    /// each node whose latest move is still the step's (or this agent's own
+    /// undo or redo putting it where the step did) goes back where it was at
+    /// `before`, the step's start, and a node the step made goes to the
+    /// trash. With `kept` (trusted), where it is now and where it was are
+    /// read from it, not the history, and the undo's own step notes where each
+    /// node it moves was, for its redo. Returns the version after, from `v`.
+    fn reverse<T: Clone>(
+        kept: Option<&mut Self>,
+        log: &mut OpLog<T>,
+        agent: AgentId,
+        r: &Reversal<'_>,
+        id: Self::Id,
+        evs: &[Lv],
+        v: Vec<Lv>,
+    ) -> Vec<Lv> {
+        let _ = id;
+        let (before, in_step) = (r.before, r.in_step);
+        let moves = evs;
+        let mut trees = kept;
+        let mut v = v;
+        use crate::trees::TreeParent;
+        // The step's last move of each node, in order.
+        let mut last: BTreeMap<Lv, Lv> = BTreeMap::new();
+        for &m in moves {
+            let (node, _, _) = log.view().tree_move(m).expect("a tree's move");
+            let e = last.entry(node).or_insert(m);
+            *e = (*e).max(m);
+        }
+        let mut last: Vec<(Lv, Lv)> = last.into_iter().collect();
+        last.sort_by_key(|&(_, m)| m);
+        // Each tree as it was and is, from the history, when needed.
+        let mut history: HashMap<Lv, (crate::trees::Tree, crate::trees::Tree)> = HashMap::new();
+        let now_v = log.version().to_vec();
+        let mut puts = Vec::new();
+        for (node, mine) in last {
+            let tree = log.view().node_tree(node).expect("a node");
+            let kept = trees.as_deref().map(|ts| (ts.now(log.view(), node), ts.noted(r.step, node)));
+            let mut hist = |log: Log<'_, T>| {
+                history
+                    .entry(tree)
+                    .or_insert_with(|| (log.tree_at(tree, &now_v), log.tree_at(tree, before)))
+                    .clone()
+            };
+            let (then, was) = match kept {
+                Some((then, Some(was))) => {
+                    debug_assert_eq!(was, hist(log.view()).1.place_of(node), "a tree note differs from the history");
+                    (then, was)
+                }
+                Some((then, None)) => (then, hist(log.view()).1.place_of(node)),
+                None => {
+                    let (t, w) = hist(log.view());
+                    (t.now_of(node), w.place_of(node))
+                }
+            };
+            let Some((at, by)) = then else { continue };
+            let mine_at = log.view().tree_move(mine).map(|(_, p, k)| (p, k.clone()));
+            let still = in_step.contains(&by) || (log.view().event(by).agent == agent && Some(&at) == mine_at.as_ref());
+            if !still {
+                continue;
+            }
+            if let Some(ts) = trees.as_deref_mut() {
+                ts.note_held(r.undo, node, Some(at.clone()));
+            }
+            puts.push((tree, node, was.unwrap_or((TreeParent::Trash, at.1))));
+        }
+        for (tree, node, (parent, key)) in puts {
+            v = log.add_tree_move(tree, agent, &v, Some(node), parent, key);
+        }
+        v
+    }
+
+    fn check<T: Clone>(&self, log: Log<'_, T>, id: Lv) {
+        let history = log.tree_at(id, log.version());
+        let empty = Tree::default();
+        let kept = self.tree(id).unwrap_or(&empty);
+        assert_eq!(kept.nodes, history.nodes, "a kept tree differs from the history");
+    }
+
+    fn growth(&self) -> usize {
+        let notes = self.notes.len() * std::mem::size_of::<((Lv, Lv), Option<(TreeParent, Key)>)>();
+        let moves: usize = self.trees.values().map(|t| t.applied.len() * std::mem::size_of::<Applied>()).sum();
+        notes + moves
     }
 }
 

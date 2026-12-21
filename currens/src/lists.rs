@@ -20,6 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use crate::accountant::Accountant;
+use crate::container::{Container, Reversal};
 use crate::list::Place;
 use crate::live::{Live, NewPlace};
 use crate::oplog::{AgentId, Log, Lv, OpLog, RunOp};
@@ -238,11 +239,6 @@ impl ListState {
         }
         let (_, past) = self.past.iter().rev().find(|(v, _)| same_version(v, version))?;
         Some(past.lists.get(&list))
-    }
-
-    /// Whether the latest events taken in are all of `log`'s.
-    pub(crate) fn caught_up<T>(&self, log: Log<'_, T>) -> bool {
-        self.seen == log.len()
     }
 
     /// Where the step whose first event is `step` found `item`, if that
@@ -469,4 +465,69 @@ fn same_version(a: &[Lv], b: &[Lv]) -> bool {
     a.sort_unstable();
     b.sort_unstable();
     a == b
+}
+
+impl Container for ListState {
+    type Id = Lv;
+    type Changed = Lv;
+
+    fn catch_up<T: Clone>(&mut self, log: Log<'_, T>) -> Vec<Lv> {
+        ListState::catch_up(self, log)
+    }
+
+    fn seen(&self) -> usize {
+        self.seen
+    }
+
+    fn container_of<T: Clone>(log: Log<'_, T>, e: Lv) -> Option<Lv> {
+        if log.write(e).is_some() || log.tree_move(e).is_some() {
+            return None;
+        }
+        log.target(e).filter(|&c| log.container_kind(c) == Some(ContainerKind::List))
+    }
+
+    /// Reverses a step's events in list `id`, as a text's are (its inserts
+    /// deleted where they show, its deletes undone), then puts the items it
+    /// touched back where they showed before it: from the step's notes
+    /// when `kept` has them, else from the history.
+    fn reverse<T: Clone>(
+        kept: Option<&mut Self>,
+        log: &mut OpLog<T>,
+        agent: AgentId,
+        r: &Reversal<'_>,
+        id: Self::Id,
+        evs: &[Lv],
+        v: Vec<Lv>,
+    ) -> Vec<Lv> {
+        let items = log.view().items_touched(id, evs, r.now);
+        let (at, to_undo) = r.books.text_reversal(log.view().list_view(id), r.now, evs);
+        let mut v = crate::undo::reverse_text(log, agent, v, id, at, to_undo);
+        if !items.is_empty() {
+            let mut lists = kept;
+            if let Some(ls) = lists.as_deref_mut() {
+                ls.note_at(log.view(), r.undo, r.undo_from, &items);
+            }
+            v = log.put_back(agent, v, r.before, &items, r.step, lists);
+        }
+        v
+    }
+
+    fn check<T: Clone>(&self, log: Log<'_, T>, id: Lv) {
+        if let Some(kept) = self.places(id) {
+            assert_eq!(kept, log.list_places(id, log.version()), "a kept list differs from the history");
+        }
+    }
+
+    fn growth(&self) -> usize {
+        self.anchors
+            .values()
+            .map(|a| {
+                std::mem::size_of::<((Lv, Lv), Anchor)>()
+                    + match a {
+                        Anchor::Absent => 0,
+                        Anchor::Showed { before, after, .. } => (before.len() + after.len()) * std::mem::size_of::<Lv>(),
+                    }
+            })
+            .sum()
+    }
 }

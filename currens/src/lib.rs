@@ -71,6 +71,7 @@ mod accountant;
 mod action;
 mod anchors;
 mod comments;
+pub mod container;
 // Kept in the books' format until it's cleaned out (#20): always empty.
 #[allow(dead_code)]
 mod blocks;

@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc ebeda62db8d73f450f44319d18a3ae046ec780bc5cb954a2fbc5ab6a034fa324 # shrinks to acts = [Remove(0, Index(0), 2), Set(0, Index(0), 2, 0), Undo(0), Undo(0), Redo(0)]
+cc 9276f4f6259e974a1fd327292eba91a2fa806b5391ba2007ce0d16cb8eb49fc2 # shrinks to acts = [Step(0, Index(0), Index(0), 'a', 0), Set(2, Index(0), 3, 0), Type(2, Index(0), 'a'), Set(0, Index(0), 3, 0), Sync(0, 1), Undo(2), Sync(0, 2), Undo(2), Redo(2)]
