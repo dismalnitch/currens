@@ -612,7 +612,7 @@ impl Container for TreeState {
             };
             let Some((at, by)) = then else { continue };
             let mine_at = log.view().tree_move(mine).map(|(_, p, k)| (p, k.clone()));
-            let still = in_step.contains(&by) || (log.view().event(by).agent == agent && Some(&at) == mine_at.as_ref());
+            let still = in_step.contains(&by) || (log.same_person(log.view().event(by).agent, agent) && Some(&at) == mine_at.as_ref());
             if !still {
                 continue;
             }

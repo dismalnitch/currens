@@ -73,30 +73,40 @@ impl Message {
     }
 }
 
-/// How many events of each agent a replica has.
+/// How many events of each agent a replica has, and whether the last of
+/// them ends a step there: an end can come after the events it's for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
-    counts: BTreeMap<String, u64>,
+    counts: BTreeMap<String, (u64, bool)>,
 }
 
 impl Summary {
     /// How many of `agent`'s events it covers.
     pub fn count(&self, agent: &str) -> u64 {
-        self.counts.get(agent).copied().unwrap_or(0)
+        self.counts.get(agent).map_or(0, |c| c.0)
+    }
+
+    /// Whether the last of `agent`'s events it covers is known to end a
+    /// step.
+    pub fn ended(&self, agent: &str) -> bool {
+        self.counts.get(agent).is_some_and(|c| c.1)
     }
 
     /// Whether everything `other` covers, this does too.
     pub fn covers(&self, other: &Summary) -> bool {
-        other.counts.iter().all(|(a, &n)| self.count(a) >= n)
+        other
+            .counts
+            .iter()
+            .all(|(a, &(n, ended))| self.count(a) > n || (self.count(a) == n && self.ended(a) >= ended))
     }
 }
 
 impl Codec for Summary {
     fn encode(&self, out: &mut Vec<u8>) {
         put_usize(out, self.counts.len());
-        for (agent, &n) in &self.counts {
+        for (agent, &(n, ended)) in &self.counts {
             put_str(out, agent);
-            put_varint(out, n);
+            put_varint(out, n << 1 | u64::from(ended));
         }
     }
 
@@ -105,7 +115,8 @@ impl Codec for Summary {
         let mut counts = BTreeMap::new();
         for _ in 0..n {
             let agent = get_str(input)?.to_string();
-            counts.insert(agent, get_varint(input)?);
+            let n = get_varint(input)?;
+            counts.insert(agent, (n >> 1, n & 1 == 1));
         }
         Ok(Summary { counts })
     }
@@ -119,41 +130,25 @@ impl<'a, T> Log<'a, T> {
                 .agents
                 .iter()
                 .zip(&self.next_seq)
-                .filter(|&(_, &n)| n > 0)
-                .map(|(a, &n)| (a.clone(), n))
+                .zip(&self.step_ends)
+                .filter(|&((_, &n), _)| n > 0)
+                .map(|((a, &n), ends)| (a.clone(), (n, ends.contains(&(n - 1)))))
                 .collect(),
         }
     }
 
-    /// What to send a replica with `theirs` besides what it's missing, so
-    /// it learns where steps end (#14) and their names (#84): each
-    /// writer's last event, when it ends a step and the replica has every
-    /// event of that writer. A step's end is only sent with its events and
-    /// with the next chunk of that writer's, so the last end can be missed
-    /// (a lost message), and saying hello wouldn't bring it, as nothing's
-    /// missing.
-    pub fn repairs(&self, theirs: &Summary) -> Vec<Range<Lv>> {
-        let mut out: Vec<Range<Lv>> = Vec::new();
-        for (a, name) in self.agents.iter().enumerate() {
-            let n = self.next_seq[a];
-            if n == 0 || theirs.count(name) != n || self.step_ends[a].last() != Some(&(n - 1)) {
-                continue;
-            }
-            let (&first, &(lv, len)) = self.spans[a].range(..n).next_back().expect("an agent's events");
-            let last = lv + (n - 1 - first) as usize;
-            debug_assert!(n - 1 < first + len as u64);
-            out.push(last..last + 1);
-        }
-        out.sort_by_key(|s| s.start);
-        out
-    }
-
     /// The events this log has that a replica with `theirs` doesn't, as
-    /// sorted spans of this log's numbering: what to send it.
+    /// sorted spans of this log's numbering: what to send it. An event it
+    /// has is among them if it ends a step and `theirs` doesn't know so.
     pub fn missing(&self, theirs: &Summary) -> Vec<Range<Lv>> {
         let mut spans: Vec<Range<Lv>> = Vec::new();
-        for (agent, by_seq) in self.agents.iter().zip(&self.spans) {
-            let have = theirs.count(agent);
+        for ((agent, by_seq), ends) in self.agents.iter().zip(&self.spans).zip(&self.step_ends) {
+            let mut have = theirs.count(agent);
+            // The last event it has again, if that ends a step and it
+            // doesn't know (its message was lost, say): the end goes along.
+            if have > 0 && !theirs.ended(agent) && ends.contains(&(have - 1)) {
+                have -= 1;
+            }
             // The stretch holding `have`, from there on; then the rest.
             let from = by_seq
                 .range(..=have)

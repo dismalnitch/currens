@@ -153,14 +153,13 @@ fn a_document_has_a_root_map_beside_its_text() {
 }
 
 #[test]
-fn a_text_only_document_is_written_as_before() {
-    // No targets, no table: the same bytes a log without containers wrote
-    // (the golden test pins them too).
+fn a_text_only_document_writes_nothing_for_containers() {
+    // No targets, no table.
     let mut a = Replica::new("a");
     a.type_root(0, "x");
     let mut bytes = Vec::new();
     a.log.view().encode_chunk(0..1, &mut bytes);
-    assert_eq!(bytes, [0, 1, 1, b'a', 1, 0, 0, 0, 0, 0, 1, 1, b'x']);
+    assert_eq!(bytes, [0, 1, 1, b'a', 0, 1, 0, 0, 0, 0, 0, 1, 1, b'x']);
 }
 
 #[test]
@@ -374,14 +373,14 @@ fn noted() -> (OpLog<char>, Vec<u8>) {
 #[test]
 fn a_chunk_with_a_container_reads_back_byte_for_byte() {
     let (log, bytes) = noted();
-    // compression, agents, "a", 2 runs:
+    // users, agents, "a", its user (none), 2 runs:
     //   agent 0, seq 0, no parents, set (7 << 1), "n", new (9) text (0)
     //   agent 0, seq 1, 1 parent (back 1), insert with a target (0 << 1 | 1),
     //   target 1, pos 0, count 1, "x"
     // then the table: 1 container, the chunk's event 0.
     assert_eq!(
         bytes,
-        [0, 1, 1, b'a', 2, 0, 0, 0, 14, 1, b'n', 9, 0, 0, 0, 1, 2, 1, 1, 0, 1, 1, b'x', 1, 0]
+        [0, 1, 1, b'a', 0, 2, 0, 0, 0, 14, 1, b'n', 9, 0, 0, 0, 1, 2, 1, 1, 0, 1, 1, b'x', 1, 0]
     );
     let mut back = OpLog::<char>::new();
     assert_eq!(back.decode_chunk(&bytes), Ok(2));
@@ -400,37 +399,37 @@ fn refused(bytes: &[u8]) -> String {
 fn decoding_refuses_a_target_that_isnt_a_container() {
     let (_, mut bytes) = noted();
     // The set's value: a string instead of a new container.
-    bytes[11] = 0; // null
-    bytes.remove(12);
+    bytes[12] = 0; // null
+    bytes.remove(13);
     assert_eq!(refused(&bytes), "a target that isn't an earlier container its run saw");
 }
 
 #[test]
 fn decoding_refuses_an_op_that_doesnt_suit_its_container() {
     let (_, mut bytes) = noted();
-    bytes[12] = 1; // a new map, which an insert doesn't suit
+    bytes[13] = 1; // a new map, which an insert doesn't suit
     assert_eq!(refused(&bytes), "an op that doesn't suit its container");
 }
 
 #[test]
 fn decoding_refuses_a_container_kind_it_doesnt_know() {
     let (_, mut bytes) = noted();
-    bytes[12] = 4; // the first kind reserved for forms to come (#115)
+    bytes[13] = 4; // the first kind reserved for forms to come (#115)
     assert_eq!(refused(&bytes), "a container kind this version doesn't know");
 }
 
 #[test]
 fn decoding_refuses_a_value_kind_it_doesnt_know() {
     let (_, mut bytes) = noted();
-    bytes[11] = 10;
+    bytes[12] = 10;
     assert_eq!(refused(&bytes), "a value kind this version doesn't know");
 }
 
 #[test]
 fn decoding_refuses_a_container_its_run_didnt_see() {
     let (_, mut bytes) = noted();
-    bytes[15] = 0; // the insert has no parents now
-    bytes.remove(16);
+    bytes[16] = 0; // the insert has no parents now
+    bytes.remove(17);
     assert_eq!(refused(&bytes), "a target that isn't an earlier container its run saw");
 }
 
@@ -471,7 +470,7 @@ fn many_writes_into_a_container_decode_and_a_branch_that_never_saw_it_doesnt() {
 #[test]
 fn decoding_refuses_a_target_past_the_table() {
     let (_, mut bytes) = noted();
-    bytes[18] = 2; // target 2: there's one container
+    bytes[19] = 2; // target 2: there's one container
     assert_eq!(refused(&bytes), "a target past the container table");
 }
 

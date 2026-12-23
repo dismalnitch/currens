@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use crate::graph::{Entry, Graph, Slot};
+use crate::steps::{StepId, StepKind, StepNote};
 use crate::value::{ContainerKind, Value};
 
 /// What an event does, without its details.
@@ -42,6 +43,8 @@ pub(crate) enum Kind {
     Values,
     /// A tree's move (#115).
     Tree,
+    /// An event that changes nothing: see [`RunOp::Nothing`].
+    Nothing,
     /// Not the root text's (#69): an event in another container, or in the
     /// root map. The root text's walk passes over it.
     Elsewhere,
@@ -170,6 +173,9 @@ pub(crate) enum RunOp<T> {
     /// One move in a tree (#115): `node` (`None`: a new one, this event)
     /// put under `parent` at `key`.
     Tree { node: Option<Lv>, parent: crate::trees::TreeParent, key: crate::key::Key },
+    /// An event that changes nothing: the step of an undo that found
+    /// nothing left to change, so that it's in the history all the same.
+    Nothing,
     /// A list's run (#82, #115), as the root keeps it: its op, typed by
     /// the list's values, is in the list's own store.
     List,
@@ -187,7 +193,8 @@ impl<T> RunOp<T> {
             RunOp::Mark { .. }
             | RunOp::Set { .. }
             | RunOp::Remove { .. }
-            | RunOp::Tree { .. } => 1,
+            | RunOp::Tree { .. }
+            | RunOp::Nothing => 1,
             RunOp::List | RunOp::Foreign => unreachable!("a placeholder's length is its entry's"),
         }
     }
@@ -805,6 +812,13 @@ impl<T: Clone> OpLog<T> {
         version
     }
 
+    /// An event that changes nothing, in a document at `parents`, as
+    /// `agent`: the step of an undo that found nothing left to change.
+    pub(crate) fn add_nothing(&mut self, agent: AgentId, parents: &[Lv]) -> Vec<Lv> {
+        let seq = self.next_seq[agent.index()];
+        vec![self.push_run(None, agent, seq, normalize(parents.to_vec()), RunOp::Nothing)]
+    }
+
     /// Marks the item at `pos` as starting a section at `level` (0 to
     /// unmark), in a document at `parents`, as `agent`. Returns the version
     /// after.
@@ -876,6 +890,7 @@ impl<T: Clone> OpLog<T> {
                     }),
                 }),
                 RunOp::Remove { key } => Some(RunOp::Remove { key: key.clone() }),
+                RunOp::Nothing => Some(RunOp::Nothing),
                 RunOp::Tree { node, parent, key } => {
                     let local = |r: Lv| self.view().local(other, r).expect("a move's node arrives before it");
                     Some(RunOp::Tree {
@@ -909,23 +924,50 @@ impl<T: Clone> OpLog<T> {
             }
             added += 1;
         }
-        for (a, ends) in other.step_ends.iter().enumerate() {
-            let agent = self.agent(&other.agents[a]);
-            let have = self.next_seq[agent.index()];
-            self.step_ends[agent.index()].extend(ends.iter().copied().filter(|&s| s < have));
-            for (&end, name) in other.step_names[a].range(..have) {
-                self.step_names[agent.index()].entry(end).or_insert_with(|| name.clone());
-            }
-            if let Some(user) = &other.users[a]
-                && have > 0
-            {
-                self.set_user(agent, user);
-            }
-        }
+        self.pull_steps(other);
         added
     }
 
 
+
+    /// The step ends, actions and users of `other`'s that this log has the
+    /// events for.
+    fn pull_steps(&mut self, other: Log<'_, T>) {
+        let ids: Vec<AgentId> = other.agents.iter().map(|name| self.agent(name)).collect();
+        for (a, user) in other.users.iter().enumerate() {
+            if let Some(user) = user
+                && self.next_seq[ids[a].index()] > 0
+            {
+                self.set_user(ids[a], user);
+            }
+        }
+        let here = |s: StepId| StepId { agent: ids[s.agent.index()], end: s.end };
+        for (step, action) in other.step_history() {
+            let mine = here(step);
+            if mine.end >= self.next_seq[mine.agent.index()] {
+                continue;
+            }
+            let note = other.steps.note(step).cloned().unwrap_or_default();
+            let all = |steps: Vec<StepId>| steps.into_iter().map(here).collect::<Vec<_>>();
+            let note = StepNote {
+                kind: match note.kind {
+                    StepKind::Edit => StepKind::Edit,
+                    StepKind::Undo(of) => StepKind::Undo(here(of)),
+                    StepKind::Redo(of) => StepKind::Redo(here(of)),
+                },
+                before: note.before.map(all),
+                label: note.label.map(|(l, before)| {
+                    let l = self.steps.label_id(&other.steps.labels[l as usize]);
+                    (l, all(before))
+                }),
+            };
+            if self.add_step(mine, note)
+                && let Some(action) = action
+            {
+                self.step_names[mine.agent.index()].insert(mine.end, action.clone());
+            }
+        }
+    }
 
     fn push(&mut self, agent: AgentId, seq: u64, parents: Vec<Lv>, op: Op<T>) -> Lv {
         self.push_in(None, agent, seq, parents, op)
@@ -1059,7 +1101,7 @@ impl<'a, T: Clone> Log<'a, T> {
                 RunOp::Insert { .. } => Op::Elsewhere,
                 op => op_of(op, k),
             },
-            RunOp::Set { .. } | RunOp::Remove { .. } | RunOp::Tree { .. } | RunOp::Foreign => Op::Elsewhere,
+            RunOp::Set { .. } | RunOp::Remove { .. } | RunOp::Tree { .. } | RunOp::Nothing | RunOp::Foreign => Op::Elsewhere,
         }
     }
 
@@ -1284,7 +1326,7 @@ impl<'a, T> Log<'a, T> {
             return Kind::Elsewhere;
         }
         match self.raw_kind(lv) {
-            Kind::Set | Kind::Remove => Kind::Elsewhere,
+            Kind::Set | Kind::Remove | Kind::Nothing => Kind::Elsewhere,
             kind => kind,
         }
     }
@@ -1320,6 +1362,7 @@ fn kind_of<T>(op: &RunOp<T>) -> Kind {
         RunOp::Set { .. } => Kind::Set,
         RunOp::Remove { .. } => Kind::Remove,
         RunOp::Tree { .. } => Kind::Tree,
+        RunOp::Nothing => Kind::Nothing,
         RunOp::List | RunOp::Foreign => Kind::Elsewhere,
     }
 }

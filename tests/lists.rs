@@ -151,7 +151,7 @@ fn a_chunk_with_a_list_reads_back_byte_for_byte() {
     log.add_list_insert(v[0], a, &v, 0, vec![Value::Int(5), Value::Str("x".into())]);
     let mut bytes = Vec::new();
     log.view().encode_chunk(0..log.len(), &mut bytes);
-    // compression, agents, "a", 2 runs:
+    // users, agents, "a", its user (none), 2 runs:
     //   agent 0, seq 0, no parents, set (7 << 1), "l", new (9) list (2)
     //   agent 0, seq 1, 1 parent (back 1), values with a target
     //   (9 << 1 | 1), target 1, pos 0, count 2, int (3) 5 zigzagged (10),
@@ -160,8 +160,8 @@ fn a_chunk_with_a_list_reads_back_byte_for_byte() {
     assert_eq!(
         bytes,
         [
-            0, 1, 1, b'a', 2, 0, 0, 0, 14, 1, b'l', 9, 2, 0, 0, 1, 2, 19, 1, 0, 2, 3, 10, 5, 1,
-            b'x', 1, 0
+            0, 1, 1, b'a', 0, 2, 0, 0, 0, 14, 1, b'l', 9, 2, 0, 0, 1, 2, 19, 1, 0, 2, 3, 10, 5,
+            1, b'x', 1, 0
         ]
     );
     let mut back = OpLog::<char>::new();
@@ -293,27 +293,27 @@ fn refused(bytes: &[u8]) -> String {
 #[test]
 fn decoding_refuses_what_a_list_isnt() {
     let bytes = listed();
-    // [0, 1, 1, a, 2, | 0, 0, 0, 14, 1, l, 9, 2, | 0, 0, 1, 2, 19, 1, 0, 1, 3, 10, | 1, 0]
-    assert_eq!(bytes[17], 19);
+    // [0, 1, 1, a, 0, 2, | 0, 0, 0, 14, 1, l, 9, 2, | 0, 0, 1, 2, 19, 1, 0, 1, 3, 10, | 1, 0]
+    assert_eq!(bytes[18], 19);
     // Values with no list (and so no table).
     let mut b = bytes.clone();
-    b[17] = 18;
-    b.remove(18);
+    b[18] = 18;
+    b.remove(19);
     b.truncate(b.len() - 2);
     assert_eq!(refused(&b), "a list's insert with no list");
     // Values in a text.
     let mut b = bytes.clone();
-    b[12] = 0;
+    b[13] = 0;
     assert_eq!(refused(&b), "an op that doesn't suit its container");
     // A new text, list or tree among a list's values: only a map is made
     // in a list.
     let mut b = bytes.clone();
-    b[21] = 9;
+    b[22] = 9;
     for kind in [0, 2, 3] {
-        b[22] = kind;
+        b[23] = kind;
         assert_eq!(refused(&b), "a new container other than a map in a list");
     }
-    b[22] = 1;
+    b[23] = 1;
     let mut log = OpLog::<char>::new();
     log.decode_chunk(&b).expect("a new map in a list");
     assert_eq!(log.view().container_kind(1), Some(ContainerKind::Map));

@@ -48,7 +48,7 @@ mod reconcile;
 
 pub use containers::{Also, Changes, Held, ItemId, ListId, MapId, Parent, Stamp, TextId, TreeId, Written};
 pub use isolates::{Direction, Isolate, IsolateId};
-pub use crate::{Action, ContainerKind, Value, serde_json};
+pub use crate::{Action, ContainerKind, Value};
 pub use paragraphs::{Kind, Paragraph};
 pub use pins::Pin;
 pub(crate) use piece::Piece;

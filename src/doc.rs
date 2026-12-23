@@ -30,6 +30,7 @@ use crate::text::{
     Action, BadMessage, Changes, ContainerKind, Edit, ListId, MapId, OpenError, Piece, Received, Step, TextError,
     TextId, TextMut, TextRef, TextState, TreeId, Value,
 };
+use crate::oplog::Kind;
 use crate::{AgentId, Lv, OpLog, file};
 
 /// One writer's replica of a document: its history, every container in
@@ -270,7 +271,7 @@ impl<M: Measure> Doc<M> {
                 if let Some(Value::New(ContainerKind::Text)) = value {
                     self.texts.entry(lv).or_insert_with(TextState::new);
                 }
-            } else {
+            } else if log.raw_kind(lv) != Kind::Nothing {
                 match log.target(lv) {
                     None => self.has_content = true,
                     Some(t) if log.container_kind(t) == Some(ContainerKind::Text) => {
@@ -399,15 +400,15 @@ impl<M: Measure> Doc<M> {
     /// The action of the step [`undo`](Self::undo) would undo next, if it
     /// has one: for an undo menu's "Undo Add highlight".
     pub fn undo_action(&self) -> Option<Action> {
-        let seqs = self.content.books.next_undo(self.log.view(), self.me)?;
-        self.log.step_name(self.me, seqs.end - 1).cloned()
+        let step = self.content.books.next_undo(self.log.view(), self.me)?;
+        self.log.step_name(step.agent, step.end).cloned()
     }
 
     /// The action of the step [`redo`](Self::redo) would redo next, if it
     /// has one.
     pub fn redo_action(&self) -> Option<Action> {
-        let seqs = self.content.books.next_redo(self.log.view(), self.me)?;
-        self.log.step_name(self.me, seqs.end - 1).cloned()
+        let step = self.content.books.next_redo(self.log.view(), self.me)?;
+        self.log.step_name(step.agent, step.end).cloned()
     }
 
     /// Says this writer writes for `user` (#84): the app's id for them,
@@ -430,17 +431,17 @@ impl<M: Measure> Doc<M> {
         self.log
             .step_history()
             .into_iter()
-            .map(|(agent, _, action)| Step {
-                writer: self.log.agent_name(agent).to_string(),
-                user: self.log.user(agent).map(str::to_string),
+            .map(|(step, action)| Step {
+                writer: self.log.agent_name(step.agent).to_string(),
+                user: self.log.user(step.agent).map(str::to_string),
                 action: action.cloned(),
             })
             .collect()
     }
 
     /// Makes an undo or a redo with the kept states, `undo` saying which,
-    /// in `scope`: then catches everything up with it.
-    fn reversal(&mut self, undo: bool, scope: Option<&str>) -> Option<Changes> {
+    /// among the steps with `label`: then catches everything up with it.
+    fn reversal(&mut self, undo: bool, label: Option<&str>) -> Option<Changes> {
         let fresh = self.log.len();
         let kept = crate::Kept {
             lists: &mut self.lists,
@@ -450,21 +451,23 @@ impl<M: Measure> Doc<M> {
         };
         let books = &mut self.content.books;
         if undo {
-            books.make_undo_kept(&mut self.log, self.me, scope, Some(kept))?;
+            books.make_undo_kept(&mut self.log, self.me, label, Some(kept))?;
         } else {
-            books.make_redo_kept(&mut self.log, self.me, scope, Some(kept))?;
+            books.make_redo_kept(&mut self.log, self.me, label, Some(kept))?;
         }
         Some(self.settle(fresh, None, true))
     }
 
-    /// Undoes this writer's latest step that isn't undone, in every
-    /// container it touched: what changed, or `None` if there's nothing to
-    /// undo. Only the step's own effects are reversed: what other writers
+    /// Undoes the latest step that isn't undone of the person this writer
+    /// writes for ([`set_user`](Self::set_user)), on whichever device, in
+    /// every container it touched: what changed, or `None` if there's
+    /// nothing to undo. Only the step's own effects are reversed: what other writers
     /// did at the same time stays. Moved text goes back where it came from. The undo is a step of its own, in the history and sent to
     /// others like any edit.
     ///
-    /// The undo and redo stacks are this replica's and aren't saved: after
-    /// [`open`](Doc::open), there's nothing to undo yet.
+    /// It carries on where the person left off, after
+    /// [`open`](Doc::open) too: each undo and redo is in the history. A
+    /// writer with no user undoes its own steps only.
     ///
     /// # Panics
     ///
@@ -473,8 +476,8 @@ impl<M: Measure> Doc<M> {
         self.reversal(true, None)
     }
 
-    /// Redoes the step [`undo`](Self::undo) last undid, if this writer has
-    /// made no step since: what changed, or `None`.
+    /// Redoes the step [`undo`](Self::undo) last undid, if the person
+    /// has made no step since: what changed, or `None`.
     ///
     /// # Panics
     ///
@@ -483,67 +486,73 @@ impl<M: Measure> Doc<M> {
         self.reversal(false, None)
     }
 
-    /// Puts this writer's steps from its next on in `scope` (`None`:
-    /// none): an app's page, say, so [`undo_in`](Self::undo_in) on one
-    /// page takes back only that page's steps. A step is in the scope in
-    /// force at its first edit. Local, as the stacks are: never saved or
-    /// sent.
-    pub fn set_scope(&mut self, scope: Option<&str>) {
-        self.content.books.set_scope(self.log.view(), self.me, scope);
+    /// Puts this writer's steps from its next on under `label` (`None`:
+    /// none): an app's page, say, so [`undo_in`](Self::undo_in) on one page
+    /// takes back only that page's steps. A step takes the label in force
+    /// at its first edit. It's saved and sent with the step; what it means
+    /// is the app's.
+    pub fn set_label(&mut self, label: Option<&str>) {
+        self.log.set_label(self.me, label);
     }
 
-    /// Undoes this writer's latest step in `scope` that isn't undone, as
-    /// [`undo`](Self::undo) does, whatever it did since in other scopes:
-    /// to this scope's history, those are someone else's, and stay. The
-    /// undo is a step in `scope`. Use scoped undo or [`undo`](Self::undo)
-    /// for a writer, not both: `undo` is every step's history.
+    /// Undoes the latest step with `label` that isn't undone, as
+    /// [`undo`](Self::undo) does, whatever was done since under others:
+    /// that stays, as someone else's would.
     ///
     /// # Panics
     ///
     /// Inside a group.
-    pub fn undo_in(&mut self, scope: &str) -> Option<Changes> {
-        self.reversal(true, Some(scope))
+    pub fn undo_in(&mut self, label: &str) -> Option<Changes> {
+        self.reversal(true, Some(label))
     }
 
-    /// Redoes the step [`undo_in`](Self::undo_in) last undid in `scope`, if
-    /// this writer has made no step in `scope` since.
+    /// Redoes the step with `label` last undone, if there's been no new
+    /// step with it since.
     ///
     /// # Panics
     ///
     /// Inside a group.
-    pub fn redo_in(&mut self, scope: &str) -> Option<Changes> {
-        self.reversal(false, Some(scope))
+    pub fn redo_in(&mut self, label: &str) -> Option<Changes> {
+        self.reversal(false, Some(label))
     }
 
-    /// Whether [`undo_in`](Self::undo_in) has a step to undo in `scope`.
-    pub fn can_undo_in(&self, scope: &str) -> bool {
-        self.content.books.next_undo_in(self.log.view(), self.me, Some(scope)).is_some()
+    /// Whether [`undo_in`](Self::undo_in) has a step to undo.
+    pub fn can_undo_in(&self, label: &str) -> bool {
+        self.content.books.next_undo_in(self.log.view(), self.me, Some(label)).is_some()
     }
 
-    /// Whether [`redo_in`](Self::redo_in) has a step to redo in `scope`.
-    pub fn can_redo_in(&self, scope: &str) -> bool {
-        self.content.books.next_redo_in(self.log.view(), self.me, Some(scope)).is_some()
+    /// Whether [`redo_in`](Self::redo_in) has a step to redo.
+    pub fn can_redo_in(&self, label: &str) -> bool {
+        self.content.books.next_redo_in(self.log.view(), self.me, Some(label)).is_some()
     }
 
-    /// The action of the step [`undo_in`](Self::undo_in) would undo next in
-    /// `scope`, if it has one.
-    pub fn undo_action_in(&self, scope: &str) -> Option<Action> {
-        let seqs = self.content.books.next_undo_in(self.log.view(), self.me, Some(scope))?;
-        self.log.step_name(self.me, seqs.end - 1).cloned()
+    /// The action of the step [`undo_in`](Self::undo_in) would undo next,
+    /// if it has one.
+    pub fn undo_action_in(&self, label: &str) -> Option<Action> {
+        let step = self.content.books.next_undo_in(self.log.view(), self.me, Some(label))?;
+        self.log.step_name(step.agent, step.end).cloned()
     }
 
-    /// The action of the step [`redo_in`](Self::redo_in) would redo next in
-    /// `scope`, if it has one.
-    pub fn redo_action_in(&self, scope: &str) -> Option<Action> {
-        let seqs = self.content.books.next_redo_in(self.log.view(), self.me, Some(scope))?;
-        self.log.step_name(self.me, seqs.end - 1).cloned()
+    /// The action of the step [`redo_in`](Self::redo_in) would redo next,
+    /// if it has one.
+    pub fn redo_action_in(&self, label: &str) -> Option<Action> {
+        let step = self.content.books.next_redo_in(self.log.view(), self.me, Some(label))?;
+        self.log.step_name(step.agent, step.end).cloned()
     }
 
-    /// Starts `scope`'s history here: nothing this writer did in it so far
-    /// is undone by [`undo_in`](Self::undo_in). For a history that holds
-    /// only what's done after it starts (a page's, from when it's shown).
-    pub fn start_undo_in(&mut self, scope: &str) {
-        self.content.books.start_undo_in(self.log.view(), self.me, Some(scope));
+    /// Starts undo here: nothing so far is undone by [`undo`](Self::undo)
+    /// or [`undo_in`](Self::undo_in), for as long as the document is open.
+    /// For an app that wants undo to start afresh when a document is
+    /// opened.
+    pub fn start_undo(&mut self) {
+        self.content.books.start_undo(self.log.view(), self.me);
+    }
+
+    /// Starts undo under `label` here: nothing so far is undone by
+    /// [`undo_in`](Self::undo_in) with it. For a history that holds only
+    /// what's done after it starts (a page's, from when it's shown).
+    pub fn start_undo_in(&mut self, label: &str) {
+        self.content.books.start_undo_in(self.log.view(), self.me, Some(label));
     }
 
     /// A message saying what this replica has: send it to another, and it
@@ -561,11 +570,7 @@ impl<M: Measure> Doc<M> {
         let mut out = Received::default();
         match message {
             Message::Summary(theirs) => {
-                let mut missing = self.log.view().missing(&theirs);
-                // And each writer's last step end, which nothing else
-                // would bring if its message was lost (#84).
-                missing.extend(self.log.view().repairs(&theirs));
-                missing.sort_by_key(|s| s.start);
+                let missing = self.log.view().missing(&theirs);
                 if !missing.is_empty() {
                     let mut chunk = Vec::new();
                     self.log.view().encode_events(&missing, &mut chunk);
@@ -659,7 +664,6 @@ impl<M: Measure> Doc<M> {
         let _ = doc.settle(0, Some((None, Vec::new())), false);
         doc.saved = doc.log.len();
         doc.in_file = true;
-        doc.content.books.start_undo(doc.log.view(), me);
         Ok((doc, loaded_good))
     }
 }

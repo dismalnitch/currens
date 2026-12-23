@@ -172,7 +172,7 @@ fn typing_in_the_source_meanwhile_stays_out_of_the_copy() {
 /// A chunk of `a` typing "x", deleting it, then a copy of `sources`
 /// (each a ref and a count) with `count` items.
 fn copy_chunk(count: u8, sources: &[(u8, u8)]) -> Vec<u8> {
-    let mut c = vec![0, 1, 1, b'a', 3];
+    let mut c = vec![0, 1, 1, b'a', 0, 3];
     // Insert "x" at 0.
     c.extend([0, 0, 0, 0, 0, 1, 1, b'x']);
     // Delete at 0, after the insert.

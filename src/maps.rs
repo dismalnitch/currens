@@ -218,10 +218,10 @@ impl Container for MapState {
                     }
                 };
                 // Put back only what's still the step's: its write wins, or this
-                // agent's own undo or redo since put the step's value back (an
+                // person's own undo or redo since put the step's value back (an
                 // undo of the step after it). Anyone else's write since stays.
                 let still = then.is_some_and(|by| {
-                    in_step.contains(&by) || (log.view().event(by).agent == agent && set(log.view(), by) == set(log.view(), mine))
+                    in_step.contains(&by) || (log.same_person(log.view().event(by).agent, agent) && set(log.view(), by) == set(log.view(), mine))
                 });
                 if still {
                     if let Some(ms) = maps.as_deref_mut() {

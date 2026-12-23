@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::ops::Range;
 
 use crate::action::Action;
+use crate::steps::{StepId, Steps};
 use crate::oplog::{AgentId, Lv, normalize};
 
 /// One agent's consecutive events, each right after the last: the first
@@ -76,6 +77,9 @@ pub struct Graph {
     /// what the app says each was, set when the step is made, never
     /// changed.
     pub(crate) step_names: Vec<BTreeMap<u64, Action>>,
+    /// What the ends say beyond where they are, and the order each
+    /// person's steps are undone in: see `steps.rs`.
+    pub(crate) steps: Steps,
     /// Per agent, the action its open step takes when it ends: this
     /// replica's, never sent until then.
     pub(crate) naming: Vec<Option<Action>>,
@@ -152,6 +156,7 @@ impl Graph {
         self.naming.push(None);
         self.users.push(None);
         self.depth.push(0);
+        self.steps.add_agent();
         id
     }
 
@@ -189,20 +194,19 @@ impl Graph {
     }
 
     /// Every writer's whole steps (#84), in this log's order of their last
-    /// events: who made each, its seqs, and its action if it has one. What
+    /// events: each step, and its action if it has one. What
     /// a history view lists ("Zach: Add highlight").
-    pub fn step_history(&self) -> Vec<(AgentId, Range<u64>, Option<&Action>)> {
-        let mut out: Vec<(Lv, AgentId, Range<u64>, Option<&Action>)> = Vec::new();
+    pub fn step_history(&self) -> Vec<(StepId, Option<&Action>)> {
+        let mut out: Vec<(Lv, StepId, Option<&Action>)> = Vec::new();
         for a in 0..self.agents.len() {
             let agent = AgentId(a as u32);
-            for seqs in self.steps(agent) {
-                let last = self.find(agent, seqs.end - 1).expect("a step ends at an event");
-                let action = self.step_name(agent, seqs.end - 1);
-                out.push((last, agent, seqs, action));
+            for &end in &self.step_ends[a] {
+                let last = self.find(agent, end).expect("a step ends at an event");
+                out.push((last, StepId { agent, end }, self.step_name(agent, end)));
             }
         }
         out.sort_by_key(|&(last, ..)| last);
-        out.into_iter().map(|(_, a, s, n)| (a, s, n)).collect()
+        out.into_iter().map(|(_, s, n)| (s, n)).collect()
     }
 
     /// The action of `agent`'s step that ends at seq `end`, if it has one.
@@ -214,8 +218,12 @@ impl Graph {
     /// whether this is what's held now. The first one held stays, here
     /// and wherever this log's events go.
     pub fn set_user(&mut self, agent: AgentId, user: &str) -> bool {
-        let held = self.users[agent.index()].get_or_insert_with(|| user.to_string());
-        held == user
+        if let Some(held) = &self.users[agent.index()] {
+            return held == user;
+        }
+        self.users[agent.index()] = Some(user.to_string());
+        self.steps.join(agent, user);
+        true
     }
 
     /// The user `agent` writes for, if known (#84).
@@ -226,21 +234,6 @@ impl Graph {
     /// Whether `agent` is inside a group here.
     pub fn in_group(&self, agent: AgentId) -> bool {
         self.depth[agent.index()] > 0
-    }
-
-    /// Ends `agent`'s open step at its latest event, if it has one.
-    pub(crate) fn end_step(&mut self, agent: AgentId) {
-        let a = agent.index();
-        let Some(last) = self.next_seq[a].checked_sub(1) else {
-            return;
-        };
-        let name = self.naming[a].take();
-        if self.step_ends[a].last().is_none_or(|&e| e < last) {
-            self.step_ends[a].insert(last);
-            if let Some(name) = name {
-                self.step_names[a].insert(last, name);
-            }
-        }
     }
 
     /// `agent`'s whole steps, in order, as ranges of its seqs.

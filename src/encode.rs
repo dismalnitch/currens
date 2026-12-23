@@ -4,9 +4,11 @@
 //! it by agent and sequence number.
 //!
 //! ```text
-//! chunk     = compression (byte, 0: none), agents, runs, [containers],
-//!             [extension]
-//! agents    = count, then each name (length, UTF-8)
+//! chunk     = users, agents, runs, [containers], [steps]
+//! users     = count, then each user's id (length, UTF-8), the app's own
+//! agents    = count, then each name (length, UTF-8), and who it writes for:
+//!             an index into users, plus one, or 0 if that isn't known (#84).
+//!             The first said stays
 //! runs      = count, then each run
 //! run       = agent (index into agents)
 //!             seq   (zigzag: this run's first seq minus where the agent's
@@ -45,27 +47,37 @@
 //!                         another node (a ref), 2 the trash. The key, its
 //!                         place among its siblings, is its digits' count,
 //!                         then each
+//!             11 nothing: an event that changes nothing: the step of an
+//!                         undo that found nothing left to change
 //!             (other kinds are reserved for other kinds of event)
 //! containers = only if a run has a target (#69): count, then each the
 //!             event that made the container, as a table ref
 //! table ref = varint v: v even, the chunk's (v / 2)-th event, counting
 //!             from its first; v odd, agent v / 2 (into agents), then its
 //!             seq
-//! extension = what the chunk carries beside its runs, as JSON (see
-//!             `ext.rs`); only when there's something in it. So far:
-//!             "steps" (#14): for each agent, by name, the seqs where its
-//!             steps end, in order. The ends listed are those of the
-//!             agent's events in the chunk, and the one just before them
-//!             (a step left open by the last save, closed since). An
-//!             agent's events after its last end are an open step.
-//!             "labels" (#84): for each agent, by name, the actions of
-//!             the steps whose ends "steps" carries, by end seq, each
-//!             {"code", "text"?, "data"?}: a stable id the app picks
-//!             (currens never reads it), display text, and a small JSON
-//!             object. Set when the step was made; one already held never
-//!             changes. "agents" (#84): for each agent with events in the
-//!             chunk, by name, {"user"}: the app's id for who it writes
-//!             for; the first held stays. Older readers ignore both.
+//! steps     = only if the chunk carries a step's end (#14): labels, then
+//!             how many agents have ends here, then for each: agent, count,
+//!             then each end in order. The ends are those of the agent's
+//!             events in the chunk, and the one just before them (a step
+//!             left open by the last save, closed since). An agent's events
+//!             after its last end are an open step
+//! labels    = count, then each (length, UTF-8): what the app put on steps
+//! end       = varint: the end's seq, less the last end's here (less 0 for
+//!             the first), times 2, plus 1 if a note follows
+//! note      = flags (byte): 1 it undid a step, or 2 redid one; plus 4 if it
+//!             names the steps before; 8 a label; 16 an action. Then what
+//!             there is, in that order:
+//!             the step undone or redone, a step ref;
+//!             the steps before, count, then each a step ref: the person's
+//!             latest when it was made (see `steps.rs`). Not named: the one
+//!             before by the same agent, if there is one;
+//!             the label, an index into labels, then the steps before with
+//!             that label, as above;
+//!             the action (#84), what the app says it was: a code (length,
+//!             UTF-8), flags (byte: 1 text, 2 data), then each there is
+//!             after its length. currens never reads it
+//! step ref  = an agent, then the seq of the step's last event, less this
+//!             end's (zigzag)
 //! target    = varint, never 0: an index into the chunk's container table,
 //!             plus one (#69). With no target, a run edits the document's
 //!             root that suits its op: the root text (ops 0–5), or the root
@@ -102,9 +114,9 @@ use crate::codec::{
     Codec, DecodeError, get_str, get_usize, get_varint, put_str, put_usize, put_varint,
 };
 
-use crate::ext::{self, ChunkExt};
 use crate::oplog::Log;
 use crate::fast::{FastMap, FastSet};
+use crate::steps::{StepId, StepKind, StepNote};
 use crate::oplog::{AgentId, Kind, Lv, Op, OpLog, RunOp, normalize};
 use crate::key::Key;
 use crate::trees::TreeParent;
@@ -119,19 +131,20 @@ const SET: u64 = 7;
 const REMOVE: u64 = 8;
 const VALUES: u64 = 9;
 const TREE: u64 = 10;
+const NOTHING: u64 = 11;
 
 // Encoding and decoding mirror each other, step by step:
 //
 // | step                    | writes              | reads               |
 // |-------------------------|---------------------|---------------------|
 // | the whole chunk         | `encode_events`     | `parse_chunk`       |
-// | compression byte        | (a 0)               | `get_compression`   |
-// | the agent table         | `put_agents`        | `get_agents`        |
+// | users and agents        | `put_agents`        | `get_agents`        |
 // | one run                 | `Writer::put_run`   | `get_run`           |
 // | a run's seq             | `Seqs::put`         | `Seqs::get`         |
 // | one reference           | `Writer::put_ref`   | `get_ref`           |
 // | one run's op, by kind   | `Writer::put_op`    | `get_op`            |
-// | the target              | (none: text only)   | `get_target`        |
+// | the target              | `Writer::put_tag`   | `get_target`        |
+// | the steps               | `put_steps`         | `get_steps`         |
 //
 // `decode_chunk` then checks the parsed runs against this log
 // (`Planner`) before it adds anything (`apply`).
@@ -156,6 +169,7 @@ enum RawOp<T> {
     /// A tree's move (#115): its node (`None`: a new one), its parent, and
     /// its key's digits.
     Tree { node: Option<Ref>, parent: RawParent, key: Vec<u64> },
+    Nothing,
 }
 
 /// A tree move's parent, as read.
@@ -190,6 +204,7 @@ impl<T> RawRun<T> {
             RawOp::Mark { .. }
             | RawOp::Set { .. }
             | RawOp::Remove { .. }
+            | RawOp::Nothing
             | RawOp::Tree { .. } => 1,
         }
     }
@@ -314,29 +329,7 @@ impl<T: Clone + Codec> OpLog<T> {
     /// to events this log doesn't have, nothing is added.
     pub fn decode_chunk(&mut self, mut bytes: &[u8]) -> Result<usize, DecodeError> {
         let input = &mut bytes;
-        let (names, runs, table, side) = parse_chunk::<T>(input)?;
-        let steps = get_steps(&side, &names)?;
-        // A name (#84) is for a step end the chunk carries.
-        let mut labels: Vec<(usize, u64, crate::Action)> = Vec::new();
-        for (agent, named) in &side.labels {
-            let a = names
-                .iter()
-                .position(|n| n == agent)
-                .ok_or(DecodeError::Invalid("a step's name for an agent the chunk doesn't name"))?;
-            let ends = steps.iter().find(|(x, _)| *x == a).map(|(_, e)| e.as_slice()).unwrap_or(&[]);
-            for (&end, name) in named {
-                if !ends.contains(&end) {
-                    return Err(DecodeError::Invalid("a step's name for an end the chunk doesn't carry"));
-                }
-                labels.push((a, end, name.clone()));
-            }
-        }
-        // Who an agent writes for (#84), for an agent the chunk names.
-        for agent in side.agents.keys() {
-            if !names.contains(agent) {
-                return Err(DecodeError::Invalid("a user for an agent the chunk doesn't name"));
-            }
-        }
+        let Parsed { names, users, runs, table, labels, steps } = parse_chunk::<T>(input)?;
         let mut planner = Planner::new(self.view(), &names, table);
         let mut planned = Vec::new();
         for run in runs {
@@ -344,7 +337,7 @@ impl<T: Clone + Codec> OpLog<T> {
         }
         // A step ends at an event this log has, or the chunk brings.
         for (agent, ends) in &steps {
-            if ends.iter().any(|&e| e >= planner.next_seq[*agent]) {
+            if ends.iter().any(|e| e.end >= planner.next_seq[*agent]) {
                 return Err(DecodeError::Invalid("a step end past the agent's events"));
             }
         }
@@ -352,18 +345,32 @@ impl<T: Clone + Codec> OpLog<T> {
         let added = next - self.len();
         self.apply(&names, planned);
         debug_assert_eq!(self.len(), next, "planned numbering");
+        // Who each writes for first: it says whose steps they are.
+        for (name, user) in names.iter().zip(&users) {
+            if let Some(user) = user {
+                let id = self.agent(name);
+                self.set_user(id, user);
+            }
+        }
         for (agent, ends) in steps {
-            let id = self.agent(&names[agent]);
-            self.step_ends[id.index()].extend(ends);
-        }
-        for (agent, end, name) in labels {
-            let id = self.agent(&names[agent]);
-            // Set when the step was made, never changed: the first wins.
-            self.step_names[id.index()].entry(end).or_insert(name);
-        }
-        for (agent, about) in &side.agents {
-            let id = self.agent(agent);
-            self.set_user(id, &about.user);
+            for RawStep { end, kind, before, label, action } in ends {
+                let mut here = |(a, end): (usize, u64)| StepId { agent: self.agent(&names[a]), end };
+                let step = here((agent, end));
+                let kind = match kind {
+                    RawKind::Edit => StepKind::Edit,
+                    RawKind::Undo(of) => StepKind::Undo(here(of)),
+                    RawKind::Redo(of) => StepKind::Redo(here(of)),
+                };
+                let before = before.map(|b| b.into_iter().map(&mut here).collect());
+                let label = label.map(|(l, b)| (l, b.into_iter().map(&mut here).collect()));
+                let label = label.map(|(l, b)| (self.steps.label_id(&labels[l]), b));
+                // Set when the step was made, never changed: the first wins.
+                if self.add_step(step, StepNote { kind, before, label })
+                    && let Some(action) = action
+                {
+                    self.step_names[step.agent.index()].insert(end, action);
+                }
+            }
         }
         Ok(added)
     }
@@ -432,14 +439,21 @@ impl<'a, T: Clone + Codec> Log<'a, T> {
     pub fn encode_events(&self, spans: &[Range<Lv>], out: &mut Vec<u8>) {
         let spans = Spans::new(spans, self.len());
         let pieces = self.pieces(&spans);
-        let agents = self.chunk_agents(&pieces, &spans);
+        let mut agents = self.chunk_agents(&pieces, &spans);
+        let steps = self.chunk_steps(&pieces);
+        for (_, ends) in &steps {
+            for &s in ends {
+                self.for_steps_named(s, |b| {
+                    agents.name(b.agent);
+                });
+            }
+        }
         let mut containers = ContainerTable::default();
         for (r, _) in &pieces {
             if let Some(c) = self.run(*r).target {
                 containers.name(c);
             }
         }
-        out.push(0); // No compression.
         self.put_agents(out, &agents.agents);
         put_usize(out, pieces.len());
         let writer = Writer {
@@ -460,53 +474,107 @@ impl<'a, T: Clone + Codec> Log<'a, T> {
                 writer.put_table_ref(out, c);
             }
         }
-        let steps = self.chunk_steps(&pieces, &agents);
-        // Each carried end's action (#84), beside it.
-        let names = steps
-            .iter()
-            .filter_map(|(agent, ends)| {
-                let id = self.agent_by_name(agent).expect("a named agent");
-                let named: BTreeMap<u64, crate::Action> = ends
-                    .iter()
-                    .filter_map(|&e| Some((e, self.step_name(id, e)?.clone())))
-                    .collect();
-                (!named.is_empty()).then(|| (agent.clone(), named))
-            })
-            .collect();
-        // Who each agent with events here writes for (#84), if known.
-        let users = pieces
-            .iter()
-            .map(|(r, _)| self.run(*r).agent)
-            .filter_map(|a| {
-                let user = self.user(a)?;
-                Some((self.agent_name(a).to_string(), ext::AgentExt { user: user.to_string() }))
-            })
-            .collect();
-        let side = ChunkExt { steps, labels: names, agents: users };
-        if !side.is_empty() {
-            ext::put_json(out, &side);
+        if !steps.is_empty() {
+            self.put_steps(out, &steps, &agents);
         }
     }
 
     /// The step ends of the chunk's events (and the one just before each
-    /// agent's first, a step left open by the last save), by agent name:
-    /// what the chunk's extension carries for #14. Mirrors [`get_steps`].
-    fn chunk_steps(&self, pieces: &[Piece], agents: &AgentTable) -> BTreeMap<String, Vec<u64>> {
-        let mut steps: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    /// agent's first, a step left open by the last save), by agent, in
+    /// order.
+    fn chunk_steps(&self, pieces: &[Piece]) -> Vec<(AgentId, Vec<StepId>)> {
+        let mut steps: BTreeMap<AgentId, BTreeSet<u64>> = BTreeMap::new();
         for (r, range) in pieces {
             let run = self.run(*r);
             let first = run.seq + (range.start - run.start) as u64;
             let last = first + range.len() as u64 - 1;
-            let ends = &self.step_ends[run.agent.index()];
-            let found: Vec<u64> = ends.range(first.saturating_sub(1)..=last).copied().collect();
-            if !found.is_empty() {
-                steps
-                    .entry(self.agent_name(agents.agents[agents.index[&run.agent]]).to_string())
-                    .or_default()
-                    .extend(found);
+            let mut ends = self.step_ends[run.agent.index()].range(first.saturating_sub(1)..=last).peekable();
+            if ends.peek().is_some() {
+                steps.entry(run.agent).or_default().extend(ends);
             }
         }
-        steps.into_iter().map(|(name, ends)| (name, ends.into_iter().collect())).collect()
+        steps
+            .into_iter()
+            .map(|(agent, ends)| (agent, ends.into_iter().map(|end| StepId { agent, end }).collect()))
+            .collect()
+    }
+
+    /// Calls `f` with each step that `s`'s note names.
+    fn for_steps_named(&self, s: StepId, mut f: impl FnMut(StepId)) {
+        let Some(note) = self.steps.note(s) else { return };
+        if let StepKind::Undo(of) | StepKind::Redo(of) = note.kind {
+            f(of);
+        }
+        note.before.iter().flatten().copied().for_each(&mut f);
+        note.label.iter().flat_map(|(_, before)| before).copied().for_each(f);
+    }
+
+    /// Writes the steps' ends, with the labels they have. Mirrors
+    /// [`get_steps`].
+    fn put_steps(&self, out: &mut Vec<u8>, steps: &[(AgentId, Vec<StepId>)], agents: &AgentTable) {
+        let mut labels: Vec<u32> = Vec::new();
+        for (_, ends) in steps {
+            for &s in ends {
+                if let Some(l) = self.step_label_id(s)
+                    && !labels.contains(&l)
+                {
+                    labels.push(l);
+                }
+            }
+        }
+        put_usize(out, labels.len());
+        for &l in &labels {
+            put_str(out, &self.steps.labels[l as usize]);
+        }
+        put_usize(out, steps.len());
+        for (agent, ends) in steps {
+            put_usize(out, agents.index[agent]);
+            put_usize(out, ends.len());
+            let mut last = 0;
+            for &s in ends {
+                let note = self.steps.note(s);
+                let action = self.step_name(s.agent, s.end);
+                let noted = note.is_some() || action.is_some();
+                put_varint(out, (s.end - last) << 1 | u64::from(noted));
+                last = s.end;
+                if !noted {
+                    continue;
+                }
+                let put_ref = |out: &mut Vec<u8>, b: StepId| {
+                    put_usize(out, agents.index[&b.agent]);
+                    (b.end as i64 - s.end as i64).encode(out);
+                };
+                let put_refs = |out: &mut Vec<u8>, before: &[StepId]| {
+                    put_usize(out, before.len());
+                    before.iter().for_each(|&b| put_ref(out, b));
+                };
+                let kind = note.map_or(StepKind::Edit, |n| n.kind);
+                let before = note.and_then(|n| n.before.as_deref());
+                let label = note.and_then(|n| n.label.as_ref());
+                let mut flags = match kind {
+                    StepKind::Edit => 0,
+                    StepKind::Undo(_) => NOTE_UNDO,
+                    StepKind::Redo(_) => NOTE_REDO,
+                };
+                flags |= if before.is_some() { NOTE_BEFORE } else { 0 };
+                flags |= if label.is_some() { NOTE_LABEL } else { 0 };
+                flags |= if action.is_some() { NOTE_ACTION } else { 0 };
+                out.push(flags);
+                if let StepKind::Undo(of) | StepKind::Redo(of) = kind {
+                    put_ref(out, of);
+                }
+                if let Some(before) = before {
+                    put_refs(out, before);
+                }
+                if let Some((l, before)) = label {
+                    put_usize(out, labels.iter().position(|x| x == l).expect("listed"));
+                    put_refs(out, before);
+                }
+                if let Some(action) = action {
+                    action.encode(out);
+                }
+            }
+        }
     }
 
     /// The stretches of runs in `spans`, in order.
@@ -640,11 +708,23 @@ impl<'a, T: Clone + Codec> Log<'a, T> {
         agents
     }
 
-    /// Writes the agent table: a count, then each name.
+    /// Writes the users, then the agents: each name, and its user.
     fn put_agents(&self, out: &mut Vec<u8>, agents: &[AgentId]) {
+        let mut users: Vec<&str> = Vec::new();
+        for user in agents.iter().filter_map(|&a| self.user(a)) {
+            if !users.contains(&user) {
+                users.push(user);
+            }
+        }
+        put_usize(out, users.len());
+        for user in &users {
+            put_str(out, user);
+        }
         put_usize(out, agents.len());
         for &agent in agents {
             put_str(out, self.agent_name(agent));
+            let user = self.user(agent).and_then(|u| users.iter().position(|x| *x == u));
+            put_usize(out, user.map_or(0, |i| i + 1));
         }
     }
 
@@ -853,6 +933,7 @@ impl<T: Clone + Codec> Writer<'_, T> {
                     put_varint(out, d);
                 }
             }
+            RunOp::Nothing => self.put_tag(out, NOTHING, target),
             RunOp::List | RunOp::Foreign => unreachable!("a placeholder is never written"),
             RunOp::Mark { pos, level } => {
                 self.put_tag(out, MARK, target);
@@ -1038,6 +1119,9 @@ impl<'a, T: Clone> Planner<'a, T> {
         let target = match run.target {
             None if matches!(run.op, RawOp::Values { .. }) => {
                 return Err(DecodeError::Invalid("a list's insert with no list"));
+            }
+            None if matches!(run.op, RawOp::Tree { .. }) => {
+                return Err(DecodeError::Invalid("a tree's move with no tree"));
             }
             None => None,
             Some(i) => {
@@ -1259,6 +1343,10 @@ impl<'a, T: Clone> Planner<'a, T> {
                 self.new_kinds.push(Kind::Set);
                 PlannedOp::Run(RunOp::Set { key, value })
             }
+            RawOp::Nothing => {
+                self.new_kinds.push(Kind::Nothing);
+                PlannedOp::Run(RunOp::Nothing)
+            }
             RawOp::Remove { key } => {
                 self.new_kinds.push(Kind::Remove);
                 PlannedOp::Run(RunOp::Remove { key })
@@ -1391,9 +1479,43 @@ impl<'a, T: Clone> Planner<'a, T> {
     }
 }
 
-/// A chunk as read: its agents' names, its runs, and what it carries
-/// beside them.
-type Parsed<T> = (Vec<String>, Vec<RawRun<T>>, Vec<TableRef>, ChunkExt);
+/// A chunk as read.
+struct Parsed<T> {
+    /// Its agents' names, and the user each writes for.
+    names: Vec<String>,
+    users: Vec<Option<String>>,
+    runs: Vec<RawRun<T>>,
+    table: Vec<TableRef>,
+    labels: Vec<String>,
+    /// The step ends it carries, by agent.
+    steps: Vec<(usize, Vec<RawStep>)>,
+}
+
+/// A step as a chunk names it: its agent, into the chunk's names, and the
+/// seq of its last event.
+type RawStepRef = (usize, u64);
+
+/// A step's end, as read.
+struct RawStep {
+    end: u64,
+    kind: RawKind,
+    before: Option<Vec<RawStepRef>>,
+    /// Its label, into the chunk's, and the steps before with it.
+    label: Option<(usize, Vec<RawStepRef>)>,
+    action: Option<crate::Action>,
+}
+
+enum RawKind {
+    Edit,
+    Undo(RawStepRef),
+    Redo(RawStepRef),
+}
+
+const NOTE_UNDO: u8 = 1;
+const NOTE_REDO: u8 = 2;
+const NOTE_BEFORE: u8 = 4;
+const NOTE_LABEL: u8 = 8;
+const NOTE_ACTION: u8 = 16;
 
 /// A container table entry, as read: an event of the chunk by its place
 /// in it, or one from before.
@@ -1406,8 +1528,7 @@ enum TableRef {
 /// Reads a chunk's agents and runs. Mirrors
 /// [`encode_events`](OpLog::encode_events).
 fn parse_chunk<T: Codec>(input: &mut &[u8]) -> Result<Parsed<T>, DecodeError> {
-    get_compression(input)?;
-    let names = get_agents(input)?;
+    let (names, users) = get_agents(input)?;
     let n = get_usize(input)?;
     let mut runs = Vec::with_capacity(n.min(input.len()));
     let mut seqs = Seqs::default();
@@ -1419,8 +1540,11 @@ fn parse_chunk<T: Codec>(input: &mut &[u8]) -> Result<Parsed<T>, DecodeError> {
     } else {
         Vec::new()
     };
-    let side = ext::get_trailing(input, "bytes after the chunk")?;
-    Ok((names, runs, table, side))
+    let (labels, steps) = if input.is_empty() { Default::default() } else { get_steps(input, names.len())? };
+    if !input.is_empty() {
+        return Err(DecodeError::Invalid("bytes after the chunk"));
+    }
+    Ok(Parsed { names, users, runs, table, labels, steps })
 }
 
 /// Reads the container table (#69). Mirrors [`Writer::put_table_ref`].
@@ -1480,7 +1604,7 @@ pub(crate) fn dump_chunk<T: Codec + serde::Serialize>(
     mut body: &[u8],
 ) -> Result<serde_json::Value, DecodeError> {
     use serde_json::{Value, json};
-    let (names, runs, table, side) = parse_chunk::<T>(&mut body)?;
+    let Parsed { names, users, runs, table, labels, steps } = parse_chunk::<T>(&mut body)?;
     let name = |agent: usize| {
         names
             .get(agent)
@@ -1530,6 +1654,7 @@ pub(crate) fn dump_chunk<T: Codec + serde::Serialize>(
                 RawValue::Ref(r) => json!({"ref": spell(r)?}),
                 RawValue::Value(v) => value_json(v),
             }}}),
+            RawOp::Nothing => json!("nothing"),
             RawOp::Remove { key } => json!({"remove": {"key": key}}),
             RawOp::Tree { node, parent, key } => json!({"tree": {
                 "node": node.as_ref().map(spell).transpose()?,
@@ -1564,9 +1689,39 @@ pub(crate) fn dump_chunk<T: Codec + serde::Serialize>(
         out.push(run_json);
         events.extend((0..run.len() as u64).map(|k| (run.agent, run.seq + k)));
     }
-    let mut chunk = json!({"agents": names, "runs": out});
-    if !side.is_empty() {
-        chunk["extension"] = serde_json::to_value(&side).expect("side data is JSON");
+    let agents: Vec<Value> = names
+        .iter()
+        .zip(&users)
+        .map(|(name, user)| match user {
+            Some(user) => json!({"name": name, "user": user}),
+            None => json!(name),
+        })
+        .collect();
+    let mut chunk = json!({"agents": agents, "runs": out});
+    if !steps.is_empty() {
+        let mut all = Vec::new();
+        for (agent, ends) in &steps {
+            for s in ends {
+                let step = |&(a, end): &RawStepRef| json!({"agent": names[a], "end": end});
+                let mut v = step(&(*agent, s.end));
+                match &s.kind {
+                    RawKind::Edit => {}
+                    RawKind::Undo(of) => v["undoes"] = step(of),
+                    RawKind::Redo(of) => v["redoes"] = step(of),
+                }
+                if let Some(before) = &s.before {
+                    v["before"] = before.iter().map(step).collect();
+                }
+                if let Some((l, before)) = &s.label {
+                    v["label"] = json!({"name": labels[*l], "before": before.iter().map(step).collect::<Vec<_>>()});
+                }
+                if let Some(a) = &s.action {
+                    v["action"] = json!({"code": a.code, "text": a.text, "data": a.data});
+                }
+                all.push(v);
+            }
+        }
+        chunk["steps"] = all.into();
     }
     Ok(chunk)
 }
@@ -1601,40 +1756,89 @@ pub(crate) fn items_json<T: serde::Serialize>(items: &[T]) -> serde_json::Value 
     }
 }
 
-/// The step ends a chunk carries, checked against its agents: each named
-/// in the chunk, in order. Mirrors [`OpLog::chunk_steps`].
-fn get_steps(side: &ChunkExt, names: &[String]) -> Result<Vec<(usize, Vec<u64>)>, DecodeError> {
-    side.steps
-        .iter()
-        .map(|(name, ends)| {
-            let agent = names
-                .iter()
-                .position(|n| n == name)
-                .ok_or(DecodeError::Invalid("step ends for an agent the chunk doesn't name"))?;
-            if !ends.windows(2).all(|w| w[0] < w[1]) {
+/// The steps a chunk carries, as read: its labels, and each agent's ends.
+type RawSteps = (Vec<String>, Vec<(usize, Vec<RawStep>)>);
+
+/// Reads the steps' ends, checked against the chunk's `agents` agents.
+/// Mirrors [`Log::put_steps`].
+fn get_steps(input: &mut &[u8], agents: usize) -> Result<RawSteps, DecodeError> {
+    let labels = (0..get_usize(input)?)
+        .map(|_| Ok(get_str(input)?.to_string()))
+        .collect::<Result<Vec<_>, DecodeError>>()?;
+    let agent = |input: &mut &[u8]| {
+        get_usize(input).and_then(|a| {
+            (a < agents).then_some(a).ok_or(DecodeError::Invalid("a step of an agent the chunk doesn't name"))
+        })
+    };
+    let mut steps: Vec<(usize, Vec<RawStep>)> = Vec::new();
+    for _ in 0..get_usize(input)? {
+        let a = agent(input)?;
+        let mut ends: Vec<RawStep> = Vec::new();
+        for k in 0..get_usize(input)? {
+            let v = get_varint(input)?;
+            let last = ends.last().map_or(0, |s| s.end);
+            if k > 0 && v >> 1 == 0 {
                 return Err(DecodeError::Invalid("step ends out of order"));
             }
-            Ok((agent, ends.clone()))
-        })
-        .collect()
-}
-
-/// Reads the compression byte: only 0, none, so far.
-fn get_compression(input: &mut &[u8]) -> Result<(), DecodeError> {
-    match u8::decode(input)? {
-        0 => Ok(()),
-        _ => Err(DecodeError::Invalid("an unknown compression")),
+            let end = last.checked_add(v >> 1).ok_or(DecodeError::Overflow)?;
+            let mut step = RawStep { end, kind: RawKind::Edit, before: None, label: None, action: None };
+            if v & 1 == 1 {
+                let step_ref = |input: &mut &[u8]| -> Result<RawStepRef, DecodeError> {
+                    let a = agent(input)?;
+                    let seq = i64::decode(input)?.checked_add_unsigned(end).and_then(|s| u64::try_from(s).ok());
+                    Ok((a, seq.ok_or(DecodeError::Overflow)?))
+                };
+                let step_refs = |input: &mut &[u8]| {
+                    (0..get_usize(input)?).map(|_| step_ref(input)).collect::<Result<Vec<_>, _>>()
+                };
+                let flags = u8::decode(input)?;
+                step.kind = match flags & 3 {
+                    0 => RawKind::Edit,
+                    NOTE_UNDO => RawKind::Undo(step_ref(input)?),
+                    NOTE_REDO => RawKind::Redo(step_ref(input)?),
+                    _ => return Err(DecodeError::Invalid("a step that both undid and redid")),
+                };
+                if flags > 31 {
+                    return Err(DecodeError::Invalid("a step's note with parts this version doesn't know"));
+                }
+                if flags & NOTE_BEFORE != 0 {
+                    step.before = Some(step_refs(input)?);
+                }
+                if flags & NOTE_LABEL != 0 {
+                    let l = get_usize(input)?;
+                    if l >= labels.len() {
+                        return Err(DecodeError::Invalid("a label the chunk doesn't have"));
+                    }
+                    step.label = Some((l, step_refs(input)?));
+                }
+                if flags & NOTE_ACTION != 0 {
+                    step.action = Some(crate::Action::decode(input)?);
+                }
+            }
+            ends.push(step);
+        }
+        steps.push((a, ends));
     }
+    Ok((labels, steps))
 }
 
-/// Reads the agent table. Mirrors [`OpLog::put_agents`].
-fn get_agents(input: &mut &[u8]) -> Result<Vec<String>, DecodeError> {
+/// Reads the users and the agents: the names, and each one's user. Mirrors
+/// [`Log::put_agents`].
+fn get_agents(input: &mut &[u8]) -> Result<(Vec<String>, Vec<Option<String>>), DecodeError> {
+    let known = (0..get_usize(input)?)
+        .map(|_| Ok(get_str(input)?.to_string()))
+        .collect::<Result<Vec<_>, DecodeError>>()?;
     let n = get_usize(input)?;
     let mut names = Vec::with_capacity(n.min(input.len()));
+    let mut users = Vec::with_capacity(n.min(input.len()));
     for _ in 0..n {
         names.push(get_str(input)?.to_string());
+        users.push(match get_usize(input)? {
+            0 => None,
+            u => Some(known.get(u - 1).ok_or(DecodeError::Invalid("a user the chunk doesn't have"))?.clone()),
+        });
     }
-    Ok(names)
+    Ok((names, users))
 }
 
 /// Reads one run. Mirrors [`Writer::put_run`].
@@ -1705,6 +1909,7 @@ fn get_op<T: Codec>(input: &mut &[u8]) -> Result<(Option<usize>, RawOp<T>), Deco
             key: get_str(input)?.to_string(),
             value: get_value(input)?,
         },
+        NOTHING => RawOp::Nothing,
         REMOVE => RawOp::Remove {
             key: get_str(input)?.to_string(),
         },
@@ -1793,12 +1998,12 @@ mod tests {
         log.add_insert(None, a, &[], 0, "x".chars());
         let mut out = Vec::new();
         log.view().encode_chunk(0..1, &mut out);
-        // compression, agents, "a", runs, agent, seq, parents, tag, pos, count, "x"
-        assert_eq!(out, [0, 1, 1, b'a', 1, 0, 0, 0, 0, 0, 1, 1, b'x']);
+        // users, agents, "a", its user, runs, agent, seq, parents, tag, pos, count, "x"
+        assert_eq!(out, [0, 1, 1, b'a', 0, 1, 0, 0, 0, 0, 0, 1, 1, b'x']);
         out
     }
 
-    const TAG: usize = 8;
+    const TAG: usize = 9;
 
     #[test]
     fn text_runs_carry_no_target() {
@@ -1828,25 +2033,37 @@ mod tests {
         assert_eq!(log.len(), 0);
     }
 
-    /// A chunk carrying side data a later version wrote still reads.
     #[test]
-    fn a_chunks_unknown_side_data_is_ignored() {
+    fn bytes_after_a_chunk_are_refused() {
         let mut bytes = one_insert();
-        ext::put_json(&mut bytes, &serde_json::json!({"later": true}));
-        let mut log = OpLog::<char>::new();
-        assert_eq!(log.decode_chunk(&bytes), Ok(1));
-    }
-
-    #[test]
-    fn bytes_after_a_chunks_extension_are_refused() {
-        let mut bytes = one_insert();
-        ext::put_json(&mut bytes, &serde_json::json!({}));
-        bytes.push(0);
+        // No labels, and no agents with steps; then one more.
+        bytes.extend([0, 0, 0]);
         let mut log = OpLog::<char>::new();
         assert_eq!(
             log.decode_chunk(&bytes),
             Err(DecodeError::Invalid("bytes after the chunk"))
         );
+    }
+
+    /// A step's end past the agent's events, of an agent the chunk doesn't
+    /// name, or out of order, is refused.
+    #[test]
+    fn a_step_end_that_cant_be_is_refused() {
+        let with = |steps: &[u8]| {
+            let mut bytes = one_insert();
+            bytes.extend(steps);
+            OpLog::<char>::new().decode_chunk(&bytes)
+        };
+        // Labels, agents, agent, ends, end.
+        assert_eq!(with(&[0, 1, 0, 1, 0]), Ok(1));
+        assert!(with(&[0, 1, 0, 1, 2]).is_err(), "past its events");
+        assert!(with(&[0, 1, 1, 1, 0]).is_err(), "no such agent");
+        assert!(with(&[0, 1, 0, 2, 0, 0]).is_err(), "twice");
+        // A note: a label the chunk doesn't have, then flags that aren't any.
+        assert!(with(&[0, 1, 0, 1, 1, 8, 0, 0]).is_err(), "no such label");
+        assert!(with(&[0, 1, 0, 1, 1, 32]).is_err(), "no such part");
+        // An undo can name any step, one not here yet too.
+        assert_eq!(with(&[0, 1, 0, 1, 1, 1, 0, 0]), Ok(1));
     }
 
     #[test]
@@ -1861,7 +2078,7 @@ mod tests {
 
     /// a types "x" and deletes it; b undeletes it, after `parents` (refs).
     fn an_undelete_by_b(parents: &[u8]) -> Vec<u8> {
-        let mut c = vec![0, 2, 1, b'a', 1, b'b', 3];
+        let mut c = vec![0, 2, 1, b'a', 0, 1, b'b', 0, 3];
         // a: insert "x" at 0.
         c.extend([0, 0, 0, 0, 0, 1, 1, b'x']);
         // a: delete at 0, after the insert (back 1).
@@ -1942,7 +2159,7 @@ mod golden {
     }
 
     #[rustfmt::skip]
-    const ALL: &[u8] = &[0, 2, 5, 97, 108, 105, 99, 101, 3, 98, 111, 98, 8, 0, 0, 0, 0, 0, 11, 11, 104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100, 0, 0, 1, 2, 2, 2, 3, 1, 0, 1, 8, 0, 11, 2, 2, 33, 63, 1, 0, 1, 2, 8, 0, 2, 0, 0, 2, 8, 2, 2, 0, 3, 1, 0, 1, 2, 4, 3, 18, 16, 14, 1, 0, 1, 2, 0, 1, 1, 2, 195, 169, 0, 0, 1, 2, 2, 0, 1];
+    const ALL: &[u8] = &[0, 2, 5, 97, 108, 105, 99, 101, 0, 3, 98, 111, 98, 0, 8, 0, 0, 0, 0, 0, 11, 11, 104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100, 0, 0, 1, 2, 2, 2, 3, 1, 0, 1, 8, 0, 11, 2, 2, 33, 63, 1, 0, 1, 2, 8, 0, 2, 0, 0, 2, 8, 2, 2, 0, 3, 1, 0, 1, 2, 4, 3, 18, 16, 14, 1, 0, 1, 2, 0, 1, 1, 2, 195, 169, 0, 0, 1, 2, 2, 0, 1];
     #[rustfmt::skip]
-    const GAPS: &[u8] = &[0, 2, 5, 97, 108, 105, 99, 101, 3, 98, 111, 98, 5, 0, 6, 1, 1, 2, 0, 3, 6, 6, 108, 111, 32, 119, 111, 114, 0, 6, 1, 1, 11, 2, 2, 2, 1, 0, 1, 1, 10, 0, 11, 1, 1, 33, 1, 10, 1, 3, 5, 0, 1, 1, 2, 195, 169, 0, 6, 1, 2, 2, 0, 1];
+    const GAPS: &[u8] = &[0, 2, 5, 97, 108, 105, 99, 101, 0, 3, 98, 111, 98, 0, 5, 0, 6, 1, 1, 2, 0, 3, 6, 6, 108, 111, 32, 119, 111, 114, 0, 6, 1, 1, 11, 2, 2, 2, 1, 0, 1, 1, 10, 0, 11, 1, 1, 33, 1, 10, 1, 3, 5, 0, 1, 1, 2, 195, 169, 0, 6, 1, 2, 2, 0, 1];
 }

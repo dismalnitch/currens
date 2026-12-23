@@ -73,7 +73,6 @@ mod doc;
 pub mod codec;
 pub mod container;
 mod encode;
-mod ext;
 mod fast;
 mod follow;
 pub mod file;
@@ -98,13 +97,13 @@ pub mod sync;
 pub mod text;
 mod undo;
 mod value;
+mod steps;
 mod walk;
 
 pub use accountant::Accountant;
 pub use action::Action;
+pub use steps::{StepId, StepKind};
 pub use undo::Kept;
-/// The JSON an [`Action`]'s data is (#84).
-pub use serde_json;
 pub use anchors::Anchors;
 pub use doc::Doc;
 pub use follow::Follow;

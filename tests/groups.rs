@@ -280,9 +280,9 @@ fn step_ends_round_trip_in_chunks() {
     // ...and closed by the next chunk.
     let mut second = Vec::new();
     log.view().encode_chunk(4..log.len(), &mut second);
-    // Readable as they're written: each agent's step ends, by name.
-    assert!(first.ends_with(br#"{"steps":{"w":[1]}}"#));
-    assert!(second.ends_with(br#"{"steps":{"w":[3]}}"#));
+    // No labels, one agent: the first, one end, at seq 1; then at seq 3.
+    assert!(first.ends_with(&[0, 1, 0, 1, 1 << 1]));
+    assert!(second.ends_with(&[0, 1, 0, 1, 3 << 1]));
     let mut back = OpLog::<char>::new();
     assert_eq!(back.decode_chunk(&first), Ok(4));
     let b = back.agent("w");
@@ -296,23 +296,7 @@ fn step_ends_round_trip_in_chunks() {
     plain.add_insert(None, p, &[], 0, "x".chars());
     let mut bytes = Vec::new();
     plain.view().encode_chunk(0..1, &mut bytes);
-    assert_eq!(bytes, [0, 1, 1, b'p', 1, 0, 0, 0, 0, 0, 1, 1, b'x']);
-    // Step ends go beside the runs as JSON: a format byte (1), then the
-    // JSON's length and text. One past the agent's events is refused.
-    let with = |json: &str| {
-        let mut out = bytes.clone();
-        out.push(1);
-        out.push(json.len() as u8);
-        out.extend(json.bytes());
-        out
-    };
-    assert!(OpLog::<char>::new().decode_chunk(&with(r#"{"steps":{"p":[5]}}"#)).is_err());
-    assert!(OpLog::<char>::new().decode_chunk(&with(r#"{"steps":{"q":[0]}}"#)).is_err());
-    let good = with(r#"{"steps":{"p":[0]}}"#);
-    let mut back = OpLog::<char>::new();
-    assert_eq!(back.decode_chunk(&good), Ok(1));
-    let p = back.agent("p");
-    assert_eq!(back.steps(p), vec![0..1]);
+    assert_eq!(bytes, [0, 1, 1, b'p', 0, 1, 0, 0, 0, 0, 0, 1, 1, b'x']);
 }
 
 // ---- Many writers ----
@@ -487,9 +471,8 @@ proptest! {
     }
 }
 
-/// A log opened from a file keeps its steps but not the stacks: after
-/// `start_undo`, none of the steps so far is undone, since which were undos
-/// isn't known (undoing an undo's step would bring back what it undid).
+/// Books made afresh from a log, as when a file is opened, undo and redo
+/// from where it was left; after `start_undo`, only what's done since.
 #[test]
 fn start_undo_leaves_the_steps_before_it() {
     let mut log = OpLog::new();
@@ -503,8 +486,13 @@ fn start_undo_leaves_the_steps_before_it() {
     let mut again = Writer::new(&mut log, "w");
     let v = log.version().to_vec();
     again.merge(&log, &v);
-    again.books.start_undo(log.view(), again.me);
     assert!(!again.undo(&mut log), "the undo's step isn't undone");
+    assert!(again.redo(&mut log));
+    assert_eq!(again.text(), "gone");
+    assert!(again.undo(&mut log));
+    again.books.start_undo(log.view(), again.me);
+    assert!(!again.redo(&mut log));
+    assert!(!again.undo(&mut log));
     assert_eq!(again.text(), "");
     // Steps from here on are.
     log.begin_group(again.me);
@@ -561,5 +549,26 @@ fn steps_bigger_than_the_books_remember_undo_and_redo() {
             c.apply(&mut doc);
         }
         assert_eq!(doc.iter().collect::<String>(), "four one five");
+    }
+}
+
+/// What a step typed and took out again stays out when it's undone: only
+/// what was there before comes back. And redone, it's still out.
+#[test]
+fn a_letter_typed_and_backspaced_in_a_step_doesnt_come_back() {
+    let mut log = OpLog::new();
+    let mut w = Writer::new(&mut log, "w");
+    w.type_at(&mut log, 0, "start");
+    log.begin_group(w.me);
+    w.type_at(&mut log, 5, " teh");
+    w.delete(&mut log, 7..9);
+    w.type_at(&mut log, 7, "he");
+    w.delete(&mut log, 0..1);
+    log.end_group(w.me);
+    for _ in 0..3 {
+        assert_eq!(w.text(), "tart the");
+        assert!(w.undo(&mut log));
+        assert_eq!(w.text(), "start");
+        assert!(w.redo(&mut log));
     }
 }

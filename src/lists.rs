@@ -13,7 +13,7 @@
 //! step it reverses, each step notes an [`Anchor`] for every list item it
 //! touches as it's made: where the item was, and its neighbours, taken
 //! from the version the step began at, which the recent versions kept
-//! here still have. Anchors are memory only, as the undo stacks are, until
+//! here still have. Anchors are memory only, until
 //! undo is saved with the file (currens#110). A step with no anchors (made
 //! without a `ListState`) is worked out from the history, as before.
 
@@ -96,7 +96,7 @@ pub struct ListState {
     /// next [`catch_up`](Self::catch_up) reports too.
     pending: BTreeSet<Lv>,
     /// Where each step found the list items it touched, by the step's first
-    /// event and the item: memory only, as the undo stacks are.
+    /// event and the item: memory only.
     anchors: HashMap<(Lv, Lv), Anchor>,
 }
 

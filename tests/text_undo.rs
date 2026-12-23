@@ -258,11 +258,10 @@ fn a_moved_text_goes_back_while_another_types_in_it() {
     assert_eq!(b.editor, a.editor);
 }
 
-/// The stacks are the replica's: a history opened again has nothing to
-/// undo, but its steps are all there. (Which were undos isn't saved, so
-/// undoing one could undo an undo.)
+/// Undo carries on in a text opened again, unless the app says to start
+/// afresh.
 #[test]
-fn an_opened_text_starts_with_nothing_to_undo() {
+fn an_opened_text_can_start_undo_afresh() {
     let mut a = Replica::new("a");
     a.type_(0, "kept");
     let mut file = Vec::new();
@@ -270,6 +269,7 @@ fn an_opened_text_starts_with_nothing_to_undo() {
     let mut again = Replica::new("a");
     again.text = Doc::open("a", &file).unwrap();
     again.editor = again.text.content().map_or(String::new(), |c| c.to_string());
+    again.text.start_undo();
     assert!(!again.undo());
     again.type_(4, "!");
     assert!(again.undo());
@@ -287,8 +287,9 @@ fn an_opened_undo_isnt_undone() {
     again.text = Doc::open("a", &file).unwrap();
     again.editor = again.text.content().map_or(String::new(), |c| c.to_string());
     assert!(!again.undo());
-    assert!(!again.redo());
     assert_eq!(again.editor, "");
+    assert!(again.redo());
+    assert_eq!(again.editor, "gone");
 }
 
 #[test]

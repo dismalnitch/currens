@@ -20,7 +20,6 @@ use crate::codec::{DecodeError, get_usize, put_usize};
 
 use crate::anchors::Anchors;
 use crate::oplog::Log;
-use crate::ext::{Ghost, SnapshotExt};
 use crate::ids::Identities;
 use crate::oplog::{Copied, Lv};
 use crate::outline::{Ambiguity, Next, Outline, Policies, Policy, Section};
@@ -35,9 +34,8 @@ pub struct Accountant {
     outline: Outline,
     /// The books at the latest versions, for a merge to start from.
     pub(crate) recent: Recent,
-    /// Each local writer's undo and redo stacks (see `undo.rs`): this
-    /// replica's, not saved.
-    pub(crate) history: crate::undo::Histories,
+    /// Where undo starts here, if not at the beginning (see `undo.rs`).
+    pub(crate) floors: crate::undo::Floors,
     /// Moves' copies (#68), and why each anchor is watched.
     moves: crate::follow::Moves,
     /// Each mark merged along a line (see `graves.rs`): the item it marked,
@@ -77,7 +75,7 @@ impl Accountant {
             anchors: Anchors::new(0),
             outline: Outline::default(),
             recent: Recent::default(),
-            history: Default::default(),
+            floors: Default::default(),
             moves: Default::default(),
             marked: Default::default(),
             units_backwards: false,
@@ -295,7 +293,8 @@ impl Accountant {
     }
 
     /// Appends the books' bytes: the version, the identities, the anchors,
-    /// the outline.
+    /// the outline, and its ghosts (#19): each deleted heading that keeps
+    /// its place, and the place.
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         put_usize(out, self.version.len());
         for &lv in &self.version {
@@ -304,30 +303,16 @@ impl Accountant {
         self.ids.encode(out);
         self.anchors.encode(out);
         self.outline.encode(out);
-    }
-
-    /// What the books carry beside their bytes: side data, written as
-    /// JSON after them (see `ext.rs`).
-    pub(crate) fn side(&self) -> SnapshotExt {
-        SnapshotExt {
-            ghosts: self
-                .outline
-                .ghosts()
-                .into_iter()
-                .map(|(item, place)| Ghost { item, place })
-                .collect(),
+        let ghosts = self.outline.ghosts();
+        put_usize(out, ghosts.len());
+        for (item, place) in ghosts {
+            put_usize(out, item);
+            put_usize(out, place);
         }
     }
 
-    /// Puts back what [`side`](Self::side) took out, after
-    /// [`decode`](Self::decode).
-    pub(crate) fn apply_side(&mut self, side: &SnapshotExt) -> Result<(), DecodeError> {
-        let ghosts: Vec<(Lv, usize)> = side.ghosts.iter().map(|g| (g.item, g.place)).collect();
-        self.outline.place_ghosts(&ghosts)
-    }
-
     /// Reads books [`encode`](Self::encode) wrote, for a log of `events`
-    /// events. Side data comes after: [`apply_side`](Self::apply_side).
+    /// events.
     pub(crate) fn decode(input: &mut &[u8], events: usize) -> Result<Self, DecodeError> {
         let n = get_usize(input)?;
         let mut version = Vec::with_capacity(n.min(input.len()));
@@ -340,7 +325,11 @@ impl Accountant {
         }
         let ids = Identities::decode(input, events)?;
         let anchors = Anchors::decode(input, events)?;
-        let outline = Outline::decode(input, events)?;
+        let mut outline = Outline::decode(input, events)?;
+        let ghosts = (0..get_usize(input)?)
+            .map(|_| Ok((get_usize(input)?, get_usize(input)?)))
+            .collect::<Result<Vec<(Lv, usize)>, DecodeError>>()?;
+        outline.place_ghosts(&ghosts)?;
         let mut recent = Recent::default();
         recent.keep(&version, &ids.ids);
         Ok(Accountant {
@@ -349,7 +338,7 @@ impl Accountant {
             anchors,
             outline,
             recent,
-            history: Default::default(),
+            floors: Default::default(),
             moves: crate::follow::Moves::stale(),
             marked: Default::default(),
             units_backwards: false,
@@ -430,11 +419,7 @@ mod outline_tests {
         books.merge(log.view(), &v);
         let mut bytes = Vec::new();
         books.encode(&mut bytes);
-        let mut back = Accountant::decode(&mut bytes.as_slice(), log.len()).unwrap();
-        // The ghost goes beside the books, as JSON.
-        let side = serde_json::to_string(&books.side()).unwrap();
-        assert_eq!(side, r#"{"ghosts":[{"item":4,"place":4}]}"#);
-        back.apply_side(&serde_json::from_str(&side).unwrap()).unwrap();
+        let back = Accountant::decode(&mut bytes.as_slice(), log.len()).unwrap();
         assert_eq!(back.sections(), books.sections());
         assert_eq!(back.level(4), 1, "a deleted item keeps its mark");
         // And its section, headless, at its place (#19).

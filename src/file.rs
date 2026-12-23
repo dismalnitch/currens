@@ -11,9 +11,7 @@
 //!            (other kinds are skipped, so they can be added)
 //! snapshot = document (count, items as a run), then its accountant's
 //!            books: version (count, then events), identities, anchors,
-//!            outline; then [extension]: what it carries
-//!            beside the books, as JSON (see `ext.rs`), only when there's
-//!            something in it
+//!            outline
 //! ```
 //!
 //! [`dump`] shows a whole file as JSON, for reading by people.
@@ -33,7 +31,6 @@ use crate::codec::{Codec, DecodeError, crc32c, get_frame, get_usize, put_frame, 
 use crate::accountant::Accountant;
 use crate::oplog::Log;
 use crate::encode::dump_chunk;
-use crate::ext::{self, SnapshotExt};
 use crate::oplog::OpLog;
 
 const MAGIC: &[u8; 8] = b"CURRENS\0";
@@ -104,10 +101,6 @@ pub fn save<T: Clone + Codec>(
     let n = T::encode_iter(doc, &mut body);
     debug_assert_eq!(n, accountant.len(), "the books are the document's");
     accountant.encode(&mut body);
-    let side = accountant.side();
-    if !side.is_empty() {
-        ext::put_json(&mut body, &side);
-    }
     record(file, SNAPSHOT, &body);
     log.len()
 }
@@ -225,12 +218,13 @@ fn read_record<T: Clone + Codec>(
             let mut input = body;
             let n = get_usize(&mut input)?;
             let doc = T::decode_run(n, &mut input)?;
-            let mut accountant = Accountant::decode(&mut input, log.len())?;
+            let accountant = Accountant::decode(&mut input, log.len())?;
             if accountant.len() != doc.len() {
                 return Err(DecodeError::Invalid("books for another document"));
             }
-            let side: SnapshotExt = ext::get_trailing(&mut input, "bytes after the snapshot")?;
-            accountant.apply_side(&side)?;
+            if !input.is_empty() {
+                return Err(DecodeError::Invalid("bytes after the snapshot"));
+            }
             Ok((total, Some(Snapshot { doc, accountant })))
         }
         // A kind a later version added: skipped whole.
@@ -240,8 +234,7 @@ fn read_record<T: Clone + Codec>(
 
 /// A whole file as JSON, for reading by people: each record in order,
 /// chunks with their runs spelled out, snapshots with their document and
-/// what they carry beside the books (the books themselves are binary, and
-/// shown by size). A record that's cut off or damaged ends the list, as it
+/// their books by size. A record that's cut off or damaged ends the list, as it
 /// ends loading, with a note saying so.
 pub fn dump<T: Clone + Codec + serde::Serialize>(bytes: &[u8]) -> Result<serde_json::Value, LoadError> {
     use serde_json::json;
@@ -267,17 +260,11 @@ pub fn dump<T: Clone + Codec + serde::Serialize>(bytes: &[u8]) -> Result<serde_j
                     let before = input.len();
                     Accountant::decode(&mut input, log.len())?;
                     let books = before - input.len();
-                    let side: serde_json::Value =
-                        ext::get_trailing(&mut input, "bytes after the snapshot")?;
-                    let mut snap = json!({
+                    json!({
                         "record": "snapshot",
                         "document": crate::encode::items_json(&doc),
                         "books": format!("{books} bytes"),
-                    });
-                    if !side.is_null() {
-                        snap["extension"] = side;
-                    }
-                    snap
+                    })
                 }
                 other => json!({"record": other, "skipped": format!("{} bytes", body.len())}),
             };
@@ -461,35 +448,7 @@ mod tests {
         assert!(records[1]["damaged"].is_string());
     }
 
-    /// A snapshot carrying side data a later version wrote still loads.
-    #[test]
-    fn a_snapshots_unknown_side_data_is_ignored() {
-        let mut log = OpLog::new();
-        let a = log.agent("a");
-        let mut books = Accountant::new();
-        let v = log.add_insert(None, a, &[], 0, "hi".chars());
-        books.merge(log.view(), &v);
-        let mut file = create();
-        let mut body = Vec::new();
-        log.view().encode_chunk(0..log.len(), &mut body);
-        record(&mut file, CHUNK, &body);
-        let mut body = Vec::new();
-        put_usize(&mut body, 2);
-        char::encode_run(&['h', 'i'], &mut body);
-        books.encode(&mut body);
-        ext::put_json(&mut body, &serde_json::json!({"later": [1, 2]}));
-        record(&mut file, SNAPSHOT, &body);
-        let loaded = load::<char>(&file).unwrap();
-        assert!(!loaded.damaged);
-        assert_eq!(loaded.snapshot.unwrap().doc, ['h', 'i']);
-        assert_eq!(
-            dump::<char>(&file).unwrap()["records"][1]["extension"],
-            serde_json::json!({"later": [1, 2]})
-        );
-    }
-
-    /// A headless section survives a save and a load, its ghost written
-    /// beside the books as JSON (#19).
+    /// A headless section survives a save and a load (#19).
     #[test]
     fn a_headless_section_saves_and_loads() {
         let mut log = OpLog::new();
@@ -506,10 +465,6 @@ mod tests {
         let back = loaded.snapshot.unwrap().accountant;
         assert_eq!(back.sections(), books.sections());
         assert_eq!(back.headless(), vec![4]);
-        assert_eq!(
-            dump::<char>(&file).unwrap()["records"][1]["extension"],
-            serde_json::json!({"ghosts": [{"item": 4, "place": 4}]})
-        );
     }
 
     /// A ghost that can't be (here, on an item that isn't parked) is
@@ -529,7 +484,9 @@ mod tests {
         put_usize(&mut body, 2);
         char::encode_run(&['h', 'i'], &mut body);
         books.encode(&mut body);
-        ext::put_json(&mut body, &serde_json::json!({"ghosts": [{"item": 0, "place": 0}]}));
+        // No ghosts, last: say one, of item 0 at place 0.
+        assert_eq!(body.pop(), Some(0));
+        body.extend([1, 0, 0]);
         record(&mut file, SNAPSHOT, &body);
         let loaded = load::<char>(&file).unwrap();
         assert!(loaded.damaged);
