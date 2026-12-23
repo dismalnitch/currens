@@ -159,8 +159,10 @@ impl<T> std::ops::Deref for Run<'_, T> {
 pub(crate) enum RunOp<T> {
     /// Item `k` goes in at `pos + k`: typing forward.
     Insert { pos: usize, items: Vec<T> },
-    /// `len` items each removed at `pos`: deleting forward.
-    Delete { pos: usize, len: usize },
+    /// `len` items removed, the first at `pos`: each next at `pos` too,
+    /// deleting forward, or if `back`, one before the last: backspacing.
+    /// One alone isn't `back`.
+    Delete { pos: usize, len: usize, back: bool },
     /// Deletes `target..target + len` undone, in order: undoing a run of
     /// deletes.
     Undelete { target: Lv, len: usize },
@@ -202,7 +204,7 @@ impl<T> RunOp<T> {
     /// A run with no items, as a container of another item type keeps it.
     pub(crate) fn retype<U>(self) -> RunOp<U> {
         match self {
-            RunOp::Delete { pos, len } => RunOp::Delete { pos, len },
+            RunOp::Delete { pos, len, back } => RunOp::Delete { pos, len, back },
             RunOp::Undelete { target, len } => RunOp::Undelete { target, len },
             _ => unreachable!("only deletes and undeletes change item type"),
         }
@@ -210,18 +212,21 @@ impl<T> RunOp<T> {
 }
 
 /// Whether run `op`, a decoded run's or a list's, carries on run `last`:
-/// typing forward, or deleting forward.
+/// typing forward, deleting forward, or backspacing.
 fn run_joins<T>(last: &RunOp<T>, op: &RunOp<T>) -> bool {
     matches!((last, op), (RunOp::Insert { .. }, RunOp::Insert { .. }) | (RunOp::Delete { .. }, RunOp::Delete { .. }))
         && joins(last, op)
 }
 
 /// Whether `op` carries on run `last`, one item on: typing forward,
-/// deleting forward, or undoing a run of deletes forward.
+/// deleting forward, backspacing, or undoing a run of deletes forward.
 fn joins<T>(last: &RunOp<T>, op: &RunOp<T>) -> bool {
     match (last, op) {
         (RunOp::Insert { pos: p, items }, RunOp::Insert { pos, .. }) => *pos == p + items.len(),
-        (RunOp::Delete { pos: p, .. }, RunOp::Delete { pos, .. }) => pos == p,
+        (&RunOp::Delete { pos: p, len, back }, &RunOp::Delete { pos, len: more, back: b }) => {
+            let forward = !(back || b) && pos == p;
+            forward || ((back || len == 1) && (b || more == 1) && pos + len == p)
+        }
         (RunOp::Undelete { target: t, len }, RunOp::Undelete { target, .. }) => *target == t + len,
         _ => false,
     }
@@ -231,8 +236,11 @@ fn joins<T>(last: &RunOp<T>, op: &RunOp<T>) -> bool {
 fn extend<T>(last: &mut RunOp<T>, op: RunOp<T>) {
     match (last, op) {
         (RunOp::Insert { items, .. }, RunOp::Insert { items: more, .. }) => items.extend(more),
-        (RunOp::Delete { len: l, .. }, RunOp::Delete { len, .. })
-        | (RunOp::Undelete { len: l, .. }, RunOp::Undelete { len, .. }) => *l += len,
+        (RunOp::Delete { pos: p, len: l, back }, RunOp::Delete { pos, len, .. }) => {
+            *back = pos != *p;
+            *l += len;
+        }
+        (RunOp::Undelete { len: l, .. }, RunOp::Undelete { len, .. }) => *l += len,
         _ => unreachable!("they join"),
     }
 }
@@ -1015,7 +1023,7 @@ impl<T: Clone> OpLog<T> {
         }
         let op = match op {
             Op::Insert { pos, item } => RunOp::Insert { pos, items: vec![item] },
-            Op::Delete { pos } => RunOp::Delete { pos, len: 1 },
+            Op::Delete { pos } => RunOp::Delete { pos, len: 1, back: false },
             Op::Undelete { target } => RunOp::Undelete { target, len: 1 },
             Op::Mark { pos, level } => RunOp::Mark { pos, level },
             Op::Elsewhere => panic!("an event elsewhere is added where it's made"),
@@ -1083,6 +1091,14 @@ impl<'a, T: Clone> Log<'a, T> {
         self.op_raw(lv)
     }
 
+    /// Whether event `lv` is one of a run of backspaces: each deletes the
+    /// item before the last one's.
+    pub(crate) fn backspaces(&self, lv: Lv) -> bool {
+        let run = self.run_of(lv);
+        matches!(run.list.unwrap_or(&RunOp::Foreign), RunOp::Delete { back: true, .. })
+            || matches!(run.op, RunOp::Delete { back: true, .. })
+    }
+
     /// The operation of event `lv` in whichever text it edits: its
     /// container's, if it has one (#69). A map's write is
     /// [`Op::Elsewhere`]: see [`write`](Self::write).
@@ -1094,7 +1110,7 @@ impl<'a, T: Clone> Log<'a, T> {
                 pos: pos + k,
                 item: items[k].clone(),
             },
-            RunOp::Delete { pos, .. } => Op::Delete { pos: *pos },
+            RunOp::Delete { pos, back, .. } => Op::Delete { pos: if *back { pos - k } else { *pos } },
             RunOp::Undelete { target, .. } => Op::Undelete { target: target + k },
             &RunOp::Mark { pos, level } => Op::Mark { pos, level },
             RunOp::List => match run.list.expect("a list's run") {
@@ -1371,7 +1387,7 @@ fn kind_of<T>(op: &RunOp<T>) -> Kind {
 /// undelete.
 fn op_of<T>(op: &RunOp<Value>, k: usize) -> Op<T> {
     match *op {
-        RunOp::Delete { pos, .. } => Op::Delete { pos },
+        RunOp::Delete { pos, back, .. } => Op::Delete { pos: if back { pos - k } else { pos } },
         RunOp::Undelete { target, .. } => Op::Undelete { target: target + k },
         _ => unreachable!("a list's run is value inserts, deletes or undeletes"),
     }

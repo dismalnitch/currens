@@ -484,6 +484,16 @@ impl<'a, T: Clone> Log<'a, T> {
                         out.insert_run(pos, lv, n);
                     }
                 }
+                Op::Delete { pos } if n > 1 && self.view().backspaces(lv) => {
+                    for (x, pos) in (lv..lv + n).zip((0..=pos).rev()) {
+                        let (item, _) = graves.delete(pos, x, 1)[0];
+                        removed.push((x, item, 1));
+                        if let Some(out) = out.as_deref_mut() {
+                            out.learned.push((x, item));
+                            out.delete_run(pos, 1);
+                        }
+                    }
+                }
                 Op::Delete { pos } => {
                     let mut k = 0;
                     for (item, len) in graves.delete(pos, lv, n) {
@@ -764,9 +774,12 @@ impl<'a, T: Clone> Log<'a, T> {
                             Op::Delete { pos } => {
                                 // Applied as they stand, to the document
                                 // whose identities are being kept.
+                                let back = n > 1 && self.backspaces(lv);
+                                let pos = if back { pos + 1 - n } else { pos };
                                 if let Some(ids) = &out.ids {
+                                    let at = |k| if back { pos + n - 1 - k } else { pos + k };
                                     let gone: Vec<(Lv, Lv)> =
-                                        (0..n).map(|k| (lv + k, ids.get(pos + k))).collect();
+                                        (0..n).map(|k| (lv + k, ids.get(at(k)))).collect();
                                     out.learned.extend(gone);
                                 }
                                 out.delete_run(pos, n)
@@ -1006,6 +1019,8 @@ impl<'a, T: Clone> Walk<'a, T> {
         let rest = lv + 1..lv + n;
         let done = match self.log.kind(lv) {
             Kind::Insert => self.carry_on_typing(lv, n - 1, out.as_deref_mut()),
+            // One at a time: each is before the last.
+            Kind::Delete if self.log.backspaces(lv) => false,
             Kind::Delete => {
                 self.carry_on_deleting(lv, n - 1, out.as_deref_mut());
                 true

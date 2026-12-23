@@ -49,6 +49,8 @@
 //!                         then each
 //!             11 nothing: an event that changes nothing: the step of an
 //!                         undo that found nothing left to change
+//!             12 backspace: pos, count: the first removes the item at pos,
+//!                         each next the one before the last
 //!             (other kinds are reserved for other kinds of event)
 //! containers = only if a run has a target (#69): count, then each the
 //!             event that made the container, as a table ref
@@ -132,6 +134,7 @@ const REMOVE: u64 = 8;
 const VALUES: u64 = 9;
 const TREE: u64 = 10;
 const NOTHING: u64 = 11;
+const BACKSPACE: u64 = 12;
 
 // Encoding and decoding mirror each other, step by step:
 //
@@ -158,7 +161,7 @@ enum Ref {
 
 enum RawOp<T> {
     Insert { pos: usize, items: Vec<T> },
-    Delete { pos: usize, len: usize },
+    Delete { pos: usize, len: usize, back: bool },
     Undo { targets: Vec<Ref> },
     Mark { pos: usize, level: u8 },
     /// Sources as (the first, how many of its agent's from there).
@@ -440,7 +443,10 @@ impl<'a, T: Clone + Codec> Log<'a, T> {
         let spans = Spans::new(spans, self.len());
         let pieces = self.pieces(&spans);
         let mut agents = self.chunk_agents(&pieces, &spans);
-        let steps = self.chunk_steps(&pieces);
+        let mut steps = self.chunk_steps(&pieces);
+        // As the chunk names their agents, not as this log numbers them:
+        // the same events are the same bytes from any replica.
+        steps.sort_by_key(|(agent, _)| agents.index[agent]);
         for (_, ends) in &steps {
             for &s in ends {
                 self.for_steps_named(s, |b| {
@@ -893,9 +899,9 @@ impl<T: Clone + Codec> Writer<'_, T> {
                 put_usize(out, ks.len());
                 T::encode_run(&items[ks], out);
             }
-            RunOp::Delete { pos, .. } => {
-                self.put_tag(out, DELETE, target);
-                put_usize(out, *pos);
+            RunOp::Delete { pos, back, .. } => {
+                self.put_tag(out, if *back { BACKSPACE } else { DELETE }, target);
+                put_usize(out, if *back { pos - ks.start } else { *pos });
                 put_usize(out, ks.len());
             }
             RunOp::Undelete { target: undone, .. } => {
@@ -1288,9 +1294,10 @@ impl<'a, T: Clone> Planner<'a, T> {
                     items: items.split_off(known),
                 })
             }
-            RawOp::Delete { pos, .. } => {
+            RawOp::Delete { pos, back, .. } => {
                 self.new_kinds.extend(std::iter::repeat_n(Kind::Delete, n));
-                PlannedOp::Run(RunOp::Delete { pos, len: n })
+                let pos = if back { pos - known } else { pos };
+                PlannedOp::Run(RunOp::Delete { pos, len: n, back: back && n > 1 })
             }
             RawOp::Mark { pos, level } => {
                 self.new_kinds.push(Kind::Mark);
@@ -1634,7 +1641,8 @@ pub(crate) fn dump_chunk<T: Codec + serde::Serialize>(
         let parents = run.parents.iter().map(spell).collect::<Result<Vec<_>, _>>()?;
         let op = match &run.op {
             RawOp::Insert { pos, items } => json!({"insert": {"pos": pos, "items": items_json(items)}}),
-            RawOp::Delete { pos, len } => json!({"delete": {"pos": pos, "count": len}}),
+            RawOp::Delete { pos, len, back: false } => json!({"delete": {"pos": pos, "count": len}}),
+            RawOp::Delete { pos, len, back: true } => json!({"backspace": {"pos": pos, "count": len}}),
             RawOp::Undo { targets } => json!({"undo": {
                 "targets": targets.iter().map(spell).collect::<Result<Vec<_>, _>>()?
             }}),
@@ -1881,7 +1889,15 @@ fn get_op<T: Codec>(input: &mut &[u8]) -> Result<(Option<usize>, RawOp<T>), Deco
         DELETE => RawOp::Delete {
             pos: get_usize(input)?,
             len: get_usize(input)?,
+            back: false,
         },
+        BACKSPACE => {
+            let (pos, len) = (get_usize(input)?, get_usize(input)?);
+            if len > pos.saturating_add(1) {
+                return Err(DecodeError::Invalid("backspaces past the start"));
+            }
+            RawOp::Delete { pos, len, back: true }
+        }
         UNDO => RawOp::Undo {
             targets: get_refs(input)?,
         },
