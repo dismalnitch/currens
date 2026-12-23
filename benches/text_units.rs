@@ -1,6 +1,6 @@
 //! Counts and seeks by unit through currens::text (#31), on the book the
 //! rope's section bench uses (40 chapters of 25 sections, about 4 MB),
-//! with every heading marked as a section.
+//! with every heading marked.
 //!
 //! `cargo bench --bench text_units`
 
@@ -44,20 +44,20 @@ fn main() {
     for line in text.split_inclusive('\n') {
         let level = line.bytes().take_while(|&b| b == b'#').count();
         if level > 0 {
-            let (id, _) = t.content_mut().mark_section(at, level as u8).unwrap();
+            let _ = t.content_mut().mark(at, level as u8).unwrap();
             if level == 1 {
-                chapters.push(id);
+                chapters.push(at);
             }
         }
         at += line.len();
     }
     println!(
-        "book: {:.1} MB, {} words, {} sentences, {} paragraphs, {} sections; built in {:.2?}",
+        "book: {:.1} MB, {} words, {} sentences, {} paragraphs, {} marks; built in {:.2?}",
         text.len() as f64 / 1e6,
         t.content().unwrap().count(Unit::Word),
         t.content().unwrap().count(Unit::Sentence),
         t.content().unwrap().count(Unit::Paragraph),
-        t.content().unwrap().sections().len(),
+        t.content().unwrap().marks().len(),
         start.elapsed()
     );
     let len = t.content().unwrap().len();
@@ -78,14 +78,10 @@ fn main() {
             "{unit:?}: nth start {seek:.2?}, units before {before:.2?}, 3rd start after {next3:.2?}"
         );
     }
+    chapters.push(len);
     let chapter = time(1_000, |i| {
-        black_box(t.content().unwrap().section_count(chapters[i as usize % chapters.len()], Unit::Word));
+        let n = i as usize % (chapters.len() - 1);
+        black_box(t.content().unwrap().count_in(chapters[n]..chapters[n + 1], Unit::Word).unwrap());
     });
-    let all = time(10, |_| {
-        black_box(t.content().unwrap().section_counts(Unit::Word));
-    });
-    println!(
-        "one chapter's word count {chapter:.2?}; every section's ({} of them) {all:.2?}",
-        t.content().unwrap().sections().len()
-    );
+    println!("one chapter's word count {chapter:.2?}");
 }

@@ -32,6 +32,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
+use crate::items::Element;
 use crate::container::{Container, Reversal};
 use crate::key::Key;
 use crate::lists::ListState;
@@ -137,7 +138,7 @@ impl Tree {
     }
 
     /// Takes in move `lv` of tree `tree`, in its place in the order.
-    fn take<T: Clone>(&mut self, log: Log<'_, T>, tree: Lv, lv: Lv) {
+    fn take<T: Element>(&mut self, log: Log<'_, T>, tree: Lv, lv: Lv) {
         let order = |x: Lv| (log.lamport(x), log.order_key(x));
         let before_floor = self.floor.as_ref().is_some_and(|(l, agent, seq)| order(lv) < (*l, (&**agent, *seq)));
         if before_floor {
@@ -150,7 +151,7 @@ impl Tree {
     }
 
     /// Takes in move `lv` among the moves kept.
-    fn insert<T: Clone>(&mut self, log: Log<'_, T>, lv: Lv) {
+    fn insert<T: Element>(&mut self, log: Log<'_, T>, lv: Lv) {
         let order = |x: Lv| (log.lamport(x), log.order_key(x));
         let at = self.applied.partition_point(|a| order(a.lv) < order(lv));
         for k in (at..self.applied.len()).rev() {
@@ -166,7 +167,7 @@ impl Tree {
 
     /// Makes the tree again from every move of it in the log up to `lv`:
     /// for a move older than the moves kept, which undoing them can't reach.
-    fn rebuild<T: Clone>(&mut self, log: Log<'_, T>, tree: Lv, lv: Lv) {
+    fn rebuild<T: Element>(&mut self, log: Log<'_, T>, tree: Lv, lv: Lv) {
         let mut moves: Vec<Lv> = (0..=lv).filter(|&m| log.tree_move(m).is_some() && log.target(m) == Some(tree)).collect();
         moves.sort_by_cached_key(|&m| (log.lamport(m), log.order_key(m)));
         *self = Tree::keeping(self.keep);
@@ -178,7 +179,7 @@ impl Tree {
     }
 
     /// Drops the moves older than the window.
-    fn prune<T: Clone>(&mut self, log: Log<'_, T>) {
+    fn prune<T: Element>(&mut self, log: Log<'_, T>) {
         while let Some(a) = self.applied.front()
             && log.lamport(a.lv) + self.keep <= self.newest
         {
@@ -190,7 +191,7 @@ impl Tree {
 
     /// Moves a node as move `lv` says, unless that would put it under
     /// itself: what it did.
-    fn apply<T: Clone>(&mut self, log: Log<'_, T>, lv: Lv) -> Was {
+    fn apply<T: Element>(&mut self, log: Log<'_, T>, lv: Lv) -> Was {
         let (node, parent, _) = log.tree_move(lv).expect("a tree's move");
         if let TreeParent::Node(p) = parent
             && self.is_under(p, node)
@@ -209,7 +210,7 @@ impl Tree {
     }
 
     /// Puts a node where move `by` says.
-    fn put<T: Clone>(&mut self, log: Log<'_, T>, by: Lv) {
+    fn put<T: Element>(&mut self, log: Log<'_, T>, by: Lv) {
         let (node, parent, key) = log.tree_move(by).expect("a tree's move");
         let (agent, seq) = log.order_key(node);
         let spot = Spot { key: key.clone(), agent: agent.into(), seq };
@@ -218,7 +219,7 @@ impl Tree {
     }
 
     /// Undoes applied move `a`, the latest still in effect.
-    fn unapply<T: Clone>(&mut self, log: Log<'_, T>, a: Applied) {
+    fn unapply<T: Element>(&mut self, log: Log<'_, T>, a: Applied) {
         if a.was == Was::SKIPPED {
             return;
         }
@@ -319,9 +320,10 @@ impl TreeState {
 
     /// Takes in the log's events since last time: the trees they changed,
     /// in order.
-    pub fn catch_up<T: Clone>(&mut self, log: Log<'_, T>) -> Vec<Lv> {
+    pub fn catch_up<T: Element>(&mut self, log: Log<'_, T>) -> Vec<Lv> {
         let mut touched = BTreeSet::new();
-        for lv in self.seen..log.len() {
+        // A move is a run of its own, and so is a write that makes a tree.
+        for (lv, ..) in log.run_pieces(self.seen..log.len()) {
             if log.tree_move(lv).is_some() {
                 let tree = log.target(lv).expect("a move is in its tree");
                 let keep = self.keep;
@@ -343,14 +345,36 @@ impl TreeState {
 
     /// Where `node` is: its parent, in the trash too. `None` if it isn't a
     /// node.
-    pub fn parent<T: Clone>(&self, log: Log<'_, T>, node: Lv) -> Option<TreeParent> {
+    pub fn parent<T: Element>(&self, log: Log<'_, T>, node: Lv) -> Option<TreeParent> {
         Some(self.tree(log.node_tree(node)?)?.nodes.get(&node)?.parent)
     }
 
     /// Whether `node` is in its tree: not in the trash, nor under a node
     /// that is.
-    pub fn is_live<T: Clone>(&self, log: Log<'_, T>, node: Lv) -> bool {
+    pub fn is_live<T: Element>(&self, log: Log<'_, T>, node: Lv) -> bool {
         log.node_tree(node).and_then(|t| self.tree(t)).is_some_and(|t| t.is_live(node))
+    }
+
+    /// Every tree's nodes, parents first and siblings in order, each with
+    /// its parent: by tree, in order.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn all(&self) -> Vec<(Lv, Vec<(Lv, Option<Lv>)>)> {
+        let mut out: Vec<_> = self
+            .trees
+            .iter()
+            .map(|(&tree, t)| {
+                let mut nodes = Vec::new();
+                let kids = |of| t.kids(of).map(|(_, n)| n).collect::<Vec<_>>();
+                let mut next: Vec<(Lv, Option<Lv>)> = kids(TreeParent::Root).into_iter().rev().map(|n| (n, None)).collect();
+                while let Some((n, parent)) = next.pop() {
+                    nodes.push((n, parent));
+                    next.extend(kids(TreeParent::Node(n)).into_iter().rev().map(|k| (k, Some(n))));
+                }
+                (tree, nodes)
+            })
+            .collect();
+        out.sort_unstable_by_key(|t| t.0);
+        out
     }
 
     /// `parent`'s children in tree `tree`, in order.
@@ -359,14 +383,14 @@ impl TreeState {
     }
 
     /// `node`'s index among its parent's children.
-    pub fn index<T: Clone>(&self, log: Log<'_, T>, node: Lv) -> Option<usize> {
+    pub fn index<T: Element>(&self, log: Log<'_, T>, node: Lv) -> Option<usize> {
         let tree = self.tree(log.node_tree(node)?)?;
         let parent = tree.nodes.get(&node)?.parent;
         tree.kids(parent).position(|(_, n)| n == node)
     }
 
     /// Whether moving `node` under `parent` would put it under itself.
-    pub fn would_cycle<T: Clone>(&self, log: Log<'_, T>, node: Lv, parent: TreeParent) -> bool {
+    pub fn would_cycle<T: Element>(&self, log: Log<'_, T>, node: Lv, parent: TreeParent) -> bool {
         match (parent, log.node_tree(node).and_then(|t| self.tree(t))) {
             (TreeParent::Node(p), Some(tree)) => tree.is_under(p, node),
             _ => false,
@@ -375,7 +399,7 @@ impl TreeState {
 
     /// Makes a node at `index` of `parent`'s children in tree `tree`, at
     /// the log's version: its id is the event. Returns the version after.
-    pub fn create<T: Clone>(&mut self, log: &mut OpLog<T>, tree: Lv, agent: AgentId, parent: TreeParent, index: usize) -> Vec<Lv> {
+    pub fn create<T: Element>(&mut self, log: &mut OpLog<T>, tree: Lv, agent: AgentId, parent: TreeParent, index: usize) -> Vec<Lv> {
         self.catch_up(log.view());
         let key = self.trees.entry(tree).or_default().key_at(parent, index, None);
         let node = log.len();
@@ -389,7 +413,7 @@ impl TreeState {
     /// Moves `node` to `index` of `parent`'s children (counting them
     /// without it), at the log's version. Panics if that would put it
     /// under itself. Returns the version after.
-    pub fn move_node<T: Clone>(&mut self, log: &mut OpLog<T>, node: Lv, agent: AgentId, parent: TreeParent, index: usize) -> Vec<Lv> {
+    pub fn move_node<T: Element>(&mut self, log: &mut OpLog<T>, node: Lv, agent: AgentId, parent: TreeParent, index: usize) -> Vec<Lv> {
         self.catch_up(log.view());
         assert!(!self.would_cycle(log.view(), node, parent), "a node under itself");
         let tree_id = log.view().node_tree(node).expect("a node");
@@ -405,7 +429,7 @@ impl TreeState {
 
     /// Moves `node` to the trash, with what's under it, at the log's
     /// version: an undo puts it back. Returns the version after.
-    pub fn delete<T: Clone>(&mut self, log: &mut OpLog<T>, node: Lv, agent: AgentId) -> Vec<Lv> {
+    pub fn delete<T: Element>(&mut self, log: &mut OpLog<T>, node: Lv, agent: AgentId) -> Vec<Lv> {
         self.catch_up(log.view());
         let tree_id = log.view().node_tree(node).expect("a node");
         let held = self.tree(tree_id).expect("a node's tree").place(node);
@@ -420,7 +444,7 @@ impl TreeState {
     /// Notes where `node` was (`held`) when the step `agent`'s next write
     /// belongs to began, if it can tell: everything since is the step's
     /// own, and `node` hasn't moved in it yet.
-    fn note<T: Clone>(&mut self, log: Log<'_, T>, agent: AgentId, node: Lv, held: Option<(TreeParent, Key)>) {
+    fn note<T: Element>(&mut self, log: Log<'_, T>, agent: AgentId, node: Lv, held: Option<(TreeParent, Key)>) {
         let (step, _) = ListState::step_of(log, agent, false);
         if self.notes.contains_key(&(step, node)) {
             return;
@@ -453,13 +477,13 @@ impl TreeState {
     }
 
     /// Where `node` is now, and the move that put it there.
-    pub(crate) fn now<T: Clone>(&self, log: Log<'_, T>, node: Lv) -> Option<((TreeParent, Key), Lv)> {
+    pub(crate) fn now<T: Element>(&self, log: Log<'_, T>, node: Lv) -> Option<((TreeParent, Key), Lv)> {
         let a = self.tree(log.node_tree(node)?)?.nodes.get(&node)?;
         Some(((a.parent, a.spot.key.clone()), a.by))
     }
 }
 
-impl<T: Clone> OpLog<T> {
+impl<T: Element> OpLog<T> {
     /// Moves `node` (`None`: a new one, this event) under `parent` at
     /// `key` in tree `tree`, in a document at `parents`, as `agent`.
     /// Returns the version after: this event.
@@ -484,16 +508,16 @@ impl<T: Clone> OpLog<T> {
             assert_eq!(self.view().node_tree(n), Some(tree), "{n} isn't a node of tree {tree}");
         }
         let seq = self.next_seq[agent.0 as usize];
-        vec![self.push_run(Some(tree), agent, seq, normalize(parents.to_vec()), RunOp::Tree { node, parent, key })]
+        vec![self.push_run(Some(tree), agent, seq, normalize(parents.to_vec()), RunOp::Tree { node, at: Box::new((parent, key)) })]
     }
 }
 
-impl<'a, T: Clone> Log<'a, T> {
+impl<'a, T: Element> Log<'a, T> {
     /// What move `lv` does, if it's one: its node (itself, if it made
     /// one), where it puts it, and the key there.
     pub(crate) fn tree_move(&self, lv: Lv) -> Option<(Lv, TreeParent, &'a Key)> {
         match self.run_of(lv).op {
-            RunOp::Tree { node, parent, key } => Some((node.unwrap_or(lv), *parent, key)),
+            RunOp::Tree { node, at } => Some((node.unwrap_or(lv), at.0, &at.1)),
             _ => None,
         }
     }
@@ -543,7 +567,7 @@ impl Container for TreeState {
     type Id = Lv;
     type Changed = Lv;
 
-    fn catch_up<T: Clone>(&mut self, log: Log<'_, T>) -> Vec<Lv> {
+    fn catch_up<T: Element>(&mut self, log: Log<'_, T>) -> Vec<Lv> {
         TreeState::catch_up(self, log)
     }
 
@@ -551,7 +575,7 @@ impl Container for TreeState {
         self.seen
     }
 
-    fn container_of<T: Clone>(log: Log<'_, T>, e: Lv) -> Option<Lv> {
+    fn container_of<T: Element>(log: Log<'_, T>, e: Lv) -> Option<Lv> {
         log.moved_in(e)
     }
 
@@ -562,7 +586,7 @@ impl Container for TreeState {
     /// trash. With `kept` (trusted), where it is now and where it was are
     /// read from it, not the history, and the undo's own step notes where each
     /// node it moves was, for its redo. Returns the version after, from `v`.
-    fn reverse<T: Clone>(
+    fn reverse<T: Element>(
         kept: Option<&mut Self>,
         log: &mut OpLog<T>,
         agent: AgentId,
@@ -612,7 +636,7 @@ impl Container for TreeState {
             };
             let Some((at, by)) = then else { continue };
             let mine_at = log.view().tree_move(mine).map(|(_, p, k)| (p, k.clone()));
-            let still = in_step.contains(&by) || (log.view().event(by).agent == agent && Some(&at) == mine_at.as_ref());
+            let still = in_step.contains(&by) || (log.same_person(log.view().event(by).agent, agent) && Some(&at) == mine_at.as_ref());
             if !still {
                 continue;
             }
@@ -627,7 +651,7 @@ impl Container for TreeState {
         v
     }
 
-    fn check<T: Clone>(&self, log: Log<'_, T>, id: Lv) {
+    fn check<T: Element>(&self, log: Log<'_, T>, id: Lv) {
         let history = log.tree_at(id, log.version());
         let empty = Tree::default();
         let kept = self.tree(id).unwrap_or(&empty);

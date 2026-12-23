@@ -21,8 +21,7 @@
 //! A move is a delete and a paste of what it deleted, in one undo step
 //! (#68): the paste's lineage names what each copy carries on, and what's
 //! watched on the old items follows the new ones
-//! ([`Accountant::follow`]). Range moves that keep identity
-//! ([`OpLog::add_move`]) are research, off the path to shipping.
+//! ([`Accountant::follow`]).
 //!
 //! A document's log holds more than its text (#69): a root map beside the
 //! root text, and containers made by writing a new one to a map, each a
@@ -40,10 +39,10 @@
 //!   what the merge does.
 //! - [`Anchors`]: kept beside it too, where watched items are; deleted ones
 //!   wait, and come back with their item.
-//! - [`file`](mod@file): a document's file, one append-only container of its history
-//!   and the state to open it with; and [`OpLog::encode_chunk`] /
-//!   [`OpLog::decode_chunk`], a stretch of history as bytes, for saving and
-//!   for sync.
+//! - [`chunk`](mod@chunk): what a document gives out and takes in, for storage and
+//!   for sync alike: its history, and itself as it stands, as bytes that
+//!   can come in any order. [`open`] reads stored ones, and [`Snapshot`]
+//!   the document alone.
 //! - [`reference`](mod@reference): the slow, obviously-correct version the walk is tested
 //!   against.
 //!
@@ -70,22 +69,17 @@
 mod accountant;
 mod action;
 mod anchors;
-mod comments;
 mod doc;
+pub mod chunk;
 pub mod codec;
 pub mod container;
-// Kept in the books' format until it's cleaned out (#20): always empty.
-#[allow(dead_code)]
-mod blocks;
-#[doc(hidden)]
-pub mod copies;
+mod dump;
 mod encode;
-mod ext;
 mod fast;
 mod follow;
-pub mod file;
 mod graph;
 mod graves;
+mod items;
 mod ids;
 mod key;
 mod list;
@@ -93,45 +87,40 @@ mod lists;
 mod live;
 mod map;
 mod maps;
-mod merge;
+mod marks;
 mod oplog;
 mod order;
 mod pmap;
-mod outline;
-pub mod ranges;
 mod recent;
 pub mod reference;
-#[doc(hidden)]
-pub mod runs;
-// Its moves (portals) retire with #20: it stays the oracle for merges
-// without moves.
-#[allow(dead_code)]
 mod simple;
 mod trees;
-pub mod sync;
+mod sync;
 pub mod text;
 mod undo;
 mod value;
+mod state;
+mod steps;
 mod walk;
 
 pub use accountant::Accountant;
 pub use action::Action;
+pub use state::{Name, Opened, Shown, ShownText, Snapshot, open};
+pub use steps::{StepId, StepKind};
 pub use undo::Kept;
-/// The JSON an [`Action`]'s data is (#84).
-pub use serde_json;
 pub use anchors::Anchors;
-pub use comments::Comment;
-pub use doc::Doc;
-pub use follow::{Follow, Pin, Touch, Touched};
+pub use doc::{Doc, OpenedDoc};
+pub use dump::dump;
+pub use follow::Follow;
 pub use ids::Identities;
+pub use items::{Element, Held, Items};
 pub use list::Place;
 pub use lists::ListState;
 pub use maps::{KeyWrites, MapState};
 pub use trees::{TreeParent, TreeState};
 pub use map::Written;
 pub use graph::Graph;
-pub use oplog::{AgentId, Aside, CommentState, Copied, Event, Log, Lv, Op, OpLog};
-pub use outline::{Ambiguity, Next, Policies, Policy, Resolution, Section, Start};
-pub use ranges::AuthorRange;
+pub use oplog::{AgentId, Copied, Event, Log, Lv, Op, OpLog};
+pub use marks::Mark;
 pub use value::{ContainerKind, Value};
 pub use walk::{Change, Sequence};

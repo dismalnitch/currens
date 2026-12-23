@@ -2,11 +2,10 @@
 //! side, so merges stay cheap and nothing loses track of itself.
 //!
 //! The document is the replica's own: a `Vec`, a rope, anything that can
-//! insert, delete and move items. It never holds CRDT state. The
+//! insert and delete items. It never holds CRDT state. The
 //! accountant keeps the books instead: the version the document is at, who
-//! each item is ([`Identities`]), the watched items ([`Anchors`]), the
-//! outline (which items start sections: see `outline.rs`), and the moved
-//! blocks (see `blocks.rs`). [`merge`](Accountant::merge) brings
+//! each item is ([`Identities`]), the watched items ([`Anchors`]), and the
+//! marks on items (see `marks.rs`). [`merge`](Accountant::merge) brings
 //! them all up to a new version and hands back the [`Change`]s that bring
 //! the document there too. That's the whole contract: changes out, books
 //! kept.
@@ -17,16 +16,14 @@
 //! handing the edit back. Everything from elsewhere is
 //! [`merge`](Accountant::merge)d, and its changes applied.
 
-use crate::codec::{DecodeError, get_usize, put_usize};
+use crate::items::Element;
+use crate::codec::DecodeError;
 
 use crate::anchors::Anchors;
 use crate::oplog::Log;
-use crate::blocks::Blocks;
-use crate::ext::{Ghost, SnapshotExt};
 use crate::ids::Identities;
-use crate::follow::{Pin, Touched};
 use crate::oplog::{Copied, Lv};
-use crate::outline::{Ambiguity, Next, Outline, Policies, Policy, Section};
+use crate::marks::{Mark, Marks};
 use crate::recent::Recent;
 use crate::walk::Change;
 
@@ -35,17 +32,11 @@ pub struct Accountant {
     version: Vec<Lv>,
     ids: Identities,
     anchors: Anchors,
-    outline: Outline,
-    blocks: Blocks,
+    marks: Marks,
     /// The books at the latest versions, for a merge to start from.
     pub(crate) recent: Recent,
-    /// Each local writer's undo and redo stacks (see `undo.rs`): this
-    /// replica's, not saved.
-    pub(crate) history: crate::undo::Histories,
-    /// The ranges the author defined (#32).
-    pub(crate) ranges: crate::ranges::Ranges,
-    /// Comments (#33).
-    pub(crate) comments: crate::comments::Comments,
+    /// Where undo starts here, if not at the beginning (see `undo.rs`).
+    pub(crate) floors: crate::undo::Floors,
     /// Moves' copies (#68), and why each anchor is watched.
     moves: crate::follow::Moves,
     /// Each mark merged along a line (see `graves.rs`): the item it marked,
@@ -83,12 +74,9 @@ impl Accountant {
             version: Vec::new(),
             ids: Identities::with_window(window),
             anchors: Anchors::new(0),
-            outline: Outline::default(),
-            blocks: Blocks::default(),
+            marks: Marks::default(),
             recent: Recent::default(),
-            history: Default::default(),
-            ranges: Default::default(),
-            comments: crate::comments::Comments::new(0),
+            floors: Default::default(),
             moves: Default::default(),
             marked: Default::default(),
             units_backwards: false,
@@ -152,7 +140,7 @@ impl Accountant {
     /// from their pastes' lineage, and from the deletes they undo. For
     /// saying a move happened (`currens::text`'s `Edit::Moved`): the merge
     /// never needs it.
-    pub fn moves_among<T: Clone>(&self, log: Log<'_, T>, events: std::ops::Range<Lv>) -> Vec<Copied> {
+    pub fn moves_among<T: Element>(&self, log: Log<'_, T>, events: std::ops::Range<Lv>) -> Vec<Copied> {
         let mut runs = log.copied(events.clone());
         let mut undone = Vec::new();
         for (first, len, run) in log.run_pieces(events) {
@@ -175,268 +163,38 @@ impl Accountant {
         runs
     }
 
-    /// The sections the document shows, in order: each marked item, where
-    /// it is (or, its heading deleted, was), its level, and how it starts.
-    pub fn sections(&self) -> Vec<Section> {
-        self.outline.sections()
-    }
-
-    /// The section `item` starts: from it to the next section at its level
-    /// or above, or the end. `None` if it starts none now. Moving a section
-    /// is moving this range: [`OpLog::add_move`], then [`merge`](Self::merge).
-    pub fn section_range(&self, item: Lv) -> Option<std::ops::Range<usize>> {
-        self.outline.range(item)
-    }
-
-    /// The moved blocks the document shows, sorted: each active move with
-    /// something visible in it, and the positions it covers. For tests.
-    #[doc(hidden)]
-    pub fn moved_blocks(&self) -> Vec<(Lv, std::ops::Range<usize>, bool, bool)> {
-        self.blocks
-            .sorted()
-            .into_iter()
-            .map(|b| (b.lv, b.span, b.hidden.head, b.hidden.tail))
-            .collect()
-    }
-
-    /// What's been reported since the last time this was called: each
-    /// heading deleted, and each such ambiguity resolved (see
-    /// [`Ambiguity`]). [`merge`](Self::merge) and [`record`](Self::record)
-    /// both report, in the order of the changes that caused them.
-    pub fn take_ambiguities(&mut self) -> Vec<Ambiguity> {
-        self.outline.take_reports()
-    }
-
-    /// The sections whose heading is deleted, and which this replica keeps
-    /// a place for (whatever the policy shows): the open ambiguities.
-    pub fn headless(&self) -> Vec<Lv> {
-        self.outline.headless()
-    }
-
-    /// What the outline makes of a section whose heading is deleted, for
-    /// each case. The replica's own setting: it isn't saved with the books,
-    /// and replicas needn't agree.
-    pub fn policies(&self) -> Policies {
-        self.outline.policies
-    }
-
-    /// Sets what the outline makes of a deleted heading followed by `next`.
-    pub fn set_policy(&mut self, next: Next, policy: Policy) {
-        self.outline.policies.set(next, policy);
-    }
-
-    /// The ranges the author defined that the document shows, by where they
-    /// start (see `ranges.rs`).
-    pub fn ranges(&self) -> Vec<crate::AuthorRange> {
-        self.ranges.all(&|i| self.moved(i))
-    }
-
-    /// Range `id`, if the document shows it.
-    pub fn range(&self, id: Lv) -> Option<crate::AuthorRange> {
-        self.ranges.get(id, &|i| self.moved(i))
-    }
-
-    /// Where `item` is now, if a move carried it: its one copy that shows.
-    fn moved(&self, item: Lv) -> Option<usize> {
-        match self.moves.follow(&self.anchors, item) {
-            crate::Follow::Moved(pos) => Some(pos),
-            _ => None,
-        }
-    }
-
-    /// What's pinned to text (comments and ranges) that moving the text at
-    /// `stretches` (positions now) would touch, and how: for the editor of
-    /// whoever's moving it to ask about before it does (#79, #85).
-    pub fn pins_touching(&self, stretches: &[std::ops::Range<usize>]) -> Vec<Touched> {
-        let mut stretches: Vec<_> = stretches.iter().filter(|s| !s.is_empty()).cloned().collect();
-        stretches.sort_unstable_by_key(|s| s.start);
-        let mut out = Vec::new();
-        for c in self.comments() {
-            if let Some(touch) = crate::follow::touch(&c.span, &stretches) {
-                out.push(Touched { pin: Pin::Comment(c.id), touch });
-            }
-        }
-        for r in self.ranges() {
-            if let Some(touch) = crate::follow::touch(&r.span, &stretches) {
-                out.push(Touched { pin: Pin::Range(r.id), touch });
-            }
-        }
-        out.sort_unstable();
-        out
-    }
-
-    /// [`merge`](Self::merge), and what's pinned to text that the moves it
-    /// brings touched, and how (#85): moves, and undos and redos of them,
-    /// from here or elsewhere. For the editor of whoever the pinned thing
-    /// is to ask about (#79). A paste moves nothing, so touches nothing.
-    pub fn merge_noting_pins<'a, T: Clone>(
-        &mut self,
-        log: Log<'a, T>,
-        to: &[Lv],
-    ) -> (Vec<Change<'a, T>>, Vec<Touched>) {
-        let all = log.union(&self.version, to);
-        let (_, mut new) = log.diff(&self.version, &all);
-        new.sort_unstable();
-        let mut sides = Vec::new();
-        for events in ranges_of(&new) {
-            for r in self.moves_among(log, events) {
-                sides.push(r.copy..r.copy + r.len);
-                sides.push(r.source..r.source + r.len);
-            }
-        }
-        let was = self.ids.shown(&sides);
-        // The pinned things' spans before, to classify against what left.
-        let spans: Vec<(Pin, std::ops::Range<usize>)> = if was.is_empty() {
-            Vec::new()
-        } else {
-            let mut spans: Vec<_> = self.comments().into_iter().map(|c| (Pin::Comment(c.id), c.span)).collect();
-            spans.extend(self.ranges().into_iter().map(|r| (Pin::Range(r.id), r.span)));
-            spans
-        };
-        let changes = self.merge(log, to);
-        if was.is_empty() {
-            return (changes, Vec::new());
-        }
-        // What showed before and doesn't now: the text the moves took away,
-        // at its positions before.
-        let still: Vec<std::ops::Range<Lv>> = self.ids.shown(&sides).into_iter().map(|(r, _)| r).collect();
-        let mut stretches: Vec<std::ops::Range<usize>> = Vec::new();
-        for (piece, pos) in was {
-            for gone in minus(piece.clone(), &still) {
-                let at = pos + (gone.start - piece.start);
-                stretches.push(at..at + gone.len());
-            }
-        }
-        stretches.sort_unstable_by_key(|s| s.start);
-        let mut joined: Vec<std::ops::Range<usize>> = Vec::new();
-        for s in stretches {
-            match joined.last_mut() {
-                Some(j) if s.start <= j.end => j.end = j.end.max(s.end),
-                _ => joined.push(s),
-            }
-        }
-        let mut touched: Vec<Touched> = spans
-            .into_iter()
-            .filter_map(|(pin, span)| crate::follow::touch(&span, &joined).map(|touch| Touched { pin, touch }))
-            .collect();
-        touched.sort_unstable();
-        (changes, touched)
-    }
-
-    /// The items `pin` is pinned to now, its first and last: the ones it
-    /// was added on, or the latest re-pin's (#85).
-    pub fn ends(&self, pin: Pin) -> Option<(Lv, Lv)> {
-        match pin {
-            Pin::Comment(id) => self.comments.ends(id),
-            Pin::Range(id) => self.ranges.ends(id),
-        }
-    }
-
-    /// Pins the ends of the ranges and comments `events` add, so they can
-    /// follow moves (#85).
-    fn pin_ends<T: Clone>(&mut self, log: Log<'_, T>, events: &[Lv]) {
-        for &lv in events {
-            if let crate::Op::Aside(
-                crate::Aside::RangeAdd { start, end, .. }
-                | crate::Aside::CommentAdd { start, end }
-                | crate::Aside::Repin { start, end, .. },
-            ) = log.event(lv).op
-            {
-                for item in [start, end] {
-                    self.moves.pin(&mut self.anchors, &self.ids, item);
-                }
-            }
-        }
+    /// The marks the document shows, in order: each marked item that isn't
+    /// deleted, where it is, and its level.
+    pub fn marks(&self) -> Vec<Mark> {
+        self.marks.shown()
     }
 
     /// Pins `items`, characters a map's value refers to (#6): the ends of
     /// a thing pinned to the text in a list of the app's, a stroke of ink,
     /// say. They're watched for as long as the books are kept, wherever
-    /// they are, following moves, as ranges' and comments' ends are.
+    /// they are, following moves.
     fn pin_items(&mut self, items: &[Lv]) {
         for &item in items {
             self.moves.pin(&mut self.anchors, &self.ids, item);
         }
     }
 
-    /// The ranges covering position `pos`.
-    pub fn ranges_at(&self, pos: usize) -> Vec<crate::AuthorRange> {
-        self.ranges()
-            .into_iter()
-            .filter(|r| r.span.contains(&pos))
-            .collect()
-    }
-
-    /// The ranges overlapping positions `span`.
-    pub fn ranges_overlapping(&self, span: std::ops::Range<usize>) -> Vec<crate::AuthorRange> {
-        self.ranges()
-            .into_iter()
-            .filter(|r| r.span.start < span.end && span.start < r.span.end)
-            .collect()
-    }
-
-    /// The comments the document shows, by where they start (see
-    /// `comments.rs`): open and resolved, not removed.
-    pub fn comments(&self) -> Vec<crate::Comment> {
-        self.comments.all(&|i| self.moved(i))
-    }
-
-    /// Comment `id`, if the document shows it.
-    pub fn comment(&self, id: Lv) -> Option<crate::Comment> {
-        self.comments.get(id, &|i| self.moved(i))
-    }
-
-    /// The comments covering position `pos`.
-    pub fn comments_at(&self, pos: usize) -> Vec<crate::Comment> {
-        self.comments()
-            .into_iter()
-            .filter(|c| c.span.contains(&pos))
-            .collect()
-    }
-
-    /// Comment `id`'s body, at this version.
-    pub fn comment_body<T: Clone>(&self, log: Log<'_, T>, id: Lv) -> String {
-        log.comment_body(id, &self.version)
-    }
-
-    /// The level of the section `item` starts: 0 if none.
+    /// The level of the mark on `item`: 0 if it has none.
     pub fn level(&self, item: Lv) -> u8 {
-        self.outline.level(item)
+        self.marks.level(item)
     }
 
     /// Brings the books up to everything in the current version and `to`,
     /// and returns the changes that bring the document there.
-    pub fn merge<'a, T: Clone>(&mut self, log: Log<'a, T>, to: &[Lv]) -> Vec<Change<'a, T>> {
+    pub fn merge<'a, T: Element>(&mut self, log: Log<'a, T>, to: &[Lv]) -> Vec<Change<'a, T>> {
         let to = log.union(&self.version, to);
-        // Ranges read from a file are rebuilt from the log first.
-        // What the books hold already, for rebuilding what a file left
-        // stale: worked out once, as it costs the whole log.
-        let held = (self.ranges.stale || self.moves.stale || self.comments.stale)
-            .then(|| log.closure(&self.version));
-        let held_asides = || -> Vec<Lv> {
-            let held = held.as_ref().expect("worked out when something's stale");
-            (0..log.len())
-                .filter(|&lv| held[lv] && log.kind(lv) == crate::oplog::Kind::Aside)
-                .collect()
-        };
-        if self.ranges.stale {
-            self.ranges = Default::default();
-            self.ranges.resize(self.ids.len());
-            let all = held_asides();
-            self.ranges.take_in(log, &all, &self.ids);
-        }
+        // Moves' copies aren't in a file: rebuilt from the log first.
         if self.moves.stale {
             self.moves.rebuild(log, &self.version);
-            let all = held_asides();
-            self.pin_ends(log, &all);
-            let held = held.as_ref().expect("worked out when something's stale");
-            let refs = text_refs(log, &(0..log.len()).filter(|&lv| held[lv]).collect::<Vec<_>>());
+            // Each span is in one run, and a write is a run of its own.
+            let firsts: Vec<Lv> = log.closure_spans(&self.version).into_iter().map(|s| s.start).collect();
+            let refs = text_refs(log, &firsts);
             self.pin_items(&refs);
-        }
-        if self.comments.stale {
-            self.comments = crate::comments::Comments::new(self.ids.len());
-            let all = held_asides();
-            self.comments.take_in(log, &all, &self.ids);
         }
         let (_, mut new) = log.diff(&self.version, &to);
         new.sort_unstable();
@@ -448,8 +206,6 @@ impl Accountant {
             &to,
             line.as_deref(),
             &mut self.ids,
-            &mut self.blocks,
-            &self.recent,
         );
         // Along a line, each mark makes one change, in order: noted, with
         // the level its item had just before.
@@ -466,25 +222,19 @@ impl Accountant {
             marks.clear();
         }
         let mut marks = marks.into_iter();
-        new.retain(|&lv| log.kind(lv) == crate::oplog::Kind::Aside);
         for change in &out {
             if let Change::Mark { item, .. } = *change
                 && let Some(mark) = marks.next()
             {
-                self.marked.insert(mark, (item, self.outline.level(item)));
+                self.marked.insert(mark, (item, self.marks.level(item)));
             }
             self.anchors.apply(change);
-            self.outline.apply(change);
-            self.ranges.apply(change);
-            self.comments.apply(change);
+            self.marks.apply(change);
         }
-        self.ranges.take_in(log, &new, &self.ids);
-        self.comments.take_in(log, &new, &self.ids);
         self.moves.take_in(&copied, &mut self.anchors, &self.ids);
-        self.pin_ends(log, &new);
         self.pin_items(&refs);
         self.version = to;
-        self.recent.keep(&self.version, &self.ids.ids, &self.blocks);
+        self.recent.keep(&self.version, &self.ids.ids);
         out
     }
 
@@ -507,81 +257,44 @@ impl Accountant {
     /// books.record(log.view(), &v);
     /// assert_eq!(books.len(), doc.chars().count());
     /// ```
-    pub fn record<T: Clone>(&mut self, log: Log<'_, T>, to: &[Lv]) {
+    pub fn record<T: Element>(&mut self, log: Log<'_, T>, to: &[Lv]) {
         self.merge(log, to);
     }
 
-    /// Appends the books' bytes: the version, the identities, the anchors,
-    /// the outline, the blocks.
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
-        put_usize(out, self.version.len());
-        for &lv in &self.version {
-            put_usize(out, lv);
-        }
-        self.ids.encode(out);
-        self.anchors.encode(out);
-        self.outline.encode(out);
-        self.blocks.encode(out);
+    /// The marked items that are deleted, and their levels, for the
+    /// document's state.
+    pub(crate) fn hidden_marks(&self) -> Vec<(Lv, u8)> {
+        self.marks.hidden()
     }
 
-    /// What the books carry beside their bytes: side data, written as
-    /// JSON after them (see `ext.rs`).
-    pub(crate) fn side(&self) -> SnapshotExt {
-        SnapshotExt {
-            ghosts: self
-                .outline
-                .ghosts()
-                .into_iter()
-                .map(|(item, place)| Ghost { item, place })
-                .collect(),
-        }
-    }
-
-    /// Puts back what [`side`](Self::side) took out, after
-    /// [`decode`](Self::decode).
-    pub(crate) fn apply_side(&mut self, side: &SnapshotExt) -> Result<(), DecodeError> {
-        let ghosts: Vec<(Lv, usize)> = side.ghosts.iter().map(|g| (g.item, g.place)).collect();
-        self.outline.place_ghosts(&ghosts)
-    }
-
-    /// Reads books [`encode`](Self::encode) wrote, for a log of `events`
-    /// events. Side data comes after: [`apply_side`](Self::apply_side).
-    pub(crate) fn decode(input: &mut &[u8], events: usize) -> Result<Self, DecodeError> {
-        let n = get_usize(input)?;
-        let mut version = Vec::with_capacity(n.min(input.len()));
-        for _ in 0..n {
-            let lv = get_usize(input)?;
-            if lv >= events {
-                return Err(DecodeError::Invalid("a version this log doesn't have"));
-            }
-            version.push(lv);
-        }
-        let ids = Identities::decode(input, events)?;
-        let anchors = Anchors::decode(input, events)?;
-        let outline = Outline::decode(input, events)?;
-        let blocks = Blocks::decode(input, events, ids.len())?;
+    /// The books of a document at `version`, as its state says: who its
+    /// items are, its marks, and what the latest deletes removed.
+    pub(crate) fn standing(
+        version: &[Lv],
+        runs: &[std::ops::Range<Lv>],
+        shown: &[(usize, u8)],
+        hidden: &[(Lv, u8)],
+        removed: Vec<(Lv, Lv)>,
+    ) -> Result<Self, DecodeError> {
+        let ids = Identities::standing(runs, removed);
+        let marks = Marks::standing(&ids, shown, hidden)?;
         let mut recent = Recent::default();
-        recent.keep(&version, &ids.ids, &blocks);
+        recent.keep(version, &ids.ids);
         Ok(Accountant {
-            version,
+            version: version.to_vec(),
+            anchors: Anchors::new(ids.len()),
             ids,
-            anchors,
-            outline,
-            blocks,
+            marks,
             recent,
-            history: Default::default(),
-            ranges: crate::ranges::Ranges::stale(),
-            comments: crate::comments::Comments::stale(),
             moves: crate::follow::Moves::stale(),
-            marked: Default::default(),
-            units_backwards: false,
+            ..Accountant::default()
         })
     }
 }
 
 /// The characters that map writes among `events` refer to (#6): what
 /// [`Value::Ref`](crate::Value::Ref) names that the text inserted.
-fn text_refs<T: Clone>(log: Log<'_, T>, events: &[Lv]) -> Vec<Lv> {
+fn text_refs<T: Element>(log: Log<'_, T>, events: &[Lv]) -> Vec<Lv> {
     events
         .iter()
         .filter_map(|&lv| match log.write(lv) {
@@ -594,7 +307,7 @@ fn text_refs<T: Clone>(log: Log<'_, T>, events: &[Lv]) -> Vec<Lv> {
 }
 
 /// The copies pastes and moves made among `events` (sorted), in runs.
-fn copied_among<T: Clone>(log: Log<'_, T>, events: &[Lv]) -> Vec<Copied> {
+fn copied_among<T: Element>(log: Log<'_, T>, events: &[Lv]) -> Vec<Copied> {
     ranges_of(events).into_iter().flat_map(|r| log.copied(r)).collect()
 }
 
@@ -608,78 +321,4 @@ fn ranges_of(events: &[Lv]) -> Vec<std::ops::Range<Lv>> {
         }
     }
     out
-}
-
-/// `piece` without `not` (sorted ranges, apart).
-fn minus(piece: std::ops::Range<Lv>, not: &[std::ops::Range<Lv>]) -> Vec<std::ops::Range<Lv>> {
-    let mut out = Vec::new();
-    let mut at = piece.start;
-    let i = not.partition_point(|n| n.end <= piece.start);
-    for n in not[i..].iter().take_while(|n| n.start < piece.end) {
-        if n.start > at {
-            out.push(at..n.start);
-        }
-        at = at.max(n.end);
-    }
-    if at < piece.end {
-        out.push(at..piece.end);
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::OpLog;
-
-    /// The books, moved blocks and all, read back as saved.
-    #[test]
-    fn the_books_round_trip() {
-        let mut log = OpLog::<char>::new();
-        let a = log.agent("a");
-        let v = log.add_insert(None, a, &[], 0, "abcdef".chars());
-        let v = log.add_move(None, a, &v, 1..3, 5);
-        let mut books = Accountant::new();
-        books.merge(log.view(), &v);
-        books.watch(2);
-        let mut bytes = Vec::new();
-        books.encode(&mut bytes);
-        let back = Accountant::decode(&mut bytes.as_slice(), log.len()).unwrap();
-        assert_eq!(back.version, books.version);
-        assert_eq!(back.len(), books.len());
-        assert_eq!(back.anchors.position(back.ids.item(2)), Some(2));
-    }
-}
-
-#[cfg(test)]
-mod outline_tests {
-    use super::*;
-    use crate::OpLog;
-
-    /// The outline is in the books, and reads back as saved.
-    #[test]
-    fn the_outline_round_trips() {
-        let mut log = OpLog::<char>::new();
-        let a = log.agent("a");
-        let v = log.add_insert(None, a, &[], 0, "abcdef".chars());
-        let v = log.add_mark(None, a, &v, 1, 2);
-        let v = log.add_mark(None, a, &v, 4, 1);
-        let v = log.add_delete(None, a, &v, 4..5);
-        let mut books = Accountant::new();
-        books.merge(log.view(), &v);
-        let mut bytes = Vec::new();
-        books.encode(&mut bytes);
-        let mut back = Accountant::decode(&mut bytes.as_slice(), log.len()).unwrap();
-        // The ghost goes beside the books, as JSON.
-        let side = serde_json::to_string(&books.side()).unwrap();
-        assert_eq!(side, r#"{"ghosts":[{"item":4,"place":4}]}"#);
-        back.apply_side(&serde_json::from_str(&side).unwrap()).unwrap();
-        assert_eq!(back.sections(), books.sections());
-        assert_eq!(back.level(4), 1, "a deleted item keeps its mark");
-        // And its section, headless, at its place (#19).
-        assert_eq!(back.sections().len(), 2);
-        assert_eq!(back.sections()[1].start, crate::Start::Headless);
-        assert_eq!(back.sections()[1].pos, 4);
-        assert_eq!(back.headless(), vec![4]);
-    }
 }

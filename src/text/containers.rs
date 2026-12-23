@@ -111,8 +111,10 @@ pub struct Changes {
     /// The trees that changed, in order: reread them
     /// ([`Doc::children`]).
     pub trees: Vec<TreeId>,
-    /// For an edit made here: its new events, as a message for every other
-    /// replica (as [`Doc::receive`] reads). Any replica that has
+    /// For an edit made here: its new events, for every other replica
+    /// ([`Doc::receive`]): a chunk, or more placed end to end if they're
+    /// too many for one ([`chunk::labels`](crate::chunk::labels) tells them
+    /// apart). Any replica that has
     /// everything else this one has is level with it once it reads this.
     /// `None` if nothing new was made, and after a merge.
     pub send: Option<Vec<u8>>,

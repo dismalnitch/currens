@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use currens::copies;
+use currens::reference;
 use currens::{Accountant, AgentId, Change, Lv, Op, OpLog};
 use proptest::prelude::*;
 
@@ -51,8 +51,13 @@ impl Writer {
         self.merge(log, &v);
     }
 
+    /// Moves `range` to `to`, as the editor does: deletes it, and pastes
+    /// it there.
     fn move_range(&mut self, log: &mut OpLog<char>, range: std::ops::Range<usize>, to: usize) {
-        let v = log.add_move(None, self.me, self.books.version(), range, to);
+        let items: Vec<Lv> = range.clone().map(|p| self.books.identities().item(p)).collect();
+        let at = if to > range.start { to - range.len() } else { to };
+        let v = log.add_delete(None, self.me, self.books.version(), range);
+        let v = log.add_paste(None, self.me, &v, at, &items);
         self.merge(log, &v);
     }
 
@@ -104,7 +109,7 @@ fn a_typed_word_is_one_step() {
     assert_eq!(w.text(), "Hello world");
     assert!(!w.redo(&mut log));
     // And the reference agrees with the replica throughout.
-    assert_eq!(copies::checkout(log.view(), w.books.version()), w.doc);
+    assert_eq!(reference::checkout(log.view(), w.books.version()), w.doc);
 }
 
 #[test]
@@ -124,7 +129,7 @@ fn a_paste_over_a_selection_is_one_step() {
     assert!(w.undo(&mut log));
     assert_eq!(w.text(), "the big dog");
     // The same "big": its own items, back.
-    let ids = copies::identities(log.view(), w.books.version());
+    let ids = reference::identities(log.view(), w.books.version());
     assert_eq!(&ids[4..7], &[4, 5, 6]);
     assert!(w.redo(&mut log));
     assert_eq!(w.text(), "the small dog");
@@ -133,13 +138,13 @@ fn a_paste_over_a_selection_is_one_step() {
 }
 
 #[test]
-fn a_two_event_section_move_is_one_step() {
+fn a_two_event_move_is_one_step() {
     let mut log = OpLog::new();
     let mut w = Writer::new(&mut log, "w");
     log.begin_group(w.me);
     w.type_at(&mut log, 0, "AaaBbbCcc");
     log.end_group(w.me);
-    // Turning a section: two moves, seen as one step.
+    // Turning a stretch round: two moves, seen as one step.
     log.begin_group(w.me);
     w.move_range(&mut log, 3..6, 9);
     w.move_range(&mut log, 0..3, 9);
@@ -149,7 +154,7 @@ fn a_two_event_section_move_is_one_step() {
     assert_eq!(w.text(), "AaaBbbCcc");
     assert!(w.redo(&mut log));
     assert_eq!(w.text(), "CccBbbAaa");
-    assert_eq!(copies::checkout(log.view(), w.books.version()), w.doc);
+    assert_eq!(reference::checkout(log.view(), w.books.version()), w.doc);
 }
 
 #[test]
@@ -159,12 +164,8 @@ fn a_step_that_undoes_itself_inside_reverses_to_nothing() {
     log.begin_group(w.me);
     w.type_at(&mut log, 0, "abcdef");
     log.end_group(w.me);
-    // A move and its undo, a delete and its undelete: one step.
+    // A delete and its undelete: one step.
     log.begin_group(w.me);
-    w.move_range(&mut log, 0..2, 6);
-    let m = log.version()[0];
-    let v = log.add_undo(w.me, w.books.version(), [m]);
-    w.merge(&log, &v);
     w.delete(&mut log, 1..2);
     let d = log.version()[0];
     let v = log.add_undo(w.me, w.books.version(), [d]);
@@ -254,7 +255,7 @@ fn the_timeline_steps_a_group_at_a_time() {
     let timeline = log.timeline();
     let texts: Vec<String> = timeline
         .iter()
-        .map(|v| copies::checkout(log.view(), v).into_iter().collect())
+        .map(|v| reference::checkout(log.view(), v).into_iter().collect())
         .collect();
     // Steps in the order of their last events: B's "xy" (typed before
     // A's "de") comes first, though B ended it later. B typed it without
@@ -279,9 +280,9 @@ fn step_ends_round_trip_in_chunks() {
     // ...and closed by the next chunk.
     let mut second = Vec::new();
     log.view().encode_chunk(4..log.len(), &mut second);
-    // Readable as they're written: each agent's step ends, by name.
-    assert!(first.ends_with(br#"{"steps":{"w":[1]}}"#));
-    assert!(second.ends_with(br#"{"steps":{"w":[3]}}"#));
+    // No labels, one agent: the first, one end, at seq 1; then at seq 3.
+    assert!(first.ends_with(&[0, 1, 0, 1, 1 << 1]));
+    assert!(second.ends_with(&[0, 1, 0, 1, 3 << 1]));
     let mut back = OpLog::<char>::new();
     assert_eq!(back.decode_chunk(&first), Ok(4));
     let b = back.agent("w");
@@ -295,23 +296,7 @@ fn step_ends_round_trip_in_chunks() {
     plain.add_insert(None, p, &[], 0, "x".chars());
     let mut bytes = Vec::new();
     plain.view().encode_chunk(0..1, &mut bytes);
-    assert_eq!(bytes, [0, 1, 1, b'p', 1, 0, 0, 0, 0, 0, 1, 1, b'x']);
-    // Step ends go beside the runs as JSON: a format byte (1), then the
-    // JSON's length and text. One past the agent's events is refused.
-    let with = |json: &str| {
-        let mut out = bytes.clone();
-        out.push(1);
-        out.push(json.len() as u8);
-        out.extend(json.bytes());
-        out
-    };
-    assert!(OpLog::<char>::new().decode_chunk(&with(r#"{"steps":{"p":[5]}}"#)).is_err());
-    assert!(OpLog::<char>::new().decode_chunk(&with(r#"{"steps":{"q":[0]}}"#)).is_err());
-    let good = with(r#"{"steps":{"p":[0]}}"#);
-    let mut back = OpLog::<char>::new();
-    assert_eq!(back.decode_chunk(&good), Ok(1));
-    let p = back.agent("p");
-    assert_eq!(back.steps(p), vec![0..1]);
+    assert_eq!(bytes, [0, 1, 1, b'p', 0, 1, 0, 0, 0, 0, 0, 1, 1, b'x']);
 }
 
 // ---- Many writers ----
@@ -372,7 +357,7 @@ fn describe(log: &OpLog<char>) -> String {
 
 /// The items live at `v`.
 fn live(log: &OpLog<char>, v: &[Lv]) -> BTreeSet<Lv> {
-    copies::identities(log.view(), v).into_iter().collect()
+    reference::identities(log.view(), v).into_iter().collect()
 }
 
 proptest! {
@@ -440,12 +425,12 @@ proptest! {
                         prop_assert_eq!(e.agent, me);
                         match e.op {
                             Op::Delete { pos } => {
-                                touched.insert(copies::identities(log.view(), &e.parents)[pos]);
+                                touched.insert(reference::identities(log.view(), &e.parents)[pos]);
                             }
                             Op::Undelete { target } => {
                                 let d = log.view().event(target);
                                 let Op::Delete { pos } = d.op else { unreachable!() };
-                                touched.insert(copies::identities(log.view(), &d.parents)[pos]);
+                                touched.insert(reference::identities(log.view(), &d.parents)[pos]);
                             }
                             _ => {}
                         }
@@ -462,7 +447,7 @@ proptest! {
             }
             for w in &ws {
                 let v = w.books.version();
-                prop_assert_eq!(&w.doc, &copies::checkout(log.view(), v), "{} at {:?}\n{}", log.agent_name(w.me), v, describe(&log));
+                prop_assert_eq!(&w.doc, &reference::checkout(log.view(), v), "{} at {:?}\n{}", log.agent_name(w.me), v, describe(&log));
             }
         }
         let all = log.version().to_vec();
@@ -486,9 +471,8 @@ proptest! {
     }
 }
 
-/// A log opened from a file keeps its steps but not the stacks: after
-/// `start_undo`, none of the steps so far is undone, since which were undos
-/// isn't known (undoing an undo's step would bring back what it undid).
+/// Books made afresh from a log, as when a file is opened, undo and redo
+/// from where it was left; after `start_undo`, only what's done since.
 #[test]
 fn start_undo_leaves_the_steps_before_it() {
     let mut log = OpLog::new();
@@ -502,8 +486,13 @@ fn start_undo_leaves_the_steps_before_it() {
     let mut again = Writer::new(&mut log, "w");
     let v = log.version().to_vec();
     again.merge(&log, &v);
-    again.books.start_undo(log.view(), again.me);
     assert!(!again.undo(&mut log), "the undo's step isn't undone");
+    assert!(again.redo(&mut log));
+    assert_eq!(again.text(), "gone");
+    assert!(again.undo(&mut log));
+    again.books.start_undo(log.view(), again.me);
+    assert!(!again.redo(&mut log));
+    assert!(!again.undo(&mut log));
     assert_eq!(again.text(), "");
     // Steps from here on are.
     log.begin_group(again.me);
@@ -560,5 +549,26 @@ fn steps_bigger_than_the_books_remember_undo_and_redo() {
             c.apply(&mut doc);
         }
         assert_eq!(doc.iter().collect::<String>(), "four one five");
+    }
+}
+
+/// What a step typed and took out again stays out when it's undone: only
+/// what was there before comes back. And redone, it's still out.
+#[test]
+fn a_letter_typed_and_backspaced_in_a_step_doesnt_come_back() {
+    let mut log = OpLog::new();
+    let mut w = Writer::new(&mut log, "w");
+    w.type_at(&mut log, 0, "start");
+    log.begin_group(w.me);
+    w.type_at(&mut log, 5, " teh");
+    w.delete(&mut log, 7..9);
+    w.type_at(&mut log, 7, "he");
+    w.delete(&mut log, 0..1);
+    log.end_group(w.me);
+    for _ in 0..3 {
+        assert_eq!(w.text(), "tart the");
+        assert!(w.undo(&mut log));
+        assert_eq!(w.text(), "start");
+        assert!(w.redo(&mut log));
     }
 }

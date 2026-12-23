@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::ops::Range;
 
 use crate::action::Action;
+use crate::steps::{StepId, Steps};
+use crate::items::push;
 use crate::oplog::{AgentId, Lv, normalize};
 
 /// One agent's consecutive events, each right after the last: the first
@@ -21,7 +23,7 @@ pub(crate) struct Entry {
     pub(crate) seq: u64,
     pub(crate) start: Lv,
     pub(crate) len: usize,
-    pub(crate) parents: Vec<Lv>,
+    pub(crate) parents: Parents,
     /// The first event's Lamport time; each after it is one more.
     pub(crate) lamport: u64,
     /// The container the run edits (#69): the event that made it. `None`
@@ -29,6 +31,32 @@ pub(crate) struct Entry {
     pub(crate) target: Option<Lv>,
     /// Where the run's op is kept (#115).
     pub(crate) slot: Slot,
+}
+
+/// A run's parents, sorted. Nearly every run has one, kept in place.
+#[derive(Clone, Debug)]
+pub(crate) enum Parents {
+    One(Lv),
+    Any(Box<[Lv]>),
+}
+
+impl From<Vec<Lv>> for Parents {
+    fn from(parents: Vec<Lv>) -> Self {
+        match parents[..] {
+            [p] => Parents::One(p),
+            _ => Parents::Any(parents.into()),
+        }
+    }
+}
+
+impl std::ops::Deref for Parents {
+    type Target = [Lv];
+    fn deref(&self) -> &[Lv] {
+        match self {
+            Parents::One(p) => std::slice::from_ref(p),
+            Parents::Any(ps) => ps,
+        }
+    }
 }
 
 /// Where a run's op is kept (#115): in the root's store, beside the root
@@ -64,7 +92,8 @@ pub struct Graph {
     /// In local-version order, covering every event.
     pub(crate) entries: Vec<Entry>,
     /// Per agent, by the seq each stretch starts at: where in this graph
-    /// the agent's events are, as `(first local version, how many)`.
+    /// the agent's events are, as `(first local version, how many)`. As
+    /// long as they can be: one can hold many entries.
     pub(crate) spans: Vec<BTreeMap<u64, (Lv, usize)>>,
     /// The events nothing else came after: the version of everything.
     pub(crate) frontier: Vec<Lv>,
@@ -76,6 +105,9 @@ pub struct Graph {
     /// what the app says each was, set when the step is made, never
     /// changed.
     pub(crate) step_names: Vec<BTreeMap<u64, Action>>,
+    /// What the ends say beyond where they are, and the order each
+    /// person's steps are undone in: see `steps.rs`.
+    pub(crate) steps: Steps,
     /// Per agent, the action its open step takes when it ends: this
     /// replica's, never sent until then.
     pub(crate) naming: Vec<Option<Action>>,
@@ -120,19 +152,18 @@ impl Graph {
         self.frontier.retain(|f| !parents.contains(f));
         self.frontier.push(lv + len - 1);
         self.frontier.sort_unstable();
+        let spans = &mut self.spans[agent.index()];
+        match spans.range_mut(..seq).next_back() {
+            Some((&from, (first, n))) if from + *n as u64 == seq && *first + *n == lv => *n += len,
+            _ => drop(spans.insert(seq, (lv, len))),
+        }
         if extend {
             debug_assert!(self.continues(agent, seq, &parents));
-            let e = self.entries.last_mut().expect("checked by continues");
-            e.len += len;
-            let span = self.spans[agent.index()]
-                .get_mut(&e.seq)
-                .expect("an entry's agent has a span for it");
-            span.1 += len;
+            self.entries.last_mut().expect("checked by continues").len += len;
         } else {
             let lamport = self.lamport_after(&parents);
             // Its container and slot are its op's, which the log sets.
-            self.entries.push(Entry { agent, seq, start: lv, len, parents, lamport, target: None, slot: Slot::Root(0) });
-            self.spans[agent.index()].insert(seq, (lv, len));
+            push(&mut self.entries, Entry { agent, seq, start: lv, len, parents: parents.into(), lamport, target: None, slot: Slot::Root(0) });
         }
         lv
     }
@@ -152,6 +183,7 @@ impl Graph {
         self.naming.push(None);
         self.users.push(None);
         self.depth.push(0);
+        self.steps.add_agent();
         id
     }
 
@@ -189,20 +221,19 @@ impl Graph {
     }
 
     /// Every writer's whole steps (#84), in this log's order of their last
-    /// events: who made each, its seqs, and its action if it has one. What
+    /// events: each step, and its action if it has one. What
     /// a history view lists ("Zach: Add highlight").
-    pub fn step_history(&self) -> Vec<(AgentId, Range<u64>, Option<&Action>)> {
-        let mut out: Vec<(Lv, AgentId, Range<u64>, Option<&Action>)> = Vec::new();
+    pub fn step_history(&self) -> Vec<(StepId, Option<&Action>)> {
+        let mut out: Vec<(Lv, StepId, Option<&Action>)> = Vec::new();
         for a in 0..self.agents.len() {
             let agent = AgentId(a as u32);
-            for seqs in self.steps(agent) {
-                let last = self.find(agent, seqs.end - 1).expect("a step ends at an event");
-                let action = self.step_name(agent, seqs.end - 1);
-                out.push((last, agent, seqs, action));
+            for &end in &self.step_ends[a] {
+                let last = self.find(agent, end).expect("a step ends at an event");
+                out.push((last, StepId { agent, end }, self.step_name(agent, end)));
             }
         }
         out.sort_by_key(|&(last, ..)| last);
-        out.into_iter().map(|(_, a, s, n)| (a, s, n)).collect()
+        out.into_iter().map(|(_, s, n)| (s, n)).collect()
     }
 
     /// The action of `agent`'s step that ends at seq `end`, if it has one.
@@ -214,8 +245,12 @@ impl Graph {
     /// whether this is what's held now. The first one held stays, here
     /// and wherever this log's events go.
     pub fn set_user(&mut self, agent: AgentId, user: &str) -> bool {
-        let held = self.users[agent.index()].get_or_insert_with(|| user.to_string());
-        held == user
+        if let Some(held) = &self.users[agent.index()] {
+            return held == user;
+        }
+        self.users[agent.index()] = Some(user.to_string());
+        self.steps.join(agent, user);
+        true
     }
 
     /// The user `agent` writes for, if known (#84).
@@ -226,21 +261,6 @@ impl Graph {
     /// Whether `agent` is inside a group here.
     pub fn in_group(&self, agent: AgentId) -> bool {
         self.depth[agent.index()] > 0
-    }
-
-    /// Ends `agent`'s open step at its latest event, if it has one.
-    pub(crate) fn end_step(&mut self, agent: AgentId) {
-        let a = agent.index();
-        let Some(last) = self.next_seq[a].checked_sub(1) else {
-            return;
-        };
-        let name = self.naming[a].take();
-        if self.step_ends[a].last().is_none_or(|&e| e < last) {
-            self.step_ends[a].insert(last);
-            if let Some(name) = name {
-                self.step_names[a].insert(last, name);
-            }
-        }
     }
 
     /// `agent`'s whole steps, in order, as ranges of its seqs.
@@ -258,6 +278,25 @@ impl Graph {
     pub fn events_of(&self, agent: AgentId, seqs: Range<u64>) -> Vec<Lv> {
         seqs.map(|s| self.find(agent, s).expect("an event this log has"))
             .collect()
+    }
+
+    /// `agent`'s events `seqs` as ranges of this graph's numbers, in order:
+    /// `None` if it hasn't all of them.
+    pub(crate) fn spans_of_seqs(&self, agent: AgentId, seqs: Range<u64>) -> Option<Vec<Range<Lv>>> {
+        if seqs.end > self.next_seq[agent.index()] {
+            return None;
+        }
+        let spans = &self.spans[agent.index()];
+        let mut out = Vec::new();
+        let mut at = seqs.start;
+        while at < seqs.end {
+            let (&seq, &(lv, len)) = spans.range(..=at).next_back()?;
+            let from = (at - seq) as usize;
+            let n = (len - from).min((seqs.end - at) as usize);
+            out.push(lv + from..lv + from + n);
+            at += n as u64;
+        }
+        Some(out)
     }
 
     /// The history a step at a time (#14): the versions after each step,
@@ -312,6 +351,16 @@ impl Graph {
             }
         }
         out
+    }
+
+    /// How many of writer `name`'s events are here.
+    pub(crate) fn known(&self, name: &str) -> u64 {
+        self.agent_by_name(name).map_or(0, |a| self.next_seq[a.index()])
+    }
+
+    /// The agents with events here.
+    pub(crate) fn agents_with_events(&self) -> impl Iterator<Item = AgentId> + '_ {
+        (0..self.agents.len()).filter(|&a| self.next_seq[a] > 0).map(|a| AgentId(a as u32))
     }
 
     /// The agent with this name, if this log has one.
@@ -379,7 +428,7 @@ impl Graph {
                 continue;
             }
             if upto[r] == 0 {
-                stack.extend(&run.parents);
+                stack.extend(run.parents.iter());
             }
             upto[r] = want;
         }
@@ -508,7 +557,7 @@ impl Graph {
             while !seen[x] {
                 seen[x] = true;
                 if x == run.start {
-                    stack.extend(&run.parents);
+                    stack.extend(run.parents.iter());
                     break;
                 }
                 x -= 1;
@@ -565,7 +614,7 @@ impl Graph {
                 all.partition_point(|&e| e <= x),
             );
             dropped[i..j].fill(true);
-            next.extend(&run.parents);
+            next.extend(run.parents.iter());
         }
         all.into_iter()
             .zip(dropped)

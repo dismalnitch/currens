@@ -22,10 +22,12 @@
 //! how a document's whole history stays small. Single events are rebuilt
 //! when asked for; nothing about their numbering changes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ops::Range;
 
+use crate::items::{Element, Held, Items, push};
 use crate::graph::{Entry, Graph, Slot};
+use crate::steps::{StepId, StepKind, StepNote};
 use crate::value::{ContainerKind, Value};
 
 /// What an event does, without its details.
@@ -34,11 +36,7 @@ pub(crate) enum Kind {
     Insert,
     Delete,
     Undelete,
-    Move,
     Mark,
-    Undo,
-    /// Beside the text, not in it: see [`Aside`].
-    Aside,
     /// A map's write (#70): a key set, or removed.
     Set,
     Remove,
@@ -46,8 +44,10 @@ pub(crate) enum Kind {
     Values,
     /// A tree's move (#115).
     Tree,
+    /// An event that changes nothing: see [`RunOp::Nothing`].
+    Nothing,
     /// Not the root text's (#69): an event in another container, or in the
-    /// root map. The root text's walk passes over it, as over an aside.
+    /// root map. The root text's walk passes over it.
     Elsewhere,
 }
 
@@ -77,58 +77,14 @@ pub enum Op<T> {
     /// undelete of a delete exists, that delete is undone for good; a redo
     /// is a new delete.
     Undelete { target: Lv },
-    /// Moves the `len` items at `pos` to `to` (a position in the document
-    /// as it is, outside them or at either end), keeping their identities:
-    /// the same items, somewhere else. See `reference.rs` for what a move
-    /// does when others edit or move at the same time.
-    Move { pos: usize, len: usize, to: usize },
-    /// Marks the item at `pos` as starting a section at `level`; level 0
-    /// unmarks it. The mark is the item's, wherever it goes; the latest
+    /// Marks the item at `pos` with `level`, whatever that means to the
+    /// app; level 0 unmarks it. The mark is the item's, wherever it goes; the latest
     /// mark of an item wins (see `reference.rs`).
     Mark { pos: usize, level: u8 },
-    /// Undoes `target`, an earlier event this one includes: a move, or an
-    /// undo of one (#30). A move is cancelled while an undo of it is in
-    /// force: its originals come back where they were, its copies go. An
-    /// undo is in force unless an undo of it is: so a redo is an undo of
-    /// the undo, and brings back the same copies. (Deletes are undone by
-    /// [`Op::Undelete`]; in a chunk, both are kind 2.)
-    Undo { target: Lv },
-    /// Something beside the text, not in it: the walk passes over it, and
-    /// the [`Accountant`](crate::Accountant) keeps it.
-    Aside(Aside),
     /// Not this text's (#69): an edit of another container, or a write to
     /// the root map. The walk passes over it. See
     /// [`OpLog::container_log`] for a container's own events.
     Elsewhere,
-}
-
-/// What sits beside the text, in the one log, so it shares the text's
-/// order and its undo history: ranges the author defines (#32), and
-/// comments (#33).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Aside {
-    /// Adds a comment on items `start` to `end` (both included; insert
-    /// events this one includes). The comment is this event. Its body is a
-    /// small text of its own: see [`OpLog::comment_body`].
-    CommentAdd { start: Lv, end: Lv },
-    /// Sets comment `comment`'s state. The latest set wins, as a range's.
-    CommentSet { comment: Lv, state: CommentState },
-    /// Puts `item` in comment `comment`'s body at `pos`, in the body as
-    /// this event's version has it.
-    BodyInsert { comment: Lv, pos: usize, item: char },
-    /// Removes the item at `pos` from comment `comment`'s body.
-    BodyDelete { comment: Lv, pos: usize },
-    /// Adds a range from item `start` to item `end` (both included; insert
-    /// events this one includes), tagged `tag`. The range is this event.
-    RangeAdd { start: Lv, end: Lv, tag: String },
-    /// Sets range `range`'s tag (`None`: removed). The latest set of a
-    /// range wins, in Lamport time, then the order concurrent inserts use.
-    RangeSet { range: Lv, tag: Option<String> },
-    /// Pins comment or range `link` (the event that added it) to items
-    /// `start` to `end` instead (both included; insert events this one
-    /// includes): an editor's answer to where it goes after a move (#79,
-    /// #85). The latest re-pin of a link wins, as a range's sets do.
-    Repin { link: Lv, start: Lv, end: Lv },
 }
 
 /// A run of pasted inserts (#36), as a move makes them too (#68): inserts
@@ -161,69 +117,9 @@ impl Copied {
     }
 }
 
-/// Where a comment stands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CommentState {
-    Open,
-    Resolved,
-    /// Taken back: an undo of its adding, say. It shows nowhere.
-    Removed,
-}
-
-impl Aside {
-    /// The comment this event is about, if it's one's.
-    pub(crate) fn comment(&self) -> Option<Lv> {
-        match *self {
-            Aside::CommentSet { comment, .. }
-            | Aside::BodyInsert { comment, .. }
-            | Aside::BodyDelete { comment, .. } => Some(comment),
-            _ => None,
-        }
-    }
-
-    /// The same, with every event it names renamed by `f`: for another
-    /// log's numbering.
-    pub(crate) fn map(self, f: impl Fn(Lv) -> Lv) -> Aside {
-        match self {
-            Aside::CommentAdd { start, end } => Aside::CommentAdd {
-                start: f(start),
-                end: f(end),
-            },
-            Aside::CommentSet { comment, state } => Aside::CommentSet {
-                comment: f(comment),
-                state,
-            },
-            Aside::BodyInsert { comment, pos, item } => Aside::BodyInsert {
-                comment: f(comment),
-                pos,
-                item,
-            },
-            Aside::BodyDelete { comment, pos } => Aside::BodyDelete {
-                comment: f(comment),
-                pos,
-            },
-            Aside::RangeAdd { start, end, tag } => Aside::RangeAdd {
-                start: f(start),
-                end: f(end),
-                tag,
-            },
-            Aside::RangeSet { range, tag } => Aside::RangeSet {
-                range: f(range),
-                tag,
-            },
-            Aside::Repin { link, start, end } => Aside::Repin {
-                link: f(link),
-                start: f(start),
-                end: f(end),
-            },
-        }
-    }
-}
-
 /// One event, as a log hands it out.
 #[derive(Clone, Debug)]
-pub struct Event<T> {
+pub struct Event<T: Element> {
     pub agent: AgentId,
     /// This agent's count of events before this one.
     pub seq: u64,
@@ -234,26 +130,26 @@ pub struct Event<T> {
 
 /// One run of events (#115): its entry in the graph, the container it
 /// edits, and what its events do.
-pub(crate) struct Run<'a, T> {
+pub(crate) struct Run<'a> {
     pub(crate) entry: &'a Entry,
     /// The container the run edits (#69): the event that made it. `None`
     /// is the root that suits the op: the root text, or the root map.
     pub(crate) target: Option<Lv>,
-    pub(crate) op: &'a RunOp<T>,
+    pub(crate) op: &'a RunOp<usize>,
     /// A list's run, read from the root (#115): its op, from the list's
     /// own store. `op` is then [`RunOp::List`].
-    pub(crate) list: Option<&'a RunOp<Value>>,
+    pub(crate) list: Option<&'a RunOp<usize>>,
 }
 
-impl<T> Clone for Run<'_, T> {
+impl Clone for Run<'_> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<T> Copy for Run<'_, T> {}
+impl Copy for Run<'_> {}
 
-impl<T> std::ops::Deref for Run<'_, T> {
+impl std::ops::Deref for Run<'_> {
     type Target = Entry;
     fn deref(&self) -> &Entry {
         self.entry
@@ -261,29 +157,30 @@ impl<T> std::ops::Deref for Run<'_, T> {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum RunOp<T> {
-    /// Item `k` goes in at `pos + k`: typing forward.
-    Insert { pos: usize, items: Vec<T> },
-    /// `len` items each removed at `pos`: deleting forward.
-    Delete { pos: usize, len: usize },
+pub(crate) enum RunOp<I> {
+    /// Item `k` goes in at `pos + k`: typing forward. `items` are the
+    /// items of a run on its way into a log, and for one a log holds,
+    /// where among its store's items the run's start (#122).
+    Insert { pos: usize, items: I },
+    /// `len` items removed, the first at `pos`: each next at `pos` too,
+    /// deleting forward, or if `back`, one before the last: backspacing.
+    /// One alone isn't `back`.
+    Delete { pos: usize, len: usize, back: bool },
     /// Deletes `target..target + len` undone, in order: undoing a run of
     /// deletes.
     Undelete { target: Lv, len: usize },
-    /// One move: moves don't run together.
-    Move { pos: usize, len: usize, to: usize },
-    /// One mark: marks don't run together either.
+    /// One mark: marks don't run together.
     Mark { pos: usize, level: u8 },
-    /// One undo of a move, or of an undo of one.
-    Undo { target: Lv },
-    /// One event beside the text.
-    Aside(Aside),
     /// One write to a map (#70): `key` set to `value`.
-    Set { key: String, value: Value },
+    Set { key: Box<str>, value: Box<Value> },
     /// One write to a map: `key` removed.
-    Remove { key: String },
+    Remove { key: Box<str> },
     /// One move in a tree (#115): `node` (`None`: a new one, this event)
-    /// put under `parent` at `key`.
-    Tree { node: Option<Lv>, parent: crate::trees::TreeParent, key: crate::key::Key },
+    /// put under the parent, at the key, in `at`.
+    Tree { node: Option<Lv>, at: Box<(crate::trees::TreeParent, crate::key::Key)> },
+    /// An event that changes nothing: the step of an undo that found
+    /// nothing left to change, so that it's in the history all the same.
+    Nothing,
     /// A list's run (#82, #115), as the root keeps it: its op, typed by
     /// the list's values, is in the list's own store.
     List,
@@ -292,71 +189,113 @@ pub(crate) enum RunOp<T> {
     Foreign,
 }
 
-impl<T> RunOp<T> {
+impl<T> RunOp<Vec<T>> {
     /// How many events it is.
     pub(crate) fn len(&self) -> usize {
         match self {
             RunOp::Insert { items, .. } => items.len(),
             RunOp::Delete { len, .. } | RunOp::Undelete { len, .. } => *len,
-            RunOp::Move { .. }
-            | RunOp::Mark { .. }
-            | RunOp::Undo { .. }
-            | RunOp::Aside(_)
+            RunOp::Mark { .. }
             | RunOp::Set { .. }
             | RunOp::Remove { .. }
-            | RunOp::Tree { .. } => 1,
+            | RunOp::Tree { .. }
+            | RunOp::Nothing => 1,
             RunOp::List | RunOp::Foreign => unreachable!("a placeholder's length is its entry's"),
         }
     }
 
     /// A run with no items, as a container of another item type keeps it.
-    pub(crate) fn retype<U>(self) -> RunOp<U> {
+    pub(crate) fn retype<U>(self) -> RunOp<Vec<U>> {
         match self {
-            RunOp::Delete { pos, len } => RunOp::Delete { pos, len },
+            RunOp::Delete { pos, len, back } => RunOp::Delete { pos, len, back },
             RunOp::Undelete { target, len } => RunOp::Undelete { target, len },
-            RunOp::Undo { target } => RunOp::Undo { target },
-            _ => unreachable!("only deletes, undeletes and undos change item type"),
+            _ => unreachable!("only deletes and undeletes change item type"),
         }
     }
 }
 
-/// Whether run `op`, a decoded run's or a list's, carries on run `last`:
-/// typing forward, or deleting forward.
-fn run_joins<T>(last: &RunOp<T>, op: &RunOp<T>) -> bool {
+/// Whether run `op`, a decoded run's or a list's, carries on run `last`,
+/// of `n` events: typing forward, deleting forward, or backspacing.
+fn run_joins<T>(last: &RunOp<usize>, n: usize, op: &RunOp<Vec<T>>) -> bool {
     matches!((last, op), (RunOp::Insert { .. }, RunOp::Insert { .. }) | (RunOp::Delete { .. }, RunOp::Delete { .. }))
-        && joins(last, op)
+        && joins(last, n, op)
 }
 
-/// Whether `op` carries on run `last`, one item on: typing forward,
-/// deleting forward, or undoing a run of deletes forward.
-fn joins<T>(last: &RunOp<T>, op: &RunOp<T>) -> bool {
+/// Whether `op` carries on run `last`, of `n` events, one item on: typing
+/// forward, deleting forward, backspacing, or undoing a run of deletes
+/// forward.
+fn joins<T>(last: &RunOp<usize>, n: usize, op: &RunOp<Vec<T>>) -> bool {
     match (last, op) {
-        (RunOp::Insert { pos: p, items }, RunOp::Insert { pos, .. }) => *pos == p + items.len(),
-        (RunOp::Delete { pos: p, .. }, RunOp::Delete { pos, .. }) => pos == p,
+        (RunOp::Insert { pos: p, .. }, RunOp::Insert { pos, .. }) => *pos == p + n,
+        (&RunOp::Delete { pos: p, len, back }, &RunOp::Delete { pos, len: more, back: b }) => {
+            let forward = !(back || b) && pos == p;
+            forward || ((back || len == 1) && (b || more == 1) && pos + len == p)
+        }
         (RunOp::Undelete { target: t, len }, RunOp::Undelete { target, .. }) => *target == t + len,
         _ => false,
-    }
-}
-
-/// Carries on run `last` with `op`, which [`joins`] it.
-fn extend<T>(last: &mut RunOp<T>, op: RunOp<T>) {
-    match (last, op) {
-        (RunOp::Insert { items, .. }, RunOp::Insert { items: more, .. }) => items.extend(more),
-        (RunOp::Delete { len: l, .. }, RunOp::Delete { len, .. })
-        | (RunOp::Undelete { len: l, .. }, RunOp::Undelete { len, .. }) => *l += len,
-        _ => unreachable!("they join"),
     }
 }
 
 /// A container's store of runs (#115): each run's op, with the index of
 /// the graph's entry it is, in order. The entry's [`Slot`] says which
 /// store, and where in it.
-pub(crate) type Store<T> = Vec<(usize, RunOp<T>)>;
+#[derive(Clone, Debug)]
+pub(crate) struct Store<T: Element> {
+    pub(crate) runs: Vec<(usize, RunOp<usize>)>,
+    /// What the runs' inserts put in, end to end.
+    pub(crate) held: T::Held,
+}
+
+impl<T: Element> Default for Store<T> {
+    fn default() -> Self {
+        Store { runs: Vec::new(), held: T::Held::default() }
+    }
+}
+
+/// The runs of a list that has none.
+static NO_RUNS: Store<Value> = Store { runs: Vec::new(), held: Vec::new() };
+
+impl<T: Element> Store<T> {
+    /// Carries on the last run with `op`, which [`joins`] it. Only the
+    /// last run is ever carried on, so its items are always side by side.
+    fn extend(&mut self, op: RunOp<Vec<T>>) {
+        let last = &mut self.runs.last_mut().expect("a run to carry on").1;
+        match (last, op) {
+            (RunOp::Insert { .. }, RunOp::Insert { items, .. }) => items.into_iter().for_each(|i| self.held.put(i)),
+            (RunOp::Delete { pos: p, len: l, back }, RunOp::Delete { pos, len, .. }) => {
+                *back = pos != *p;
+                *l += len;
+            }
+            (RunOp::Undelete { len: l, .. }, RunOp::Undelete { len, .. }) => *l += len,
+            _ => unreachable!("they join"),
+        }
+    }
+
+    /// Adds `op`, the graph's entry `entry`.
+    fn push(&mut self, entry: usize, op: RunOp<Vec<T>>) {
+        let op = match op {
+            RunOp::Insert { pos, items } => {
+                let at = self.held.count();
+                items.into_iter().for_each(|i| self.held.put(i));
+                RunOp::Insert { pos, items: at }
+            }
+            RunOp::Delete { pos, len, back } => RunOp::Delete { pos, len, back },
+            RunOp::Undelete { target, len } => RunOp::Undelete { target, len },
+            RunOp::Mark { pos, level } => RunOp::Mark { pos, level },
+            RunOp::Set { key, value } => RunOp::Set { key, value },
+            RunOp::Remove { key } => RunOp::Remove { key },
+            RunOp::Tree { node, at } => RunOp::Tree { node, at },
+            RunOp::Nothing => RunOp::Nothing,
+            RunOp::List | RunOp::Foreign => unreachable!("a placeholder isn't kept"),
+        };
+        push(&mut self.runs, (entry, op));
+    }
+}
 
 /// Every event a replica knows: the causal [`Graph`], and beside each of
 /// its entries, what those events do.
 #[derive(Clone, Debug)]
-pub struct OpLog<T> {
+pub struct OpLog<T: Element> {
     pub(crate) graph: Graph,
     /// The root's runs: the root text's, the maps', the text containers'.
     pub(crate) ops: Store<T>,
@@ -369,20 +308,20 @@ pub struct OpLog<T> {
     pub(crate) lineage: BTreeMap<Lv, (Lv, usize)>,
 }
 
-impl<T> Default for OpLog<T> {
+impl<T: Element> Default for OpLog<T> {
     fn default() -> Self {
-        OpLog { graph: Graph::default(), ops: Vec::new(), lists: BTreeMap::new(), lineage: BTreeMap::new() }
+        OpLog { graph: Graph::default(), ops: Store::default(), lists: BTreeMap::new(), lineage: BTreeMap::new() }
     }
 }
 
 /// A log as one container reads it (#115): the graph, every run's op, and
 /// which container's own events count as the text's. Borrowed, so a view
 /// of a container costs nothing; what reads the log takes one.
-pub struct Log<'a, T> {
+pub struct Log<'a, T: Element> {
     pub(crate) graph: &'a Graph,
     /// The runs this view's own are among: the root's store, or its
     /// list's.
-    pub(crate) ops: &'a [(usize, RunOp<T>)],
+    pub(crate) ops: &'a Store<T>,
     pub(crate) lists: &'a BTreeMap<Lv, Store<Value>>,
     pub(crate) lineage: &'a BTreeMap<Lv, (Lv, usize)>,
     /// The container whose events are this view's own: `None` for the
@@ -390,15 +329,15 @@ pub struct Log<'a, T> {
     pub(crate) me: Option<Lv>,
 }
 
-impl<T> Clone for Log<'_, T> {
+impl<T: Element> Clone for Log<'_, T> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<T> Copy for Log<'_, T> {}
+impl<T: Element> Copy for Log<'_, T> {}
 
-impl<'a, T> Log<'a, T> {
+impl<'a, T: Element> Log<'a, T> {
     /// Itself: so code that reads a log reads a view the same way.
     pub fn view(&self) -> Log<'a, T> {
         *self
@@ -419,14 +358,14 @@ impl<'a, T> Log<'a, T> {
     }
 }
 
-impl<T> std::ops::Deref for Log<'_, T> {
+impl<T: Element> std::ops::Deref for Log<'_, T> {
     type Target = Graph;
     fn deref(&self) -> &Graph {
         self.graph
     }
 }
 
-impl<T> OpLog<T> {
+impl<T: Element> OpLog<T> {
     /// The log as the root text reads it.
     pub fn view(&self) -> Log<'_, T> {
         Log { graph: &self.graph, ops: &self.ops, lists: &self.lists, lineage: &self.lineage, me: None }
@@ -435,20 +374,20 @@ impl<T> OpLog<T> {
 
 // The graph's own questions (versions, steps, agents), asked of the log.
 // While #115 splits the log, the log reads as its graph.
-impl<T> std::ops::Deref for OpLog<T> {
+impl<T: Element> std::ops::Deref for OpLog<T> {
     type Target = Graph;
     fn deref(&self) -> &Graph {
         &self.graph
     }
 }
 
-impl<T> std::ops::DerefMut for OpLog<T> {
+impl<T: Element> std::ops::DerefMut for OpLog<T> {
     fn deref_mut(&mut self) -> &mut Graph {
         &mut self.graph
     }
 }
 
-impl<T> OpLog<T> {
+impl<T: Element> OpLog<T> {
 
 
 
@@ -463,24 +402,25 @@ impl<T> OpLog<T> {
         agent: AgentId,
         seq: u64,
         parents: Vec<Lv>,
-        op: RunOp<T>,
-        joins: impl FnOnce(&RunOp<T>, &RunOp<T>) -> bool,
+        op: RunOp<Vec<T>>,
+        joins: impl FnOnce(&RunOp<usize>, usize, &RunOp<Vec<T>>) -> bool,
     ) -> Lv {
         let len = op.len();
         let last = self.graph.entries.len().checked_sub(1);
         let carries = self.graph.continues(agent, seq, &parents)
-            && self.ops.last().is_some_and(|(j, o)| {
-                Some(*j) == last && self.graph.entries[*j].target == target && joins(o, &op)
+            && self.ops.runs.last().is_some_and(|(j, o)| {
+                let e = &self.graph.entries[*j];
+                Some(*j) == last && e.target == target && joins(o, e.len, &op)
             });
         let lv = self.graph.add(agent, seq, parents, len, carries);
         if carries {
-            extend(&mut self.ops.last_mut().expect("checked above").1, op);
+            self.ops.extend(op);
         } else {
             let i = self.graph.entries.len() - 1;
             let entry = &mut self.graph.entries[i];
             entry.target = target;
-            entry.slot = Slot::Root(self.ops.len());
-            self.ops.push((i, op));
+            entry.slot = Slot::Root(self.ops.runs.len());
+            self.ops.push(i, op);
         }
         lv
     }
@@ -494,23 +434,23 @@ impl<T> OpLog<T> {
         agent: AgentId,
         seq: u64,
         parents: Vec<Lv>,
-        op: RunOp<Value>,
-        joins: impl FnOnce(&RunOp<Value>, &RunOp<Value>) -> bool,
+        op: RunOp<Vec<Value>>,
+        joins: impl FnOnce(&RunOp<usize>, usize, &RunOp<Vec<Value>>) -> bool,
     ) -> Lv {
         let len = op.len();
         let own = self.lists.entry(list).or_default();
         let last = self.graph.entries.len().checked_sub(1);
         let carries = self.graph.continues(agent, seq, &parents)
-            && own.last().is_some_and(|(j, o)| Some(*j) == last && joins(o, &op));
+            && own.runs.last().is_some_and(|(j, o)| Some(*j) == last && joins(o, self.graph.entries[*j].len, &op));
         let lv = self.graph.add(agent, seq, parents, len, carries);
         if carries {
-            extend(&mut own.last_mut().expect("checked above").1, op);
+            own.extend(op);
         } else {
             let i = self.graph.entries.len() - 1;
             let entry = &mut self.graph.entries[i];
             entry.target = Some(list);
-            entry.slot = Slot::List(own.len());
-            own.push((i, op));
+            entry.slot = Slot::List(own.runs.len());
+            own.push(i, op);
         }
         lv
     }
@@ -521,22 +461,22 @@ impl<T> OpLog<T> {
     }
 }
 
-impl<'a, T> Log<'a, T> {
+impl<'a, T: Element> Log<'a, T> {
     /// Run `i`, as the graph numbers its entries. In a view of a
     /// container, its own runs are the text's (no target), and every
     /// other is foreign: only its numbers count.
-    pub(crate) fn run(&self, i: usize) -> Run<'a, T> {
+    pub(crate) fn run(&self, i: usize) -> Run<'a> {
         let entry = &self.graph.entries[i];
         let target = entry.target;
         match self.me {
             None => match entry.slot {
-                Slot::Root(k) => Run { entry, target, op: &self.ops[k].1, list: None },
+                Slot::Root(k) => Run { entry, target, op: &self.ops.runs[k].1, list: None },
                 Slot::List(k) => {
                     let own = &self.lists[&target.expect("a list's run has its list")];
-                    Run { entry, target, op: &RunOp::List, list: Some(&own[k].1) }
+                    Run { entry, target, op: &RunOp::List, list: Some(&own.runs[k].1) }
                 }
             },
-            Some(_) if target == self.me => Run { entry, target: None, op: &self.ops[entry.slot.index()].1, list: None },
+            Some(_) if target == self.me => Run { entry, target: None, op: &self.ops.runs[entry.slot.index()].1, list: None },
             Some(me) => Run { entry, target: Some(me), op: &RunOp::Foreign, list: None },
         }
     }
@@ -545,9 +485,10 @@ impl<'a, T> Log<'a, T> {
     /// entry's index: every one of the root's, from the root; a
     /// container's own, from its view. A list's runs are never among the
     /// root's, so a scan for an op the root keeps skips them, unread.
-    pub(crate) fn ops_seen(&self) -> impl Iterator<Item = (usize, &'a RunOp<T>)> + 'a {
+    pub(crate) fn ops_seen(&self) -> impl Iterator<Item = (usize, &'a RunOp<usize>)> + 'a {
         let (graph, me) = (self.graph, self.me);
         self.ops
+            .runs
             .iter()
             .filter(move |&&(j, _)| me.is_none() || graph.entries[j].target == me)
             .map(|(j, op)| (*j, op))
@@ -555,12 +496,12 @@ impl<'a, T> Log<'a, T> {
 
     /// This view's own runs (the root text's, or its container's), from
     /// the one holding event `from` on.
-    pub(crate) fn own_runs_from(&self, from: Lv) -> impl Iterator<Item = Run<'a, T>> + 'a {
+    pub(crate) fn own_runs_from(&self, from: Lv) -> impl Iterator<Item = Run<'a>> + 'a {
         let log = *self;
         let first = self.graph.entries.partition_point(|e| e.end() <= from);
-        let k = self.ops.partition_point(|&(j, _)| j < first);
+        let k = self.ops.runs.partition_point(|&(j, _)| j < first);
         let me = self.me;
-        self.ops[k..]
+        self.ops.runs[k..]
             .iter()
             .map(|&(j, _)| j)
             .filter(move |&j| log.graph.entries[j].target == me)
@@ -572,7 +513,7 @@ impl<'a, T> Log<'a, T> {
     /// numbers, parents, agents and Lamport times. A view of the list's
     /// own runs: it copies nothing.
     pub fn list_view(&self, list: Lv) -> Log<'a, Value> {
-        let own: &'a [(usize, RunOp<Value>)] = self.lists.get(&list).map_or(&[], |o| o);
+        let own: &'a Store<Value> = self.lists.get(&list).unwrap_or(&NO_RUNS);
         Log { graph: self.graph, ops: own, lists: self.lists, lineage: self.lineage, me: Some(list) }
     }
 
@@ -583,12 +524,12 @@ impl<'a, T> Log<'a, T> {
         self.me.is_none() || self.graph.entry_of(first).target == self.me
     }
 
-    pub(crate) fn run_get(&self, i: usize) -> Option<Run<'a, T>> {
+    pub(crate) fn run_get(&self, i: usize) -> Option<Run<'a>> {
         (i < self.graph.entries.len()).then(|| self.run(i))
     }
 
     /// Every run, in order.
-    pub(crate) fn runs_iter(&self) -> impl Iterator<Item = Run<'a, T>> + 'a {
+    pub(crate) fn runs_iter(&self) -> impl Iterator<Item = Run<'a>> + 'a {
         let log = *self;
         (0..self.graph.entries.len()).map(move |i| log.run(i))
     }
@@ -679,7 +620,7 @@ impl<'a, T> Log<'a, T> {
                 one_sided -= 1;
             }
             visited.push((lv, side));
-            if let Some(d) = self.needs_replayed(lv) {
+            if let Some(d) = (self.kind(lv) == Kind::Undelete).then(|| self.undeleted(lv)) {
                 earliest_needed = Some(earliest_needed.map_or(d, |e| e.min(d)));
             }
             for p in self.parents(lv) {
@@ -688,12 +629,12 @@ impl<'a, T> Log<'a, T> {
         }
     }
 
-    pub(crate) fn run_of(&self, lv: Lv) -> Run<'a, T> {
+    pub(crate) fn run_of(&self, lv: Lv) -> Run<'a> {
         self.run(self.graph.entry_index(lv))
     }
 }
 
-impl<T: Clone> OpLog<T> {
+impl<T: Element> OpLog<T> {
     pub fn new() -> Self {
         Self::default()
     }
@@ -714,8 +655,7 @@ impl<T: Clone> OpLog<T> {
     /// after the last. Returns the version after.
     ///
     /// Every text takes every text event (#115): inserts, deletes, pastes,
-    /// marks, ranges and comments. Undos, and events on an earlier range or
-    /// comment, go to the text of what they name.
+    /// and marks. Undos go to the text of what they undo.
     pub fn add_insert(
         &mut self,
         text: Option<Lv>,
@@ -739,13 +679,13 @@ impl<T: Clone> OpLog<T> {
     /// container, whose id is this event. Returns the version after: this
     /// event.
     pub fn add_set(&mut self, map: Option<Lv>, agent: AgentId, parents: &[Lv], key: &str, value: Value) -> Vec<Lv> {
-        let op = RunOp::Set { key: key.to_string(), value };
+        let op = RunOp::Set { key: key.into(), value: Box::new(value) };
         self.add_write(map, agent, parents, op)
     }
 
     /// Removes `key` from map `map` (#70; `None`: the root map).
     pub fn add_remove(&mut self, map: Option<Lv>, agent: AgentId, parents: &[Lv], key: &str) -> Vec<Lv> {
-        let op = RunOp::Remove { key: key.to_string() };
+        let op = RunOp::Remove { key: key.into() };
         self.add_write(map, agent, parents, op)
     }
 
@@ -810,7 +750,7 @@ impl<T: Clone> OpLog<T> {
 
 
 
-    fn add_write(&mut self, map: Option<Lv>, agent: AgentId, parents: &[Lv], op: RunOp<T>) -> Vec<Lv> {
+    fn add_write(&mut self, map: Option<Lv>, agent: AgentId, parents: &[Lv], op: RunOp<Vec<T>>) -> Vec<Lv> {
         let lv = self.len();
         if let Some(m) = map {
             assert!(
@@ -818,8 +758,10 @@ impl<T: Clone> OpLog<T> {
                 "a write to {m}, which isn't a map"
             );
         }
-        if let RunOp::Set { value: Value::Ref(r), .. } = &op {
-            assert!(*r < lv, "a value names an earlier event");
+        if let RunOp::Set { value, .. } = &op
+            && let Value::Ref(r) = **value
+        {
+            assert!(r < lv, "a value names an earlier event");
         }
         let seq = self.next_seq[agent.0 as usize];
         vec![self.push_run(map, agent, seq, normalize(parents.to_vec()), op)]
@@ -902,9 +844,8 @@ impl<T: Clone> OpLog<T> {
     }
 
     /// Undoes `targets`, in a document at `parents`, as `agent`: one event
-    /// each, in order. A delete is undone by an undelete; a move, or an
-    /// undo of one (a redo), by an undo (#30). Each must be an event
-    /// `parents` includes. Returns the version after.
+    /// each, in order: deletes, each undone by an undelete. Each must be an
+    /// event `parents` includes. Returns the version after.
     pub fn add_undo(
         &mut self,
         agent: AgentId,
@@ -917,11 +858,7 @@ impl<T: Clone> OpLog<T> {
                 self.contains(parents, target),
                 "an undo undoes an event it includes"
             );
-            let op = match self.view().raw_kind(target) {
-                Kind::Delete => Op::Undelete { target },
-                Kind::Move | Kind::Undo => Op::Undo { target },
-                kind => panic!("event {target} is a {kind:?}: nothing to undo"),
-            };
+            let op = Op::Undelete { target };
             let seq = self.next_seq[agent.0 as usize];
             let lv = self.push(agent, seq, version, op);
             version = vec![lv];
@@ -929,147 +866,14 @@ impl<T: Clone> OpLog<T> {
         version
     }
 
-    /// Adds a range (#32) from item `start` to item `end`, both included,
-    /// tagged `tag`, in a document at `parents`, as `agent`. Its items are
-    /// named by who they are (their inserts), not where, so it follows them
-    /// through any edit, move or merge. Returns the version after; the range
-    /// is the event that made it, the version's only entry.
-    pub fn add_range(
-        &mut self,
-        text: Option<Lv>,
-        agent: AgentId,
-        parents: &[Lv],
-        start: Lv,
-        end: Lv,
-        tag: &str,
-    ) -> Vec<Lv> {
-        let seq = self.next_seq[agent.0 as usize];
-        let op = Op::Aside(Aside::RangeAdd {
-            start,
-            end,
-            tag: tag.to_string(),
-        });
-        vec![self.push_in(text, agent, seq, normalize(parents.to_vec()), op)]
+    /// An event that changes nothing, in a document at `parents`, as
+    /// `agent`: the step of an undo that found nothing left to change.
+    pub(crate) fn add_nothing(&mut self, agent: AgentId, parents: &[Lv]) -> Vec<Lv> {
+        let seq = self.next_seq[agent.index()];
+        vec![self.push_run(None, agent, seq, normalize(parents.to_vec()), RunOp::Nothing)]
     }
 
-    /// Sets range `range`'s tag, or removes it (`None`), in a document at
-    /// `parents`, as `agent`. Returns the version after.
-    pub fn set_range(
-        &mut self,
-        agent: AgentId,
-        parents: &[Lv],
-        range: Lv,
-        tag: Option<&str>,
-    ) -> Vec<Lv> {
-        let seq = self.next_seq[agent.0 as usize];
-        let op = Op::Aside(Aside::RangeSet {
-            range,
-            tag: tag.map(str::to_string),
-        });
-        vec![self.push(agent, seq, normalize(parents.to_vec()), op)]
-    }
-
-    /// Pins comment or range `link` to items `start` to `end` instead, both
-    /// included, in a document at `parents`, as `agent` (#85): what an
-    /// editor writes when it's asked where something pinned to moved text
-    /// goes, in the move's step. Returns the version after.
-    pub fn add_repin(&mut self, agent: AgentId, parents: &[Lv], link: Lv, start: Lv, end: Lv) -> Vec<Lv> {
-        self.add_aside(agent, parents, Aside::Repin { link, start, end })
-    }
-
-    /// Adds a comment (#33) on items `start` to `end`, both included, in a
-    /// document at `parents`, as `agent`. Returns the version after: its
-    /// only entry is the comment.
-    pub fn add_comment(&mut self, text: Option<Lv>, agent: AgentId, parents: &[Lv], start: Lv, end: Lv) -> Vec<Lv> {
-        let seq = self.next_seq[agent.0 as usize];
-        vec![self.push_in(text, agent, seq, normalize(parents.to_vec()), Op::Aside(Aside::CommentAdd { start, end }))]
-    }
-
-
-    /// Sets comment `comment`'s state, in a document at `parents`.
-    pub fn set_comment(
-        &mut self,
-        agent: AgentId,
-        parents: &[Lv],
-        comment: Lv,
-        state: CommentState,
-    ) -> Vec<Lv> {
-        self.add_aside(agent, parents, Aside::CommentSet { comment, state })
-    }
-
-    /// Types `text` into comment `comment`'s body at `pos` (in the body as
-    /// `parents` has it): one event a character, each after the last.
-    pub fn add_body_insert(
-        &mut self,
-        agent: AgentId,
-        parents: &[Lv],
-        comment: Lv,
-        pos: usize,
-        text: &str,
-    ) -> Vec<Lv> {
-        let mut v = normalize(parents.to_vec());
-        for (k, item) in text.chars().enumerate() {
-            let pos = pos + k;
-            v = self.add_aside(agent, &v, Aside::BodyInsert { comment, pos, item });
-        }
-        v
-    }
-
-    /// Deletes `range` from comment `comment`'s body (as `parents` has it).
-    pub fn add_body_delete(
-        &mut self,
-        agent: AgentId,
-        parents: &[Lv],
-        comment: Lv,
-        range: Range<usize>,
-    ) -> Vec<Lv> {
-        let mut v = normalize(parents.to_vec());
-        for _ in range.clone() {
-            let pos = range.start;
-            v = self.add_aside(agent, &v, Aside::BodyDelete { comment, pos });
-        }
-        v
-    }
-
-    fn add_aside(&mut self, agent: AgentId, parents: &[Lv], aside: Aside) -> Vec<Lv> {
-        let seq = self.next_seq[agent.0 as usize];
-        vec![self.push(agent, seq, normalize(parents.to_vec()), Op::Aside(aside))]
-    }
-
-
-    /// Moves the items in `range` to `to` (a position in the document as
-    /// it is, outside `range`), in a document at `parents`, as `agent`,
-    /// keeping their identities. Returns the version after.
-    ///
-    /// **Research, off the path to shipping (#68).** Range moves with
-    /// identity under concurrency are an open problem, and every known
-    /// divergence lives here (#61). A move to ship is a delete, an insert
-    /// a paste ([`add_paste`](Self::add_paste)) of what it deleted, in one step: what
-    /// `currens::text` does. This stays so older histories read, and for the
-    /// research (their tests: `--features range-moves`).
-    pub fn add_move(
-        &mut self,
-        text: Option<Lv>,
-        agent: AgentId,
-        parents: &[Lv],
-        range: Range<usize>,
-        to: usize,
-    ) -> Vec<Lv> {
-        assert!(
-            to <= range.start || to >= range.end,
-            "can't move {range:?} into itself, to {to}"
-        );
-        let seq = self.next_seq[agent.0 as usize];
-        let op = Op::Move {
-            pos: range.start,
-            len: range.len(),
-            to,
-        };
-        vec![self.push_in(text, agent, seq, normalize(parents.to_vec()), op)]
-    }
-
-    /// Marks the item at `pos` as starting a section at `level` (0 to
-    /// unmark), in a document at `parents`, as `agent`. Returns the version
+    /// Marks the item at `pos` with `level` (0 to unmark), in a document at `parents`, as `agent`. Returns the version
     /// after.
     pub fn add_mark(&mut self, text: Option<Lv>, agent: AgentId, parents: &[Lv], pos: usize, level: u8) -> Vec<Lv> {
         let seq = self.next_seq[agent.0 as usize];
@@ -1117,9 +921,9 @@ impl<T: Clone> OpLog<T> {
             let target = run
                 .target
                 .map(|c| self.view().local(other, c).expect("a container arrives before its edits"));
-            if let Some(RunOp::Insert { pos, items }) = run.list {
+            if let Some(RunOp::Insert { pos, .. }) = run.list {
                 let k = lv - run.start;
-                let value = items[k].clone().map(|r| {
+                let value = other.list_value(lv).expect("a list's insert").clone().map(|r| {
                     self.view().local(other, r).expect("what a value names arrives before it")
                 });
                 let list = target.expect("a list's insert has its list");
@@ -1134,20 +938,23 @@ impl<T: Clone> OpLog<T> {
             let write = match run.op {
                 RunOp::Set { key, value } => Some(RunOp::Set {
                     key: key.clone(),
-                    value: value.clone().map(|r| {
+                    value: Box::new(value.as_ref().clone().map(|r| {
                         self.view().local(other, r).expect("what a value names arrives before it")
-                    }),
+                    })),
                 }),
                 RunOp::Remove { key } => Some(RunOp::Remove { key: key.clone() }),
-                RunOp::Tree { node, parent, key } => {
+                RunOp::Nothing => Some(RunOp::Nothing),
+                RunOp::Tree { node, at } => {
                     let local = |r: Lv| self.view().local(other, r).expect("a move's node arrives before it");
                     Some(RunOp::Tree {
                         node: node.map(local),
-                        parent: match *parent {
-                            crate::trees::TreeParent::Node(p) => crate::trees::TreeParent::Node(local(p)),
-                            p => p,
-                        },
-                        key: key.clone(),
+                        at: Box::new((
+                            match at.0 {
+                                crate::trees::TreeParent::Node(p) => crate::trees::TreeParent::Node(local(p)),
+                                p => p,
+                            },
+                            at.1.clone(),
+                        )),
                     })
                 }
                 _ => None,
@@ -1163,15 +970,6 @@ impl<T: Clone> OpLog<T> {
                         .view().local(other, target)
                         .expect("an undelete's target arrives before it"),
                 },
-                Op::Undo { target } => Op::Undo {
-                    target: self
-                        .view().local(other, target)
-                        .expect("an undo's target arrives before it"),
-                },
-                Op::Aside(a) => Op::Aside(a.map(|lv| {
-                    self.view().local(other, lv)
-                        .expect("what an aside names arrives before it")
-                })),
                 op => op,
             };
             let new = self.push_in(target, agent, seq, parents, op);
@@ -1181,55 +979,68 @@ impl<T: Clone> OpLog<T> {
             }
             added += 1;
         }
-        for (a, ends) in other.step_ends.iter().enumerate() {
-            let agent = self.agent(&other.agents[a]);
-            let have = self.next_seq[agent.index()];
-            self.step_ends[agent.index()].extend(ends.iter().copied().filter(|&s| s < have));
-            for (&end, name) in other.step_names[a].range(..have) {
-                self.step_names[agent.index()].entry(end).or_insert_with(|| name.clone());
-            }
-            if let Some(user) = &other.users[a]
-                && have > 0
-            {
-                self.set_user(agent, user);
-            }
-        }
+        self.pull_steps(other);
         added
     }
 
 
+
+    /// The step ends, actions and users of `other`'s that this log has the
+    /// events for.
+    fn pull_steps(&mut self, other: Log<'_, T>) {
+        let ids: Vec<AgentId> = other.agents.iter().map(|name| self.agent(name)).collect();
+        for (a, user) in other.users.iter().enumerate() {
+            if let Some(user) = user
+                && self.next_seq[ids[a].index()] > 0
+            {
+                self.set_user(ids[a], user);
+            }
+        }
+        let here = |s: StepId| StepId { agent: ids[s.agent.index()], end: s.end };
+        for (step, action) in other.step_history() {
+            let mine = here(step);
+            if mine.end >= self.next_seq[mine.agent.index()] {
+                continue;
+            }
+            let note = other.steps.note(step).cloned().unwrap_or_default();
+            let all = |steps: Vec<StepId>| steps.into_iter().map(here).collect::<Vec<_>>();
+            let note = StepNote {
+                kind: match note.kind {
+                    StepKind::Edit => StepKind::Edit,
+                    StepKind::Undo(of) => StepKind::Undo(here(of)),
+                    StepKind::Redo(of) => StepKind::Redo(here(of)),
+                },
+                before: note.before.map(all),
+                label: note.label.map(|(l, before)| {
+                    let l = self.steps.label_id(&other.steps.labels[l as usize]);
+                    (l, all(before))
+                }),
+            };
+            if self.add_step(mine, note)
+                && let Some(action) = action
+            {
+                self.step_names[mine.agent.index()].insert(mine.end, action.clone());
+            }
+        }
+    }
 
     fn push(&mut self, agent: AgentId, seq: u64, parents: Vec<Lv>, op: Op<T>) -> Lv {
         self.push_in(None, agent, seq, parents, op)
     }
 
     /// Adds one event editing `target` (#69; `None`: the root text). An
-    /// undo's target is its delete's or move's container, whatever
+    /// undo's target is its delete's container, whatever
     /// `target` says.
     fn push_in(&mut self, target: Option<Lv>, agent: AgentId, seq: u64, parents: Vec<Lv>, op: Op<T>) -> Lv {
         // An event that names an earlier one goes to that one's text.
         let named = match &op {
-            Op::Undelete { target: t } | Op::Undo { target: t } => Some(*t),
-            Op::Aside(Aside::RangeSet { range, .. }) => Some(*range),
-            Op::Aside(Aside::Repin { link, .. }) => Some(*link),
-            Op::Aside(a) => a.comment(),
+            Op::Undelete { target: t } => Some(*t),
             _ => None,
         };
         let target = match named {
             Some(t) if t < self.len() => self.view().target(t),
             _ => target,
         };
-        // A range's, a comment's and a re-pin's items are its text's.
-        let ends = match &op {
-            Op::Aside(Aside::RangeAdd { start, end, .. } | Aside::CommentAdd { start, end } | Aside::Repin { start, end, .. }) => {
-                vec![*start, *end]
-            }
-            _ => Vec::new(),
-        };
-        assert!(
-            ends.iter().all(|&i| i < self.len() && self.view().target(i) == target),
-            "an aside's items are in its own text"
-        );
         if let Some(c) = target {
             match self.view().container_kind(c) {
                 // Every text takes every text event (#115).
@@ -1257,58 +1068,11 @@ impl<T: Clone> OpLog<T> {
                 "an undelete undoes an earlier delete"
             );
         }
-        if let Op::Undo { target } = op {
-            assert!(
-                target < lv && matches!(self.view().raw_kind(target), Kind::Move | Kind::Undo),
-                "an undo undoes an earlier move, or an undo of one"
-            );
-        }
-        match &op {
-            Op::Aside(Aside::RangeAdd { start, end, .. }) => assert!(
-                [start, end]
-                    .iter()
-                    .all(|&&i| i < lv && matches!(self.view().run_of(i).op, RunOp::Insert { .. })),
-                "a range's ends are earlier inserts"
-            ),
-            Op::Aside(Aside::RangeSet { range, .. }) => assert!(
-                *range < lv
-                    && matches!(self.view().run_of(*range).op, RunOp::Aside(Aside::RangeAdd { .. })),
-                "a range set sets an earlier range"
-            ),
-            Op::Aside(Aside::CommentAdd { start, end }) => assert!(
-                [start, end]
-                    .iter()
-                    .all(|&&i| i < lv && matches!(self.view().run_of(i).op, RunOp::Insert { .. })),
-                "a comment's ends are earlier inserts"
-            ),
-            Op::Aside(Aside::Repin { link, start, end }) => assert!(
-                *link < lv
-                    && matches!(
-                        self.view().run_of(*link).op,
-                        RunOp::Aside(Aside::CommentAdd { .. } | Aside::RangeAdd { .. })
-                    )
-                    && [start, end]
-                        .iter()
-                        .all(|&&i| i < lv && matches!(self.view().run_of(i).op, RunOp::Insert { .. })),
-                "a re-pin pins an earlier comment or range to earlier inserts"
-            ),
-            Op::Aside(a) if a.comment().is_some() => {
-                let c = a.comment().unwrap();
-                assert!(
-                    c < lv && matches!(self.view().run_of(c).op, RunOp::Aside(Aside::CommentAdd { .. })),
-                    "a comment's events follow its adding"
-                );
-            }
-            _ => {}
-        }
         let op = match op {
             Op::Insert { pos, item } => RunOp::Insert { pos, items: vec![item] },
-            Op::Delete { pos } => RunOp::Delete { pos, len: 1 },
+            Op::Delete { pos } => RunOp::Delete { pos, len: 1, back: false },
             Op::Undelete { target } => RunOp::Undelete { target, len: 1 },
-            Op::Move { pos, len, to } => RunOp::Move { pos, len, to },
             Op::Mark { pos, level } => RunOp::Mark { pos, level },
-            Op::Undo { target } => RunOp::Undo { target },
-            Op::Aside(a) => RunOp::Aside(a),
             Op::Elsewhere => panic!("an event elsewhere is added where it's made"),
         };
         // Carry on the last run if this is its agent's next event, right
@@ -1320,7 +1084,7 @@ impl<T: Clone> OpLog<T> {
     }
 }
 
-impl<T: Clone> OpLog<T> {
+impl<T: Element> OpLog<T> {
     /// Text `text` as its own history: the content's (`None`) is the log
     /// itself, a text container's its [`view_of`](Log::view_of).
     pub fn text_view(&self, text: Option<Lv>) -> Log<'_, T> {
@@ -1331,7 +1095,7 @@ impl<T: Clone> OpLog<T> {
     }
 }
 
-impl<'a, T: Clone> Log<'a, T> {
+impl<'a, T: Element> Log<'a, T> {
     /// Text container `text` as the root text is read (#69): its events
     /// are the text's, every other is [`Op::Elsewhere`], with the same
     /// numbers, parents, agents and Lamport times, so it merges and walks
@@ -1356,11 +1120,13 @@ impl<'a, T: Clone> Log<'a, T> {
 
     /// The items of inserts `first..first + len`, if they're one run here:
     /// typed one after another, so they lie side by side.
-    pub(crate) fn items(&self, first: Lv, len: usize) -> Option<&'a [T]> {
+    pub(crate) fn items(&self, first: Lv, len: usize) -> Option<Items<'a, T>> {
         let run = self.run_of(first);
         let k = first - run.start;
         match run.op {
-            RunOp::Insert { items, .. } => items.get(k..k + len),
+            RunOp::Insert { items, .. } if k + len <= run.len => {
+                Some(Items::new(&self.ops.held, items + k..items + k + len))
+            }
             _ => None,
         }
     }
@@ -1374,6 +1140,14 @@ impl<'a, T: Clone> Log<'a, T> {
         self.op_raw(lv)
     }
 
+    /// Whether event `lv` is one of a run of backspaces: each deletes the
+    /// item before the last one's.
+    pub(crate) fn backspaces(&self, lv: Lv) -> bool {
+        let run = self.run_of(lv);
+        matches!(run.list.unwrap_or(&RunOp::Foreign), RunOp::Delete { back: true, .. })
+            || matches!(run.op, RunOp::Delete { back: true, .. })
+    }
+
     /// The operation of event `lv` in whichever text it edits: its
     /// container's, if it has one (#69). A map's write is
     /// [`Op::Elsewhere`]: see [`write`](Self::write).
@@ -1383,19 +1157,16 @@ impl<'a, T: Clone> Log<'a, T> {
         match run.op {
             RunOp::Insert { pos, items } => Op::Insert {
                 pos: pos + k,
-                item: items[k].clone(),
+                item: self.ops.held.item(items + k),
             },
-            RunOp::Delete { pos, .. } => Op::Delete { pos: *pos },
+            RunOp::Delete { pos, back, .. } => Op::Delete { pos: if *back { pos - k } else { *pos } },
             RunOp::Undelete { target, .. } => Op::Undelete { target: target + k },
-            &RunOp::Move { pos, len, to } => Op::Move { pos, len, to },
             &RunOp::Mark { pos, level } => Op::Mark { pos, level },
-            &RunOp::Undo { target } => Op::Undo { target },
-            RunOp::Aside(a) => Op::Aside(a.clone()),
             RunOp::List => match run.list.expect("a list's run") {
                 RunOp::Insert { .. } => Op::Elsewhere,
                 op => op_of(op, k),
             },
-            RunOp::Set { .. } | RunOp::Remove { .. } | RunOp::Tree { .. } | RunOp::Foreign => Op::Elsewhere,
+            RunOp::Set { .. } | RunOp::Remove { .. } | RunOp::Tree { .. } | RunOp::Nothing | RunOp::Foreign => Op::Elsewhere,
         }
     }
 
@@ -1409,7 +1180,7 @@ impl<'a, T: Clone> Log<'a, T> {
     pub fn write(&self, lv: Lv) -> Option<(Option<Lv>, &'a str, Option<&'a Value>)> {
         let run = self.run_of(lv);
         match run.op {
-            RunOp::Set { key, value } => Some((run.target, key, Some(value))),
+            RunOp::Set { key, value } => Some((run.target, key, Some(&**value))),
             RunOp::Remove { key } => Some((run.target, key, None)),
             _ => None,
         }
@@ -1425,7 +1196,7 @@ impl<'a, T: Clone> Log<'a, T> {
 
     /// Events `range`, in pieces that each lie in one run: each piece's
     /// first event, its length, and its run.
-    pub(crate) fn run_pieces(&self, range: Range<Lv>) -> impl Iterator<Item = (Lv, usize, Run<'a, T>)> + 'a {
+    pub(crate) fn run_pieces(&self, range: Range<Lv>) -> impl Iterator<Item = (Lv, usize, Run<'a>)> + 'a {
         let mut lv = range.start;
         let log = *self;
         std::iter::from_fn(move || {
@@ -1437,49 +1208,6 @@ impl<'a, T: Clone> Log<'a, T> {
                 piece
             })
         })
-    }
-
-    /// Comment `comment`'s body at `version`: its body's events, as a log
-    /// of their own, checked out. Each body event's parents there are the
-    /// latest body events it came after. It costs the history since the
-    /// comment was made.
-    pub fn comment_body(&self, comment: Lv, version: &[Lv]) -> String {
-        let holds = self.closure(version);
-        let mut body: OpLog<char> = OpLog::new();
-        // Each event's place in the body's history: its body event, or the
-        // latest ones it came after.
-        let mut at: HashMap<Lv, Vec<Lv>> = HashMap::new();
-        for lv in (comment..self.len()).filter(|&lv| holds[lv]) {
-            let mut before: Vec<Lv> = Vec::new();
-            for p in self.parents(lv).filter(|&p| p >= comment) {
-                before.extend(at.get(&p).into_iter().flatten().copied());
-            }
-            let before = body.union(&before, &[]);
-            let event = self.event(lv);
-            let agent = || self.agent_name(event.agent).to_string();
-            let mine = match event.op {
-                Op::Aside(Aside::BodyInsert {
-                    comment: c,
-                    pos,
-                    item,
-                }) if c == comment => {
-                    let a = body.agent(&agent());
-                    Some(body.add_insert(None, a, &before, pos, [item]))
-                }
-                Op::Aside(Aside::BodyDelete { comment: c, pos }) if c == comment => {
-                    let a = body.agent(&agent());
-                    Some(body.add_delete(None, a, &before, pos..pos + 1))
-                }
-                _ => None,
-            };
-            at.insert(lv, mine.unwrap_or(before));
-        }
-        let mut end: Vec<Lv> = Vec::new();
-        for &v in version.iter().filter(|&&v| v >= comment) {
-            end.extend(at.get(&v).into_iter().flatten().copied());
-        }
-        let end = body.union(&end, &[]);
-        body.view().checkout(&end).into_iter().collect()
     }
 
     /// `other`'s `version`, in this log's numbering; `None` if this log is
@@ -1501,7 +1229,7 @@ impl<'a, T: Clone> Log<'a, T> {
     }
 }
 
-impl<T> OpLog<T> {
+impl<T: Element> OpLog<T> {
     /// Adds a run of `agent`'s events from `seq` on, each the only child of
     /// the one before (inserts typing forward, or deletes deleting
     /// forward); the first has `parents`. For a decoded chunk, which has
@@ -1512,10 +1240,10 @@ impl<T> OpLog<T> {
         agent: AgentId,
         seq: u64,
         parents: Vec<Lv>,
-        op: RunOp<T>,
+        op: RunOp<Vec<T>>,
     ) -> Lv {
         debug_assert!(
-            !matches!(op, RunOp::Undelete { .. } | RunOp::Undo { .. }),
+            !matches!(op, RunOp::Undelete { .. }),
             "undos go one at a time"
         );
         match target {
@@ -1526,9 +1254,9 @@ impl<T> OpLog<T> {
 
     /// [`push_run`](Self::push_run) for list `list`'s own run: its value
     /// inserts, or its deletes.
-    pub(crate) fn push_list_run(&mut self, list: Lv, agent: AgentId, seq: u64, parents: Vec<Lv>, op: RunOp<Value>) -> Lv {
+    pub(crate) fn push_list_run(&mut self, list: Lv, agent: AgentId, seq: u64, parents: Vec<Lv>, op: RunOp<Vec<Value>>) -> Lv {
         debug_assert!(
-            !matches!(op, RunOp::Undelete { .. } | RunOp::Undo { .. }),
+            !matches!(op, RunOp::Undelete { .. }),
             "undos go one at a time"
         );
         self.push_list_op(list, agent, seq, parents, op, run_joins)
@@ -1584,7 +1312,7 @@ impl<T> OpLog<T> {
 
 }
 
-impl<'a, T> Log<'a, T> {
+impl<'a, T: Element> Log<'a, T> {
     /// The kind of container event `lv` made (#69), if it made one: a map
     /// write of a new container, or a list's insert of a new map (a tree's
     /// node, #71; not a copy of one, which is a place of the same node).
@@ -1595,7 +1323,10 @@ impl<'a, T> Log<'a, T> {
         }
         let run = self.run_of(lv);
         match run.op {
-            RunOp::Set { value: Value::New(kind), .. } => Some(*kind),
+            RunOp::Set { value, .. } => match **value {
+                Value::New(kind) => Some(kind),
+                _ => None,
+            },
             // A tree's node: its fields are a map, whose id is the node.
             RunOp::Tree { node: None, .. } => Some(ContainerKind::Map),
             RunOp::List if self.source(lv).is_none() => match self.list_value(lv) {
@@ -1610,7 +1341,10 @@ impl<'a, T> Log<'a, T> {
     pub fn list_value(&self, lv: Lv) -> Option<&'a Value> {
         let run = self.run_of(lv);
         match run.list {
-            Some(RunOp::Insert { items, .. }) => Some(&items[lv - run.start]),
+            Some(RunOp::Insert { items, .. }) => {
+                let own = &self.lists[&run.target.expect("a list's run has its list")];
+                Some(&own.held[items + (lv - run.start)])
+            }
             _ => None,
         }
     }
@@ -1663,7 +1397,7 @@ impl<'a, T> Log<'a, T> {
             return Kind::Elsewhere;
         }
         match self.raw_kind(lv) {
-            Kind::Set | Kind::Remove => Kind::Elsewhere,
+            Kind::Set | Kind::Remove | Kind::Nothing => Kind::Elsewhere,
             kind => kind,
         }
     }
@@ -1679,33 +1413,6 @@ impl<'a, T> Log<'a, T> {
         kind_of(run.op)
     }
 
-    /// What undo `lv` undoes: a move, or an undo of one.
-    pub(crate) fn undone(&self, lv: Lv) -> Lv {
-        let run = self.run_of(lv);
-        match (run.list, run.op) {
-            (Some(&RunOp::Undo { target }), _) | (None, &RunOp::Undo { target }) => target,
-            _ => panic!("event {lv} isn't an undo"),
-        }
-    }
-
-    /// The move at the end of undo `lv`'s chain of targets.
-    pub(crate) fn undone_move(&self, mut lv: Lv) -> Lv {
-        while self.kind(lv) == Kind::Undo {
-            lv = self.undone(lv);
-        }
-        lv
-    }
-
-    /// What an undo-like event needs replayed with it, so the merge knows
-    /// what it brings back: an undelete's delete, an undo's move.
-    pub(crate) fn needs_replayed(&self, lv: Lv) -> Option<Lv> {
-        match self.kind(lv) {
-            Kind::Undelete => Some(self.undeleted(lv)),
-            Kind::Undo => Some(self.undone_move(lv)),
-            _ => None,
-        }
-    }
-
     /// The delete undelete `lv` undoes.
     pub(crate) fn undeleted(&self, lv: Lv) -> Lv {
         let run = self.run_of(lv);
@@ -1717,30 +1424,27 @@ impl<'a, T> Log<'a, T> {
 }
 
 /// What kind of events run `op` makes.
-fn kind_of<T>(op: &RunOp<T>) -> Kind {
+fn kind_of(op: &RunOp<usize>) -> Kind {
     match op {
         RunOp::Insert { .. } => Kind::Insert,
         RunOp::Delete { .. } => Kind::Delete,
         RunOp::Undelete { .. } => Kind::Undelete,
-        RunOp::Move { .. } => Kind::Move,
         RunOp::Mark { .. } => Kind::Mark,
-        RunOp::Undo { .. } => Kind::Undo,
-        RunOp::Aside(_) => Kind::Aside,
         RunOp::Set { .. } => Kind::Set,
         RunOp::Remove { .. } => Kind::Remove,
         RunOp::Tree { .. } => Kind::Tree,
+        RunOp::Nothing => Kind::Nothing,
         RunOp::List | RunOp::Foreign => Kind::Elsewhere,
     }
 }
 
-/// Event `k` of a list's run `op` that has no items: a delete, an
-/// undelete or an undo.
-fn op_of<T>(op: &RunOp<Value>, k: usize) -> Op<T> {
+/// Event `k` of a list's run `op` that has no items: a delete or an
+/// undelete.
+fn op_of<T: Element>(op: &RunOp<usize>, k: usize) -> Op<T> {
     match *op {
-        RunOp::Delete { pos, .. } => Op::Delete { pos },
+        RunOp::Delete { pos, back, .. } => Op::Delete { pos: if back { pos - k } else { pos } },
         RunOp::Undelete { target, .. } => Op::Undelete { target: target + k },
-        RunOp::Undo { target } => Op::Undo { target },
-        _ => unreachable!("a list's run is value inserts, deletes, undeletes or undos"),
+        _ => unreachable!("a list's run is value inserts, deletes or undeletes"),
     }
 }
 

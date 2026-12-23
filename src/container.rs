@@ -22,6 +22,7 @@
 
 use std::collections::HashSet;
 
+use crate::items::Element;
 use crate::accountant::Accountant;
 use crate::oplog::{AgentId, Log, Lv, OpLog};
 
@@ -53,19 +54,19 @@ pub trait Container: Sized {
     type Changed;
 
     /// Takes in the log's events since last time.
-    fn catch_up<T: Clone>(&mut self, log: Log<'_, T>) -> Vec<Self::Changed>;
+    fn catch_up<T: Element>(&mut self, log: Log<'_, T>) -> Vec<Self::Changed>;
 
     /// How many of the log's events are taken in.
     fn seen(&self) -> usize;
 
     /// The container of this kind event `e` is in, if it's one of this
     /// kind's.
-    fn container_of<T: Clone>(log: Log<'_, T>, e: Lv) -> Option<Self::Id>;
+    fn container_of<T: Element>(log: Log<'_, T>, e: Lv) -> Option<Self::Id>;
 
     /// Whether what's kept of container `id` is true at the log's latest
     /// version: no event of its own has landed since it last took events
     /// in. Others' events don't change it.
-    fn trusted<T: Clone>(&self, log: Log<'_, T>, id: Self::Id) -> bool {
+    fn trusted<T: Element>(&self, log: Log<'_, T>, id: Self::Id) -> bool {
         (self.seen()..log.len()).all(|e| Self::container_of(log, e) != Some(id))
     }
 
@@ -74,7 +75,7 @@ pub trait Container: Sized {
     /// after. With `kept` ([trusted](Self::trusted) for `id`), reads and
     /// notes there; else reads the history.
     #[allow(clippy::too_many_arguments)]
-    fn reverse<T: Clone>(
+    fn reverse<T: Element>(
         kept: Option<&mut Self>,
         log: &mut OpLog<T>,
         agent: AgentId,
@@ -86,7 +87,7 @@ pub trait Container: Sized {
 
     /// Panics unless what's kept of `id` is what the history says at the
     /// log's latest version. For debug builds: call only when trusted.
-    fn check<T: Clone>(&self, log: Log<'_, T>, id: Self::Id);
+    fn check<T: Element>(&self, log: Log<'_, T>, id: Self::Id);
 
     /// Roughly how many bytes it keeps that grow with use and the history
     /// can recompute.

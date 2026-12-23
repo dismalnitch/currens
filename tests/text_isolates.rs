@@ -407,25 +407,24 @@ fn a_file_keeps_them() {
 }
 
 #[test]
-fn anchors_and_sections_count_text_not_markers() {
+fn anchors_and_marks_count_text_not_markers() {
     let mut t = text("abc אבג def\nnext");
     let before = t.content_mut().anchor(11).unwrap();
     mark(&mut t, "אבג", Rtl);
     let after = t.content_mut().anchor(11).unwrap();
-    let (section, _) = t.content_mut().mark_section(15, 1).unwrap();
+    let _ = t.content_mut().mark(15, 1).unwrap();
     assert_eq!(
         (t.content().unwrap().position(&before), t.content().unwrap().position(&after)),
         (Some(11), Some(11))
     );
-    assert_eq!(t.content().unwrap().sections()[0].at, 15);
-    assert_eq!(t.content().unwrap().section_range(section), Some(15..19));
+    assert_eq!(t.content().unwrap().marks()[0].at, 15);
     let _ = t.content_mut().insert(0, "xx").unwrap();
     assert_eq!(
         (t.content().unwrap().position(&before), t.content().unwrap().position(&after)),
         (Some(13), Some(13))
     );
     assert_eq!(
-        (t.content().unwrap().sections()[0].at, t.content().map_or(Vec::new(), |c| c.isolates())[0].range.clone()),
+        (t.content().unwrap().marks()[0].at, t.content().map_or(Vec::new(), |c| c.isolates())[0].range.clone()),
         (17, 6..12)
     );
 }
@@ -499,13 +498,7 @@ fn pieces() -> impl Strategy<Value = String> {
 
 /// Something done to one of two replicas, or a sync. Numbers are taken
 /// modulo what there is.
-///
-/// Moves aren't among what's tried at random: a move and an insert made
-/// at the same time can panic the merge with no isolate in sight (see
-/// `a_move_and_an_insert_at_once` in `text.rs`). `Do::Move` is here for
-/// when that's mended.
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 enum Do {
     Insert(bool, usize, String),
     InsertIn(bool, usize, bool, String),
@@ -526,6 +519,7 @@ fn doing() -> impl Strategy<Value = Do> {
         4 => (any::<bool>(), n(), s()).prop_map(|(w, a, t)| Do::Insert(w, a, t)),
         3 => (any::<bool>(), n(), any::<bool>(), s()).prop_map(|(w, i, e, t)| Do::InsertIn(w, i, e, t)),
         2 => (any::<bool>(), n(), n()).prop_map(|(w, a, b)| Do::Delete(w, a, b)),
+        2 => (any::<bool>(), n(), n(), n()).prop_map(|(w, a, b, to)| Do::Move(w, a, b, to)),
         3 => (any::<bool>(), n(), n(), any::<bool>()).prop_map(|(w, a, b, d)| Do::Mark(w, a, b, d)),
         1 => (any::<bool>(), n()).prop_map(|(w, i)| Do::Remove(w, i)),
         2 => Just(Do::Sync),
@@ -548,7 +542,7 @@ fn apply(editor: &mut String, edits: &[Edit]) {
             Edit::Moved { from, to } => {
                 assert!(*from <= editor.len() && to.end <= editor.len());
             }
-            Edit::Section { .. } | Edit::Isolates | Edit::Lost { .. } => {}
+            Edit::Mark { .. } | Edit::Isolates | Edit::Lost { .. } => {}
         }
     }
 }

@@ -2,158 +2,80 @@
 //!
 //! Every event of an agent includes the one before (it saw its own edits),
 //! so a replica always has a prefix of each agent's events, and saying how
-//! many it has of each says exactly what it has. That's a [`Summary`]. A
-//! replica sends its summary; the other answers with one chunk of the
-//! events it has beyond it ([`OpLog::missing`], then
-//! [`OpLog::encode_events`]). Chunks check what they need before adding
-//! anything, so one that arrives early just fails and comes again later.
-//!
-//! On the wire, each message is a frame with a checksum, like a file's
-//! records ([`Message::encode`]): bytes damaged on the way are refused.
+//! many it has of each says exactly what it has. A replica sends that
+//! ([`Log::known_chunk`]); the other answers with chunks of the events it
+//! has beyond it ([`Log::chunks_since`]). See `chunk.rs`.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use crate::codec::{
-    Codec, DecodeError, get_frame, get_str, get_usize, get_varint, put_frame, put_str, put_usize,
-    put_varint,
-};
-
+use crate::items::Element;
 use crate::oplog::Lv;
 use crate::oplog::Log;
 
-/// What replicas send each other.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Message {
-    /// What the sender has: answer with what it's missing.
-    Summary(Summary),
-    /// A chunk of events (see [`OpLog::encode_events`]).
-    Events(Vec<u8>),
-}
-
-const SUMMARY: u8 = 1;
-const EVENTS: u8 = 2;
-
-impl Message {
-    /// The message as a frame, checksummed.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        match self {
-            Message::Summary(summary) => {
-                let mut body = Vec::new();
-                summary.encode(&mut body);
-                put_frame(&mut out, SUMMARY, &body);
-            }
-            Message::Events(chunk) => put_frame(&mut out, EVENTS, chunk),
-        }
-        out
-    }
-
-    /// Reads a message: an error if it's damaged or not one.
-    pub fn decode(bytes: &[u8]) -> Result<Message, DecodeError> {
-        let mut input = bytes;
-        let (kind, body) = get_frame(&mut input)?;
-        if !input.is_empty() {
-            return Err(DecodeError::Invalid("bytes after the message"));
-        }
-        match kind {
-            SUMMARY => {
-                let mut body = body;
-                let summary = Summary::decode(&mut body)?;
-                if !body.is_empty() {
-                    return Err(DecodeError::Invalid("bytes after the summary"));
-                }
-                Ok(Message::Summary(summary))
-            }
-            EVENTS => Ok(Message::Events(body.to_vec())),
-            _ => Err(DecodeError::Invalid(
-                "a message kind this version doesn't know",
-            )),
-        }
-    }
-}
-
-/// How many events of each agent a replica has.
+/// How many events of each agent a replica has, and whether the last of
+/// them ends a step there: an end can come after the events it's for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Summary {
-    counts: BTreeMap<String, u64>,
+pub(crate) struct Summary {
+    counts: BTreeMap<String, (u64, bool)>,
 }
 
 impl Summary {
+    /// From each agent's name, how many of its events, and whether the last
+    /// ends a step.
+    pub(crate) fn of(counts: impl IntoIterator<Item = (String, u64, bool)>) -> Self {
+        Summary { counts: counts.into_iter().map(|(a, n, ended)| (a, (n, ended))).collect() }
+    }
+
     /// How many of `agent`'s events it covers.
-    pub fn count(&self, agent: &str) -> u64 {
-        self.counts.get(agent).copied().unwrap_or(0)
+    pub(crate) fn count(&self, agent: &str) -> u64 {
+        self.counts.get(agent).map_or(0, |c| c.0)
+    }
+
+    /// Whether the last of `agent`'s events it covers is known to end a
+    /// step.
+    pub(crate) fn ended(&self, agent: &str) -> bool {
+        self.counts.get(agent).is_some_and(|c| c.1)
     }
 
     /// Whether everything `other` covers, this does too.
-    pub fn covers(&self, other: &Summary) -> bool {
-        other.counts.iter().all(|(a, &n)| self.count(a) >= n)
+    pub(crate) fn covers(&self, other: &Summary) -> bool {
+        other
+            .counts
+            .iter()
+            .all(|(a, &(n, ended))| self.count(a) > n || (self.count(a) == n && self.ended(a) >= ended))
     }
 }
 
-impl Codec for Summary {
-    fn encode(&self, out: &mut Vec<u8>) {
-        put_usize(out, self.counts.len());
-        for (agent, &n) in &self.counts {
-            put_str(out, agent);
-            put_varint(out, n);
-        }
-    }
-
-    fn decode(input: &mut &[u8]) -> Result<Self, DecodeError> {
-        let n = get_usize(input)?;
-        let mut counts = BTreeMap::new();
-        for _ in 0..n {
-            let agent = get_str(input)?.to_string();
-            counts.insert(agent, get_varint(input)?);
-        }
-        Ok(Summary { counts })
-    }
-}
-
-impl<'a, T> Log<'a, T> {
+impl<'a, T: Element> Log<'a, T> {
     /// What this log has: how many events of each agent.
-    pub fn summary(&self) -> Summary {
+    pub(crate) fn summary(&self) -> Summary {
         Summary {
             counts: self
                 .agents
                 .iter()
                 .zip(&self.next_seq)
-                .filter(|&(_, &n)| n > 0)
-                .map(|(a, &n)| (a.clone(), n))
+                .zip(&self.step_ends)
+                .filter(|&((_, &n), _)| n > 0)
+                .map(|((a, &n), ends)| (a.clone(), (n, ends.contains(&(n - 1)))))
                 .collect(),
         }
     }
 
-    /// What to send a replica with `theirs` besides what it's missing, so
-    /// it learns where steps end (#14) and their names (#84): each
-    /// writer's last event, when it ends a step and the replica has every
-    /// event of that writer. A step's end is only sent with its events and
-    /// with the next chunk of that writer's, so the last end can be missed
-    /// (a lost message), and saying hello wouldn't bring it, as nothing's
-    /// missing.
-    pub fn repairs(&self, theirs: &Summary) -> Vec<Range<Lv>> {
-        let mut out: Vec<Range<Lv>> = Vec::new();
-        for (a, name) in self.agents.iter().enumerate() {
-            let n = self.next_seq[a];
-            if n == 0 || theirs.count(name) != n || self.step_ends[a].last() != Some(&(n - 1)) {
-                continue;
-            }
-            let (&first, &(lv, len)) = self.spans[a].range(..n).next_back().expect("an agent's events");
-            let last = lv + (n - 1 - first) as usize;
-            debug_assert!(n - 1 < first + len as u64);
-            out.push(last..last + 1);
-        }
-        out.sort_by_key(|s| s.start);
-        out
-    }
-
     /// The events this log has that a replica with `theirs` doesn't, as
-    /// sorted spans of this log's numbering: what to send it.
-    pub fn missing(&self, theirs: &Summary) -> Vec<Range<Lv>> {
+    /// sorted spans of this log's numbering: what to send it. An event it
+    /// has is among them if it ends a step and `theirs` doesn't know so:
+    /// only an agent's last can be, as a chunk with the first event of a
+    /// step says where the one before ended.
+    pub(crate) fn missing(&self, theirs: &Summary) -> Vec<Range<Lv>> {
         let mut spans: Vec<Range<Lv>> = Vec::new();
-        for (agent, by_seq) in self.agents.iter().zip(&self.spans) {
-            let have = theirs.count(agent);
+        for ((agent, by_seq), ends) in self.agents.iter().zip(&self.spans).zip(&self.step_ends) {
+            let mut have = theirs.count(agent);
+            // The last event it has again, if that ends a step and it
+            // doesn't know (its message was lost, say): the end goes along.
+            if have > 0 && !theirs.ended(agent) && ends.contains(&(have - 1)) {
+                have -= 1;
+            }
             // The stretch holding `have`, from there on; then the rest.
             let from = by_seq
                 .range(..=have)
@@ -179,5 +101,36 @@ impl<'a, T> Log<'a, T> {
             }
         }
         joined
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::OpLog;
+
+    /// What `missing` gives is exactly what the other side lacks: every
+    /// event past its count of that agent, and nothing else.
+    #[test]
+    fn missing_is_exact() {
+        let mut log: OpLog<char> = OpLog::new();
+        let (a, b) = (log.agent("a"), log.agent("b"));
+        let mut v = Vec::new();
+        for k in 0..6 {
+            v = log.add_insert(None, if k % 2 == 0 { a } else { b }, &v, 0, "abc".chars());
+        }
+        for a_has in 0..=12u64 {
+            for b_has in 0..=9u64 {
+                let theirs = [("a", a_has), ("b", b_has), ("nobody", 3)].map(|(w, n)| (w.to_string(), n, true));
+                let sent: Vec<Lv> = log.view().missing(&Summary::of(theirs)).into_iter().flatten().collect();
+                let want: Vec<Lv> = (0..log.len())
+                    .filter(|&lv| {
+                        let e = log.view().event(lv);
+                        e.seq >= if e.agent == a { a_has } else { b_has }
+                    })
+                    .collect();
+                assert_eq!(sent, want, "{a_has} of a's, {b_has} of b's");
+            }
+        }
     }
 }

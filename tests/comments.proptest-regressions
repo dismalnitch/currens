@@ -1,8 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc 46c4ce39b2ebe1aaa515da5580d0ead642f48e417b333fd66cee37b0c625536a # shrinks to acts = [Type(0, Index(0), 'a'), Type(0, Index(0), 'a'), Type(0, Index(0), 'a'), Move(0, Index(0), Index(0), Index(0)), Sync(0, 1), Comment(1, Index(0), Index(12297829382473034411)), Move(1, Index(12297829382473034411), Index(12297829382473034411), Index(0)), Type(0, Index(0), 'a'), Type(0, Index(0), 'a'), Replace(1, Index(0), 1)]
-cc e509fd5ac45424892c96c5f9172b1d37317bb0a04a7d1b2d4f2395c30348b958 # shrinks to acts = [Type(1, Index(0), 'a'), Delete(1, Index(0)), Type(0, Index(0), 'a'), Type(0, Index(0), 'a'), Type(0, Index(0), 'a'), Type(0, Index(0), 'a'), Type(2, Index(0), 'a'), Sync(0, 1), Type(1, Index(0), 'a'), Sync(1, 0), Move(0, Index(3689348814741910324), Index(0), Index(15372286728091293014)), Delete(1, Index(7378697629483820647)), Type(1, Index(3689348814741910324), 'b'), Type(1, Index(3074457345618258603), 'a'), Sync(1, 0)]

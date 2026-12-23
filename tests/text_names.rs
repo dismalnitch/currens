@@ -3,7 +3,6 @@
 //! sent with the step, and each writer the user it writes for. Read back
 //! from the history and for the undo menu.
 
-use currens::text::serde_json::{Map, json};
 use currens::text::{Action, Changes, MapId, Step, Doc, Value};
 
 fn send(made: &Changes, to: &mut Doc) {
@@ -25,9 +24,7 @@ fn step(writer: &str, user: Option<&str>, code: Option<&str>) -> Step {
 fn a_step_says_what_it_was_and_who_for_on_every_replica() {
     let mut a = Doc::new_for("ana@phone", "ana");
     let mut b = Doc::new_for("bo@laptop", "bo");
-    let mut data = Map::new();
-    data.insert("strokes".into(), json!(3));
-    let action = Action::new("title.add").text("Add title").data(data);
+    let action = Action::new("title.add").text("Add title").data(&[3, 0, 255]);
     a.begin_group_named(action.clone());
     let one = a.content_mut().insert(0, "Night").unwrap();
     let two = a

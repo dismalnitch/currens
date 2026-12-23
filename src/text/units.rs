@@ -1,6 +1,5 @@
 //! Counting and seeking by unit (#31): words, sentences, paragraphs, for
-//! the whole text, any range, and each section of the outline, in byte
-//! offsets. Each is a seek in the rope's tree, O(log n) whatever the count,
+//! the whole text or any range, in byte offsets. Each is a seek in the rope's tree, O(log n) whatever the count,
 //! so they're the base for vim motions with counts (`3)`, `500}`).
 //!
 //! The text's measure must count the unit: a `Doc<Units>` counts every
@@ -8,14 +7,14 @@
 //! doesn't count panics, as asking its rope does.
 //!
 //! Units are numbered from 0 in order of their starts. "Units in a range"
-//! are those that start in it, so a word straddling a section's start is
+//! are those that start in it, so a word straddling an end of the range is
 //! counted where it starts.
 
 use std::ops::Range;
 
 use meitar::{Measure, Unit};
 
-use crate::text::{SectionId, TextError, TextRef};
+use crate::text::{TextError, TextRef};
 
 impl<M: Measure> TextRef<'_, M> {
     /// How many of `unit` the text holds.
@@ -38,13 +37,6 @@ impl<M: Measure> TextRef<'_, M> {
             }
         };
         before(range.end) - before(range.start)
-    }
-
-    /// How many of `unit` start in section `id` (its subsections too): a
-    /// chapter's word count, say. `None` if there's no such section now.
-    pub fn section_count(&self, id: SectionId, unit: Unit) -> Option<usize> {
-        let range = self.section_range(id)?;
-        Some(self.starts_in(range, unit))
     }
 
     /// How many of `unit` start before byte `at`: the number of the unit
@@ -107,30 +99,5 @@ impl<M: Measure> TextRef<'_, M> {
     pub fn prev_start(&self, at: usize, unit: Unit, n: usize) -> Result<Option<usize>, TextError> {
         let k = self.units_before(at, unit)?;
         Ok(k.checked_sub(n).and_then(|i| self.unit_start(i, unit)))
-    }
-
-    /// Each section the text shows, in order, and how many of `unit`
-    /// start in it: every chapter's or scene's word count.
-    ///
-    /// One pass over the outline: each section runs to the next at its
-    /// level or above, found from the end with a stack.
-    pub fn section_counts(&self, unit: Unit) -> Vec<(SectionId, usize)> {
-        let sections = self.sections();
-        let mut ends = vec![self.len(); sections.len()];
-        let mut after: Vec<(u8, usize)> = Vec::new();
-        for (k, s) in sections.iter().enumerate().rev() {
-            while after.last().is_some_and(|&(level, _)| level > s.level) {
-                after.pop();
-            }
-            if let Some(&(_, at)) = after.last() {
-                ends[k] = at;
-            }
-            after.push((s.level, s.at));
-        }
-        sections
-            .iter()
-            .zip(ends)
-            .map(|(s, end)| (s.id, self.starts_in(s.at..end, unit)))
-            .collect()
     }
 }

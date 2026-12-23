@@ -48,13 +48,12 @@ use std::ops::Range;
 use meitar::sumtree::cursor::Bias;
 use meitar::sumtree::{Item, SeekTarget, SumTree, Summary};
 
-use crate::blocks::Blocks;
+use crate::items::{Element, Items};
 use crate::oplog::Log;
 use crate::graves::{Graves, Unknown};
 use crate::ids::{Identities, Ids};
 use crate::key::Key;
 use crate::oplog::{Kind, Lv, Op};
-use crate::recent::Recent;
 
 /// Ids at or above this name items of the base document, by position.
 pub(crate) const BASE_ITEM: usize = 1 << 62;
@@ -63,8 +62,8 @@ pub(crate) const UNDERWATER: usize = 1 << 61;
 
 /// A plain change to a document: what the walk produces, in the order to
 /// apply them. A run of typing, or of deleting, comes out as one change.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Change<'a, T> {
+#[derive(Debug, PartialEq)]
+pub enum Change<'a, T: Element> {
     /// `items` go in at `pos`. They're the items of events
     /// `first..first + items.len()`, borrowed from the log. An item always
     /// comes back as its own event, so anything keyed to it, an anchor, say,
@@ -72,49 +71,39 @@ pub enum Change<'a, T> {
     /// than make new ones.
     Insert {
         pos: usize,
-        items: &'a [T],
+        items: Items<'a, T>,
         first: Lv,
     },
     /// The items in `range` go.
     Delete { range: Range<usize> },
-    /// The items in `range` move to `to`, a position in the document as it
-    /// was before the move (outside the range), as `Rope::move_range` moves
-    /// text. They're the same items, somewhere else: anything keyed to
-    /// them goes with them.
-    Move { range: Range<usize>, to: usize },
-    /// Item `item` now starts a section at `level` (0: no section). It's at
+    /// Item `item` is now marked with `level` (0: not marked). It's at
     /// `pos`, if it shows. The document's items don't change: this is for
-    /// whatever keeps its outline (see [`Accountant`](crate::Accountant)).
+    /// whatever keeps its marks (see [`Accountant`](crate::Accountant)).
     Mark {
         item: Lv,
         pos: Option<usize>,
         level: u8,
     },
-    /// Move or mark `op` was discarded: it lost to `lost_to` (none: it was
-    /// inert from the start), done at the same time. Its items are at
-    /// `ranges` now. The document's items don't change: this is for
+    /// Mark `op` was discarded: it lost to `lost_to`, made at the same
+    /// time. Its item is at `ranges` now, if it shows. The document's items don't change: this is for
     /// whoever should hear about it (see [`Sequence::lost`]).
     Lost {
         op: Lv,
-        lost_to: Option<Lv>,
+        lost_to: Lv,
         ranges: Vec<Range<usize>>,
     },
 }
 
-impl<T> Clone for Change<'_, T> {
+impl<T: Element> Clone for Change<'_, T> {
     fn clone(&self) -> Self {
         match self {
             Change::Insert { pos, items, first } => Change::Insert {
                 pos: *pos,
-                items,
+                items: *items,
                 first: *first,
             },
             Change::Delete { range } => Change::Delete {
                 range: range.clone(),
-            },
-            Change::Move { range, to } => Change::Move {
-                range: range.clone(),
-                to: *to,
             },
             Change::Mark { item, pos, level } => Change::Mark {
                 item: *item,
@@ -134,56 +123,41 @@ impl<T> Clone for Change<'_, T> {
     }
 }
 
-/// A document changes can be applied to: anything that can put items in,
-/// take them out, and move them. Positions count items. This is all the
+/// A document changes can be applied to: anything that can put items in
+/// and take them out. Positions count items. This is all the
 /// CRDT asks of a document; it keeps everything else itself (see
 /// [`Accountant`](crate::Accountant)).
 ///
 /// A text buffer counting bytes, say, maps positions to its own offsets.
-pub trait Sequence<T> {
+pub trait Sequence<T: Element> {
     /// `items` go in at `pos`.
-    fn insert(&mut self, pos: usize, items: &[T]);
+    fn insert(&mut self, pos: usize, items: Items<'_, T>);
     /// The items in `range` go.
     fn delete(&mut self, range: Range<usize>);
-    /// The items in `range` move to `to`, a position before the move,
-    /// outside the range: the same items, somewhere else.
-    fn move_range(&mut self, range: Range<usize>, to: usize);
-    /// Move or mark `op` was discarded, losing to `lost_to` (none: it was
-    /// inert from the start), done at the same time; its items are at
-    /// `ranges`. Nothing changes: a document that tells its user does it
-    /// here.
-    fn lost(&mut self, op: Lv, lost_to: Option<Lv>, ranges: &[Range<usize>]) {
+    /// Mark `op` was discarded, losing to `lost_to`, made at the same time;
+    /// its item is at `ranges`. Nothing changes: a document that tells its
+    /// user does it here.
+    fn lost(&mut self, op: Lv, lost_to: Lv, ranges: &[Range<usize>]) {
         let _ = (op, lost_to, ranges);
     }
 }
 
-impl<T: Clone> Sequence<T> for Vec<T> {
-    fn insert(&mut self, pos: usize, items: &[T]) {
-        self.splice(pos..pos, items.iter().cloned());
+impl<T: Element> Sequence<T> for Vec<T> {
+    fn insert(&mut self, pos: usize, items: Items<'_, T>) {
+        self.splice(pos..pos, items.iter());
     }
 
     fn delete(&mut self, range: Range<usize>) {
         self.drain(range);
     }
-
-    fn move_range(&mut self, range: Range<usize>, to: usize) {
-        let moved: Vec<T> = self.drain(range.clone()).collect();
-        let at = if to > range.start {
-            to - range.len()
-        } else {
-            to
-        };
-        self.splice(at..at, moved);
-    }
 }
 
-impl<T> Change<'_, T> {
+impl<T: Element> Change<'_, T> {
     /// Applies this change to `doc`.
     pub fn apply(&self, doc: &mut impl Sequence<T>) {
         match self {
-            Change::Insert { pos, items, .. } => doc.insert(*pos, items),
+            Change::Insert { pos, items, .. } => doc.insert(*pos, *items),
             Change::Delete { range } => doc.delete(range.clone()),
-            Change::Move { range, to } => doc.move_range(range.clone(), *to),
             // A mark changes no items.
             Change::Mark { .. } => {}
             Change::Lost {
@@ -197,42 +171,22 @@ impl<T> Change<'_, T> {
 
 /// The walk's output as it's made: each change joins the one before it
 /// when it carries on its run.
-pub(crate) struct Changes<'a, T> {
+pub(crate) struct Changes<'a, T: Element> {
     log: Log<'a, T>,
     pub(crate) out: Vec<Change<'a, T>>,
     /// The identities of the document the changes make, if they're being
     /// kept, and which item each new delete removed, where known.
     pub(crate) ids: Option<Ids>,
     pub(crate) learned: Vec<(Lv, Lv)>,
-    /// The moved blocks of the document the changes make, when the log has
-    /// moves (see `blocks.rs`).
-    pub(crate) blocks: Option<Blocks>,
-    /// Every change asked for, as asked, before any are joined up: so a
-    /// debug build can check two windows ask for the same.
-    #[cfg(all(debug_assertions, not(feature = "perf")))]
-    pub(crate) calls: Vec<Call>,
 }
 
-/// A change as asked for: see `Changes::calls`.
-#[cfg(all(debug_assertions, not(feature = "perf")))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Call {
-    Insert(usize, Lv, usize),
-    Mark(Lv, Option<usize>, u8),
-    Move(Range<usize>, usize),
-    Delete(usize, usize),
-}
-
-impl<'a, T: Clone> Changes<'a, T> {
+impl<'a, T: Element> Changes<'a, T> {
     pub(crate) fn new(log: Log<'a, T>) -> Self {
         Changes {
             log,
             out: Vec::new(),
             ids: None,
             learned: Vec::new(),
-            blocks: None,
-            #[cfg(all(debug_assertions, not(feature = "perf")))]
-            calls: Vec::new(),
         }
     }
 
@@ -243,8 +197,6 @@ impl<'a, T: Clone> Changes<'a, T> {
 
     /// The items of events `lv..lv + n`, one run in the log, go in at `pos`.
     pub(crate) fn insert_run(&mut self, pos: usize, lv: Lv, n: usize) {
-        #[cfg(all(debug_assertions, not(feature = "perf")))]
-        self.calls.push(Call::Insert(pos, lv, n));
         if let Some(ids) = &mut self.ids {
             ids.insert(pos, lv, n);
         }
@@ -274,30 +226,18 @@ impl<'a, T: Clone> Changes<'a, T> {
         });
     }
 
-    /// Item `item`, at `pos` if it shows, starts a section at `level`.
+    /// Item `item`, at `pos` if it shows, is marked with `level`.
     pub(crate) fn mark(&mut self, item: Lv, pos: Option<usize>, level: u8) {
-        #[cfg(all(debug_assertions, not(feature = "perf")))]
-        self.calls.push(Call::Mark(item, pos, level));
         self.out.push(Change::Mark { item, pos, level });
     }
 
-    /// Move or mark `op` was discarded.
-    pub(crate) fn lost(&mut self, op: Lv, lost_to: Option<Lv>, ranges: Vec<Range<usize>>) {
+    /// Mark `op` was discarded.
+    pub(crate) fn lost(&mut self, op: Lv, lost_to: Lv, ranges: Vec<Range<usize>>) {
         self.out.push(Change::Lost {
             op,
             lost_to,
             ranges,
         });
-    }
-
-    /// The items in `range` move to `to`.
-    pub(crate) fn move_range(&mut self, range: Range<usize>, to: usize) {
-        #[cfg(all(debug_assertions, not(feature = "perf")))]
-        self.calls.push(Call::Move(range.clone(), to));
-        if let Some(ids) = &mut self.ids {
-            ids.move_range(range.clone(), to);
-        }
-        self.out.push(Change::Move { range, to });
     }
 
     /// The item at `pos` goes.
@@ -307,8 +247,6 @@ impl<'a, T: Clone> Changes<'a, T> {
 
     /// The item at `pos` goes, `n` times over: the `n` items from `pos`.
     pub(crate) fn delete_run(&mut self, pos: usize, n: usize) {
-        #[cfg(all(debug_assertions, not(feature = "perf")))]
-        self.calls.push(Call::Delete(pos, n));
         if let Some(ids) = &mut self.ids {
             ids.remove(pos..pos + n);
         }
@@ -479,7 +417,7 @@ pub(crate) struct Stats {
     pub checkouts: usize,
 }
 
-struct Walk<'a, T> {
+struct Walk<'a, T: Element> {
     log: Log<'a, T>,
     records: SumTree<Record>,
     /// The prepare version, as its latest events.
@@ -516,7 +454,7 @@ struct Walk<'a, T> {
     marks: HashMap<usize, ((u64, (&'a str, u64)), Lv)>,
 }
 
-impl<'a, T: Clone> Log<'a, T> {
+impl<'a, T: Element> Log<'a, T> {
     /// Lays a [`line`](Self::line)'s events onto `graves`, each as its
     /// author saw it, with the changes they make if `out`. [`Unknown`] if
     /// an undelete's item isn't one `graves` holds as removed by its delete
@@ -545,6 +483,16 @@ impl<'a, T: Clone> Log<'a, T> {
                     graves.insert(pos, lv, n);
                     if let Some(out) = out.as_deref_mut() {
                         out.insert_run(pos, lv, n);
+                    }
+                }
+                Op::Delete { pos } if n > 1 && self.view().backspaces(lv) => {
+                    for (x, pos) in (lv..lv + n).zip((0..=pos).rev()) {
+                        let (item, _) = graves.delete(pos, x, 1)[0];
+                        removed.push((x, item, 1));
+                        if let Some(out) = out.as_deref_mut() {
+                            out.learned.push((x, item));
+                            out.delete_run(pos, 1);
+                        }
                     }
                 }
                 Op::Delete { pos } => {
@@ -593,8 +541,7 @@ impl<'a, T: Clone> Log<'a, T> {
                         out.mark(graves.item(pos), Some(pos), level);
                     }
                 }
-                Op::Aside(_) | Op::Elsewhere => {}
-                Op::Move { .. } | Op::Undo { .. } => return Err(Unknown),
+                Op::Elsewhere => {}
             }
         }
         Ok(())
@@ -611,7 +558,7 @@ impl<'a, T: Clone> Log<'a, T> {
 
 }
 
-impl<'a, T: Clone> Log<'a, T> {
+impl<'a, T: Element> Log<'a, T> {
     /// The changes that bring a document holding version `from` up to
     /// everything in `from` and `to`, in the order to apply them.
     pub fn changes(&self, from: &[Lv], to: &[Lv]) -> Vec<Change<'a, T>> {
@@ -629,7 +576,7 @@ impl<'a, T: Clone> Log<'a, T> {
 
     /// The changes, and what finding them cost.
     pub(crate) fn walk(&self, from: &[Lv], to: &[Lv]) -> (Vec<Change<'a, T>>, Stats) {
-        let (out, stats) = self.walk_into(from, to, false, None, None);
+        let (out, stats) = self.walk_into(from, to, false, None);
         (out.out, stats)
     }
 
@@ -637,7 +584,7 @@ impl<'a, T: Clone> Log<'a, T> {
     /// its document's [`Identities`], at `from`: they're used to bring back
     /// items an undo revives, and brought up to date with the changes.
     pub fn changes_with(&self, from: &[Lv], to: &[Lv], ids: &mut Identities) -> Vec<Change<'a, T>> {
-        let (out, _) = self.walk_into(from, to, true, Some(ids), None);
+        let (out, _) = self.walk_into(from, to, true, Some(ids));
         if let Some(new) = out.ids {
             ids.ids = new;
         }
@@ -647,8 +594,8 @@ impl<'a, T: Clone> Log<'a, T> {
         out.out
     }
 
-    /// The changes, as [`changes_with`](Self::changes_with), keeping the
-    /// document's moved blocks as well: the [`Accountant`]'s way.
+    /// The changes, as [`changes_with`](Self::changes_with), the
+    /// [`Accountant`]'s way.
     ///
     /// [`Accountant`]: crate::Accountant
     ///
@@ -662,11 +609,7 @@ impl<'a, T: Clone> Log<'a, T> {
         to: &[Lv],
         line: Option<&[Range<Lv>]>,
         ids: &mut Identities,
-        blocks: &mut Blocks,
-        recent: &Recent,
     ) -> Vec<Change<'a, T>> {
-        // A log with moves keeps moved blocks too: the walk's.
-        let line = line.filter(|_| !self.has_moves());
         let any = |line: &[Range<Lv>], kind: Kind| line.iter().any(|s| self.kind(s.start) == kind);
         if let Some(line) = line
             && any(line, Kind::Undelete)
@@ -681,7 +624,7 @@ impl<'a, T: Clone> Log<'a, T> {
                 // debug build down.
                 #[cfg(all(debug_assertions, not(feature = "perf")))]
                 if line.iter().map(|s| s.len()).sum::<usize>() <= 1000 {
-                    let (walked, _) = self.walk_into_kept(from, to, Some(ids), Some(blocks), Some(recent));
+                    let (walked, _) = self.walk_into(from, to, true, Some(ids));
                     let runs = |c: &Changes<'_, T>| c.ids.as_ref().expect("kept").runs().collect::<Vec<_>>();
                     assert_eq!(runs(&out), runs(&walked), "laid as walked");
                     let marks = |c: &Changes<'_, T>| {
@@ -702,12 +645,9 @@ impl<'a, T: Clone> Log<'a, T> {
             }
         }
         let before = ids.ids.clone();
-        let (out, _) = self.walk_into_kept(from, to, Some(ids), Some(blocks), Some(recent));
+        let (out, _) = self.walk_into(from, to, true, Some(ids));
         if let Some(new) = out.ids {
             ids.ids = new;
-        }
-        if let Some(new) = out.blocks {
-            *blocks = new;
         }
         ids.learn(out.learned);
         // The graves kept up, or dropped: a merge of concurrent edits can
@@ -751,7 +691,7 @@ impl<'a, T: Clone> Log<'a, T> {
 
     /// Which insert each item at `version` came from.
     pub(crate) fn ids_at(&self, version: &[Lv]) -> Ids {
-        self.walk_into(&[], version, true, None, None)
+        self.walk_into(&[], version, true, None)
             .0
             .ids
             .expect("a walk from nothing keeps identities")
@@ -766,12 +706,7 @@ impl<'a, T: Clone> Log<'a, T> {
         to: &[Lv],
         keep_ids: bool,
         known: Option<&Identities>,
-        known_blocks: Option<&Blocks>,
     ) -> (Changes<'a, T>, Stats) {
-        if self.has_moves() {
-            let known = known.map(|k| &k.ids);
-            return self.walk_moves(from, to, keep_ids, known, known_blocks, None);
-        }
         let mut out = Changes::new(self.view());
         // What to replay, and the base: a version every replayed event
         // includes whole, so none of it is ever retreated.
@@ -840,24 +775,24 @@ impl<'a, T: Clone> Log<'a, T> {
                             Op::Delete { pos } => {
                                 // Applied as they stand, to the document
                                 // whose identities are being kept.
+                                let back = n > 1 && self.backspaces(lv);
+                                let pos = if back { pos + 1 - n } else { pos };
                                 if let Some(ids) = &out.ids {
+                                    let at = |k| if back { pos + n - 1 - k } else { pos + k };
                                     let gone: Vec<(Lv, Lv)> =
-                                        (0..n).map(|k| (lv + k, ids.get(pos + k))).collect();
+                                        (0..n).map(|k| (lv + k, ids.get(at(k)))).collect();
                                     out.learned.extend(gone);
                                 }
                                 out.delete_run(pos, n)
                             }
-                            Op::Undelete { .. } | Op::Undo { .. } => {
+                            Op::Undelete { .. } => {
                                 unreachable!("an undo is never critical")
-                            }
-                            Op::Move { .. } => {
-                                unreachable!("a log with moves takes the moves path")
                             }
                             Op::Mark { pos, level } => {
                                 let item = out.ids.as_ref().expect("kept for marks").get(pos);
                                 out.mark(item, Some(pos), level);
                             }
-                            Op::Aside(_) | Op::Elsewhere => {}
+                            Op::Elsewhere => {}
                         }
                     }
                     let last = lv + n - 1;
@@ -906,225 +841,6 @@ impl<'a, T: Clone> Log<'a, T> {
     /// Whether any event is a mark.
     fn has_marks(&self) -> bool {
         self.ops_seen().any(|(_, op)| matches!(op, crate::oplog::RunOp::Mark { .. }))
-    }
-
-    /// Whether any event is a move: if not, the walk needn't know about
-    /// blocks at all.
-    fn has_moves(&self) -> bool {
-        self.ops_seen().any(|(_, op)| matches!(op, crate::oplog::RunOp::Move { .. }))
-    }
-
-    /// Whether `from` or `to` holds a range move: then a merge replays
-    /// from nothing (#61, see `walk_moves`).
-    fn range_moves_in(&self, from: &[Lv], to: &[Lv]) -> bool {
-        let moves: Vec<Lv> = self
-            .ops_seen()
-            .filter(|(_, op)| matches!(op, crate::oplog::RunOp::Move { .. }))
-            .map(|(i, _)| self.graph.entries[i].start)
-            .collect();
-        if moves.is_empty() {
-            return false;
-        }
-        let (f, t) = (self.closure(from), self.closure(to));
-        moves.iter().any(|&m| f[m] || t[m])
-    }
-
-    /// The walk, as the accountant asks: identities kept, and with moves,
-    /// the blocks too, and the base's books found from the `recent` ones.
-    fn walk_into_kept(
-        &self,
-        from: &[Lv],
-        to: &[Lv],
-        known: Option<&Identities>,
-        known_blocks: Option<&Blocks>,
-        recent: Option<&Recent>,
-    ) -> (Changes<'a, T>, Stats) {
-        if self.has_moves() {
-            let known = known.map(|k| &k.ids);
-            return self.walk_moves(from, to, true, known, known_blocks, recent);
-        }
-        self.walk_into(from, to, true, known, known_blocks)
-    }
-
-    /// The identities and blocks of the document at `version`: from the
-    /// latest of the `recent` books at or before it, walked forward, or
-    /// from nothing.
-    fn books_at(&self, version: &[Lv], recent: Option<&Recent>) -> (Option<Ids>, Blocks) {
-        if let Some(recent) = recent {
-            if let Some(kept) = recent.at(version) {
-                return (Some(kept.ids.clone()), kept.blocks.clone());
-            }
-            let holds = self.closure(version);
-            if let Some(kept) = recent.latest_within(|lv| holds[lv]) {
-                // Its base is at or before the kept version, and before
-                // `version`: each walk back starts earlier, so this ends.
-                let (o, _) = self.walk_moves(
-                    &kept.version,
-                    version,
-                    true,
-                    Some(&kept.ids),
-                    Some(&kept.blocks),
-                    Some(recent),
-                );
-                return (o.ids, o.blocks.unwrap_or_default());
-            }
-        }
-        let (o, _) = self.walk_moves(&[], version, true, None, None, None);
-        (o.ids, o.blocks.unwrap_or_default())
-    }
-
-    /// The walk, for a log with moves. Where nothing is concurrent, events
-    /// apply as they are, and the document's moved blocks are kept up to
-    /// date by position (see `blocks.rs`). Between, each stretch is merged
-    /// the simple walk's way, from the document where it starts, whose
-    /// identities and blocks are known by then; the first, from the base,
-    /// finds them if they aren't: from the `recent` books (see `recent.rs`),
-    /// or from nothing.
-    fn walk_moves(
-        &self,
-        from: &[Lv],
-        to: &[Lv],
-        _keep_ids: bool,
-        known: Option<&Ids>,
-        _known_blocks: Option<&Blocks>,
-        recent: Option<&Recent>,
-    ) -> (Changes<'a, T>, Stats) {
-        let mut out = Changes::new(self.view());
-        let (old, new, base) = self.conflict(from, to);
-        // With a range move in what's merged, a window starts from nothing
-        // (#61): it replays everything up to where it opens as events the
-        // document already has. A window from a later start has one record
-        // per item that shows, by root; the full replay also has the
-        // tombstones, the originals moves took, and every record's own
-        // origins. Without moves none of that matters, as Eg-walker shows.
-        // With them it does: an insert a move redirects into its copies
-        // gets origins that aren't next to each other, so placing it
-        // passes over records its author never saw, old tombstones
-        // included; and a spot's right origin can be an original a move
-        // took, which a later start has only at its copy. Critical
-        // stretches still apply as they are. Range moves are legacy since
-        // #68, so the cost falls only on histories made before it.
-        let exact = self.range_moves_in(from, to);
-        // A window works by identity, so they're always kept here.
-        out.ids = Some(match known {
-            Some(known) => known.clone(),
-            None if from.is_empty() => Ids::default(),
-            None => self.ids_at(from),
-        });
-        out.blocks = Some(Blocks::default());
-        if new.is_empty() {
-            return (out, Stats::default());
-        }
-        let order: Vec<(Range<Lv>, bool)> = old
-            .iter()
-            .map(|span| (span.clone(), false))
-            .chain(new.iter().map(|span| (span.clone(), true)))
-            .collect();
-        let critical = self.critical_points(&order, &old, &new, &base);
-        let mut critical = critical.iter().peekable();
-        // Deletes an undo in the replay brings back, and moves one cancels:
-        // the window must start before them, where their items still show
-        // (or show where they were).
-        let revived: HashSet<Lv> = order
-            .iter()
-            .flat_map(|(span, _)| span.clone())
-            .filter_map(|lv| self.needs_replayed(lv))
-            .collect();
-        let old_len: usize = old.iter().map(|span| span.len()).sum();
-        // Where the window starts, if it hasn't, and whether the books so
-        // far are the document's there.
-        let mut start = base.clone();
-        let mut fresh = old_len == 0;
-        let mut window: Option<crate::merge::Window> = None;
-        let mut at = 0;
-        for (span, output) in order {
-            let mut lv = span.start;
-            while lv < span.end {
-                // The stretch from here that's all critical, or none of it.
-                while critical.next_if(|c| c.end <= at).is_some() {}
-                let (mut is_critical, until) = match critical.peek() {
-                    Some(c) if c.start <= at => (true, c.end),
-                    Some(c) => (false, c.start),
-                    None => (false, usize::MAX),
-                };
-                let mut n = (span.end - lv).min(until - at);
-                if is_critical && let Some(r) = (lv..lv + n).find(|d| revived.contains(d)) {
-                    n = r - lv;
-                    if n == 0 {
-                        is_critical = false;
-                        n = 1;
-                    }
-                }
-                if is_critical && output && window.is_none() {
-                    self.apply_critical(lv, n, &mut out);
-                    start = vec![lv + n - 1];
-                    fresh = true;
-                } else {
-                    // Once open, a window runs to the end.
-                    let w = window.get_or_insert_with(|| {
-                        if exact {
-                            // From nothing, with what the document has
-                            // to here: everything up to the start.
-                            let mut w = crate::merge::Window::new(&Ids::default());
-                            for span in self.closure_spans(&start) {
-                                for e in span {
-                                    w.step(e, false);
-                                }
-                            }
-                            return w;
-                        }
-                        let ids = if fresh {
-                            out.ids.clone().expect("kept")
-                        } else {
-                            self.books_at(&start, recent).0.expect("kept")
-                        };
-                        crate::merge::Window::new(&ids)
-                    });
-                    for k in 0..n {
-                        w.step(lv + k, output);
-                    }
-                }
-                lv += n;
-                at += n;
-            }
-        }
-        if let Some(w) = window.take() {
-            w.close(self.view(), &mut out);
-        }
-        out.blocks = Some(Blocks::default());
-        (out, Stats::default())
-    }
-
-    /// Applies events `lv..lv + n`, one run in the log, each of which saw
-    /// everything before it and is seen by everything after: their
-    /// positions are final.
-    fn apply_critical(&self, lv: Lv, n: usize, out: &mut Changes<'_, T>) {
-        match self.op(lv) {
-            Op::Insert { pos, .. } => out.insert_run(pos, lv, n),
-            Op::Delete { pos } => {
-                // Deleting forward: each removes what's moved up to `pos`.
-                if let Some(ids) = &out.ids {
-                    let gone: Vec<(Lv, Lv)> = (0..n).map(|k| (lv + k, ids.get(pos + k))).collect();
-                    out.learned.extend(gone);
-                }
-                out.delete_run(pos, n);
-            }
-            Op::Undelete { .. } | Op::Undo { .. } => unreachable!("an undo is never critical"),
-            Op::Mark { pos, level } => {
-                let item = out.ids.as_ref().expect("kept for marks").get(pos);
-                out.mark(item, Some(pos), level);
-            }
-            Op::Aside(_) | Op::Elsewhere => {}
-            Op::Move { pos, len, to } => {
-                debug_assert_eq!(n, 1, "moves don't run");
-                // Nothing else is going on: it moves what it names.
-                if len > 0 && !(pos..=pos + len).contains(&to) {
-                    out.move_range(pos..pos + len, to);
-                } else {
-                    out.lost(lv, None, Vec::new());
-                }
-            }
-        }
     }
 
     /// Where a replay is critical, as ranges of places in it: each event
@@ -1214,14 +930,13 @@ impl<'a, T: Clone> Log<'a, T> {
         }
         // Never at an undelete, nor anywhere from the delete it undoes to
         // it: a fresh start forgets the records, and the item it brings
-        // back must still have one. The same for an undo, from the move it
-        // undoes (#30).
+        // back must still have one.
         let mut forbidden: Vec<Range<usize>> = Vec::new();
         let mut at = 0;
         for (span, _) in order {
-            if matches!(self.kind(span.start), Kind::Undelete | Kind::Undo) {
+            if self.kind(span.start) == Kind::Undelete {
                 for (k, u) in span.clone().enumerate() {
-                    let d = self.needs_replayed(u).expect("an undo needs something");
+                    let d = self.undeleted(u);
                     let from = replayed_at(d, at + k).expect("a merge replays what an undo needs");
                     forbidden.push(from..at + k + 1);
                 }
@@ -1232,7 +947,7 @@ impl<'a, T: Clone> Log<'a, T> {
     }
 }
 
-impl<'a, T: Clone> Walk<'a, T> {
+impl<'a, T: Element> Walk<'a, T> {
     /// A walk whose prepare version is `base`, with the document there as
     /// the placeholder.
     fn new(log: Log<'a, T>, base: Vec<Lv>, base_ids: Option<Ids>) -> Self {
@@ -1260,7 +975,7 @@ impl<'a, T: Clone> Walk<'a, T> {
     }
 }
 
-impl<'a, T: Clone> Walk<'a, T> {
+impl<'a, T: Element> Walk<'a, T> {
     fn step(&mut self, lv: Lv, out: Option<&mut Changes<'a, T>>) {
         self.replayed += 1;
         self.stepped += 1;
@@ -1280,11 +995,8 @@ impl<'a, T: Clone> Walk<'a, T> {
             Op::Insert { pos, .. } => self.insert(lv, pos, out),
             Op::Delete { pos } => self.delete(lv, pos, out),
             Op::Undelete { target } => self.undelete(target, out),
-            Op::Move { .. } | Op::Undo { .. } => {
-                unreachable!("a log with moves takes the moves path")
-            }
             Op::Mark { pos, level } => self.mark(lv, pos, level, out),
-            Op::Aside(_) | Op::Elsewhere => {}
+            Op::Elsewhere => {}
         }
         self.prepared = vec![lv];
     }
@@ -1308,14 +1020,16 @@ impl<'a, T: Clone> Walk<'a, T> {
         let rest = lv + 1..lv + n;
         let done = match self.log.kind(lv) {
             Kind::Insert => self.carry_on_typing(lv, n - 1, out.as_deref_mut()),
+            // One at a time: each is before the last.
+            Kind::Delete if self.log.backspaces(lv) => false,
             Kind::Delete => {
                 self.carry_on_deleting(lv, n - 1, out.as_deref_mut());
                 true
             }
             // Not this text's: nothing to do for the rest either.
-            Kind::Elsewhere | Kind::Set | Kind::Remove | Kind::Values | Kind::Tree => true,
+            Kind::Elsewhere | Kind::Set | Kind::Remove | Kind::Values | Kind::Tree | Kind::Nothing => true,
             // One at a time.
-            Kind::Undelete | Kind::Move | Kind::Mark | Kind::Undo | Kind::Aside => false,
+            Kind::Undelete | Kind::Mark => false,
         };
         if done {
             self.replayed += n - 1;
@@ -1528,7 +1242,7 @@ impl<'a, T: Clone> Walk<'a, T> {
             }
             // A mark shows nothing and hides nothing, and a range isn't the
             // text's.
-            if matches!(kind, Kind::Mark | Kind::Aside | Kind::Elsewhere) {
+            if matches!(kind, Kind::Mark | Kind::Elsewhere) {
                 i += 1;
                 continue;
             }
@@ -1869,7 +1583,7 @@ impl<'a, T: Clone> Walk<'a, T> {
             // Made without seeing the latest: overruled.
             if let Some(out) = out {
                 let ranges = lost(self);
-                out.lost(lv, Some(winner), ranges);
+                out.lost(lv, winner, ranges);
             }
             return;
         }
@@ -1884,7 +1598,7 @@ impl<'a, T: Clone> Walk<'a, T> {
                 && !self.log.contains(&[lv], was)
             {
                 let ranges = pos.map(|p| vec![p..p + 1]).unwrap_or_default();
-                out.lost(was, Some(lv), ranges);
+                out.lost(was, lv, ranges);
             }
         }
     }
@@ -2058,7 +1772,7 @@ pub(crate) fn cmp_right(a: Option<&Key>, b: Option<&Key>) -> Ordering {
 }
 
 /// Orders two ids by the log's tie-break, for the reference to share.
-pub(crate) fn tie_break<T>(log: Log<'_, T>, a: Lv, b: Lv) -> Ordering {
+pub(crate) fn tie_break<T: Element>(log: Log<'_, T>, a: Lv, b: Lv) -> Ordering {
     log.order_key(a).cmp(&log.order_key(b))
 }
 
@@ -2288,7 +2002,7 @@ mod tests {
         // Alice's replica: her own undo.
         let undone = log.add_undelete(alice, &gone, gone[0] - 2..=gone[0]);
         let mut mine = ids.clone();
-        let (out, stats) = log.view().walk_into(&gone, &undone, true, Some(&mine), None);
+        let (out, stats) = log.view().walk_into(&gone, &undone, true, Some(&mine));
         assert_eq!(stats.checkouts, 0, "local undo");
         drop(out);
         log.view().changes_with(&gone, &undone, &mut mine);
@@ -2300,9 +2014,9 @@ mod tests {
         let both = log.union(&theirs, &gone);
         log.view().changes_with(&theirs, &both, &mut bobs);
         let all = log.union(&both, &undone);
-        let (_, stats) = log.view().walk_into(&both, &all, true, Some(&bobs), None);
+        let (_, stats) = log.view().walk_into(&both, &all, true, Some(&bobs));
         assert_eq!(stats.checkouts, 0, "remote undo");
-        let (_, stats) = log.view().walk_into(&both, &all, false, None, None);
+        let (_, stats) = log.view().walk_into(&both, &all, false, None);
         assert!(stats.checkouts > 0, "without identities, a checkout");
         let mut doc = log.view().checkout(&both);
         for change in log.view().changes_with(&both, &all, &mut bobs) {
@@ -2321,7 +2035,7 @@ mod tests {
             ids.insert(len, v[0], 1);
         }
         let back = log.add_undelete(alice, &v, again[0] - 2..=again[0]);
-        let (_, stats) = log.view().walk_into(&v, &back, true, Some(&ids), None);
+        let (_, stats) = log.view().walk_into(&v, &back, true, Some(&ids));
         assert_eq!(stats.checkouts, 0, "undo after fresh starts");
     }
 
@@ -2347,7 +2061,6 @@ mod tests {
             .map(|c| match c {
                 Change::Insert { items, .. } => items.len(),
                 Change::Delete { .. }
-                | Change::Move { .. }
                 | Change::Mark { .. }
                 | Change::Lost { .. } => 0,
             })
@@ -2416,7 +2129,7 @@ mod tests {
             v
         };
         let mut walked = log.view().checkout(&at);
-        let (out, stats) = log.view().walk_into(&at, &redo, true, Some(books.identities()), None);
+        let (out, stats) = log.view().walk_into(&at, &redo, true, Some(books.identities()));
         for c in out.out {
             c.apply(&mut walked);
         }

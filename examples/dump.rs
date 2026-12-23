@@ -1,4 +1,4 @@
-//! Shows a currens file as JSON: `cargo run --example dump -- book.currens`.
+//! Shows a document's stored chunks as JSON: `cargo run --example dump -- book.currens`.
 //! Items are read as text (`char`).
 
 fn main() {
@@ -10,7 +10,7 @@ fn main() {
         eprintln!("{path}: {e}");
         std::process::exit(1);
     });
-    match currens::file::dump::<char>(&bytes) {
+    match currens::dump::<char>(&bytes) {
         Ok(shown) => println!("{}", serde_json::to_string_pretty(&shown).unwrap()),
         Err(e) => {
             eprintln!("{path}: {e:?}");

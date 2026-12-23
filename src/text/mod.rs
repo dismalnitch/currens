@@ -4,15 +4,15 @@
 //! A text is edited through its handle, a [`TextMut`], in UTF-8 byte
 //! offsets, as an editor would a `str`: [`insert`](TextMut::insert),
 //! [`delete`](TextMut::delete), [`replace`](TextMut::replace),
-//! [`move_text`](TextMut::move_text), and sections with
-//! [`mark_section`](TextMut::mark_section). Every edit is recorded in the
+//! [`move_text`](TextMut::move_text), and numbers put on characters with
+//! [`mark`](TextMut::mark). Every edit is recorded in the
 //! history as it's made, and returns what it did as [`Edit`]s, in
 //! [`Changes`]. [`TextRef`] reads one.
 //!
 //! What stays put through other writers' edits: [`Anchor`]s (carets,
-//! selections, bookmarks), and sections, by [`SectionId`]. A section is an
-//! explicit mark on a character, not syntax in the text, so `#` in code or
-//! `\section` in LaTeX mean nothing here.
+//! selections, bookmarks), and [`Mark`]s. A mark is a number on a
+//! character, which goes where the character goes. What the number means is
+//! the app's to say: a heading's level, say, or a paragraph's kind.
 //!
 //! Things pinned to a text, strokes of ink, say, are in the history with
 //! it: [`pin`](TextMut::pin) one to a span, in a set of the app's, and it
@@ -33,13 +33,13 @@ use std::fmt;
 use std::ops::Range;
 
 pub use crate::Doc;
+use crate::items::Items;
 use crate::{Accountant, Change, Copied, Follow, Lv, Sequence};
 use meitar::Measure;
 pub use meitar::{Plain, Rope, Unit, Units};
 
 mod containers;
 mod isolates;
-mod paragraphs;
 mod piece;
 mod pins;
 mod units;
@@ -48,8 +48,7 @@ mod reconcile;
 
 pub use containers::{Also, Changes, Held, ItemId, ListId, MapId, Parent, Stamp, TextId, TreeId, Written};
 pub use isolates::{Direction, Isolate, IsolateId};
-pub use crate::{Action, ContainerKind, Value, serde_json};
-pub use paragraphs::{Kind, Paragraph};
+pub use crate::{Action, ContainerKind, Value};
 pub use pins::Pin;
 pub(crate) use piece::Piece;
 
@@ -62,10 +61,10 @@ pub enum Edit {
     Insert { at: usize, text: String },
     /// The bytes in `range` went.
     Delete { range: Range<usize> },
-    /// The character `section` names now starts a section at `level` (0:
-    /// none). It's at `at`, if it shows. The text doesn't change.
-    Section {
-        section: SectionId,
+    /// Mark `mark` was made, or its level is now `level` (0: it's taken
+    /// off). It's at `at`, if its character shows. The text doesn't change.
+    Mark {
+        mark: MarkId,
         at: Option<usize>,
         level: u8,
     },
@@ -73,10 +72,8 @@ pub enum Edit {
     /// another writer did. The text doesn't change. Ask
     /// [`TextRef::isolates`] what they are now.
     Isolates,
-    /// A section mark that was discarded: it lost to one made at the same
-    /// time (or did nothing from the start). A range move from a history
-    /// made before moves were a delete and an insert (#68) can be lost too. Where its
-    /// text is now, as the text is at this point in the edits: none if
+    /// A mark that was discarded: it lost to one made at the same
+    /// time. Where its text is now, as the text is at this point in the edits: none if
     /// it's all been deleted. The text doesn't change.
     Lost { ranges: Vec<Range<usize>> },
     /// A hint, safe to ignore: the text at `to` was just moved there from
@@ -103,21 +100,18 @@ pub struct Anchor {
     after: Option<Lv>,
 }
 
-/// Which character starts a section: its identity, through moves, merges
-/// and edits to the heading. Only meaningful to the text it came from.
+/// Which character a mark is on: the mark's identity, through moves, merges
+/// and edits round it. Only meaningful to the text it came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SectionId(Lv);
+pub struct MarkId(Lv);
 
-/// A section, as the text shows it now.
+/// A mark, as the text shows it now: a number on a character.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Section {
-    pub id: SectionId,
-    /// The byte offset of the character that starts it, or (its heading
-    /// deleted) of its place.
+pub struct Mark {
+    pub id: MarkId,
+    /// The byte offset of the character it's on.
     pub at: usize,
     pub level: u8,
-    /// Whether its heading shows, and if not, how it's shown (#19).
-    pub start: crate::Start,
 }
 
 /// A step in the history (#84): one undo's worth of edits.
@@ -131,7 +125,7 @@ pub struct Step {
     pub action: Option<Action>,
 }
 
-/// What came of a message.
+/// What came of some chunks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[must_use = "it says what changed, to redraw, and holds the reply to send back"]
 pub struct Received {
@@ -140,6 +134,9 @@ pub struct Received {
     /// What changed: in the text, and anywhere else in the document. Its
     /// `send` is `None`: nothing was made here.
     pub changes: Changes,
+    /// How many chunks were whole but don't hold what they say, and were
+    /// dropped: something that makes chunks is at fault.
+    pub refused: usize,
 }
 
 /// Why an edit couldn't be made. Nothing changes.
@@ -155,15 +152,10 @@ pub enum TextError {
     },
     /// `at` falls inside a `char`'s UTF-8 encoding.
     NotCharBoundary { at: usize },
-    /// There's no section with that id now.
-    NoSuchSection(SectionId),
     /// There's no isolate with that id now, or it doesn't reach there.
     NoSuchIsolate(IsolateId),
     /// The range takes part of an isolate and not the rest.
     CrossesIsolate,
-    /// The paragraph at `at` has no line break before it to carry a kind:
-    /// it's the text before the first one.
-    NoBreak { at: usize },
     /// There's no map with that id in this document.
     NoSuchMap(MapId),
     /// There's no text with that id in this document.
@@ -190,23 +182,6 @@ pub enum TextError {
     /// A pinned thing's field is keyed by one of currens's own: `start` or
     /// `end` (#6).
     ReservedKey(String),
-    /// A heading's level is 1 to 15.
-    NotAHeadingLevel(u8),
-}
-
-/// Why a message couldn't be read: damaged, or not one of ours. Nothing
-/// changes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BadMessage;
-
-/// Why a file couldn't be opened.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OpenError {
-    /// It doesn't start like a currens file (or a mamre one), or its
-    /// header is damaged.
-    NotAFile,
-    /// It's a format version this one can't read.
-    Version(u8),
 }
 
 impl fmt::Display for TextError {
@@ -219,12 +194,8 @@ impl fmt::Display for TextError {
                 write!(f, "range {start}..{end} is out of bounds for {len} bytes")
             }
             TextError::NotCharBoundary { at } => write!(f, "byte {at} is not a char boundary"),
-            TextError::NoSuchSection(id) => write!(f, "no section {}", id.0),
             TextError::NoSuchIsolate(id) => write!(f, "no isolate {:x} there", id.0),
             TextError::CrossesIsolate => write!(f, "the range takes part of an isolate"),
-            TextError::NoBreak { at } => {
-                write!(f, "the paragraph at byte {at} has no line break before it")
-            }
             TextError::NoSuchMap(_) => write!(f, "no such map in this document"),
             TextError::NoSuchText(_) => write!(f, "no such text in this document"),
             TextError::NoSuchList(_) => write!(f, "no such list in this document"),
@@ -240,31 +211,11 @@ impl fmt::Display for TextError {
             TextError::NotAPin(_) => write!(f, "no such pinned thing in this document"),
             TextError::EmptySpan => write!(f, "a thing is pinned to one character at least"),
             TextError::ReservedKey(key) => write!(f, "{key:?} is a pinned thing's own field"),
-            TextError::NotAHeadingLevel(l) => write!(f, "{l} isn't a heading's level (1 to 15)"),
         }
     }
 }
 
 impl std::error::Error for TextError {}
-
-impl fmt::Display for BadMessage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "a damaged or foreign message")
-    }
-}
-
-impl std::error::Error for BadMessage {}
-
-impl fmt::Display for OpenError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            OpenError::NotAFile => write!(f, "not a currens file"),
-            OpenError::Version(v) => write!(f, "format version {v}, which this can't read"),
-        }
-    }
-}
-
-impl std::error::Error for OpenError {}
 
 /// The rope and its markers, edited by the CRDT's changes, noting each
 /// in bytes. Positions count items: characters and markers.
@@ -283,11 +234,11 @@ impl<M: Measure> Applying<'_, M> {
     }
 
     /// Puts `pieces` in at `pos`. Returns the text among them.
-    fn put(&mut self, pos: usize, pieces: &[Piece]) -> String {
+    fn put(&mut self, pos: usize, pieces: impl Iterator<Item = Piece>) -> String {
         let at = self.byte(pos);
         let mut text = String::new();
-        for (i, piece) in pieces.iter().enumerate() {
-            match *piece {
+        for (i, piece) in pieces.enumerate() {
+            match piece {
                 Piece::Char(c) => {
                     self.markers.inserted(pos + i, 1);
                     text.push(c);
@@ -324,9 +275,9 @@ impl<M: Measure> Applying<'_, M> {
 }
 
 impl<M: Measure> Sequence<Piece> for Applying<'_, M> {
-    fn insert(&mut self, pos: usize, items: &[Piece]) {
+    fn insert(&mut self, pos: usize, items: Items<'_, Piece>) {
         let at = self.byte(pos);
-        let text = self.put(pos, items);
+        let text = self.put(pos, items.iter());
         if !text.is_empty() {
             self.edits.push(Edit::Insert { at, text });
         }
@@ -340,36 +291,9 @@ impl<M: Measure> Sequence<Piece> for Applying<'_, M> {
         }
     }
 
-    fn move_range(&mut self, range: Range<usize>, to: usize) {
-        let bytes = self.byte(range.start)..self.byte(range.end);
-        let to_byte = self.byte(to);
-        let moved = self.take(range.clone());
-        let at = if to > range.start {
-            to - range.len()
-        } else {
-            to
-        };
-        let text = self.put(at, &moved);
-        // Markers alone moving, or text moving only past markers, leaves
-        // the text as it was. Otherwise it's a delete and an insert, as a
-        // move made now is (#68): this is a range move from a history made
-        // before them.
-        if bytes.is_empty() || (bytes.start..=bytes.end).contains(&to_byte) {
-            self.isolates = true;
-        } else {
-            let at = if to_byte > bytes.start {
-                to_byte - bytes.len()
-            } else {
-                to_byte
-            };
-            self.edits.push(Edit::Delete { range: bytes });
-            self.edits.push(Edit::Insert { at, text });
-        }
-    }
-
-    /// A move or mark discarded: where its text is now, in bytes. Only
+    /// A mark discarded: where its text is now, in bytes. Only
     /// markers there is no text; everything deleted, no ranges.
-    fn lost(&mut self, _op: Lv, _lost_to: Option<Lv>, ranges: &[Range<usize>]) {
+    fn lost(&mut self, _op: Lv, _lost_to: Lv, ranges: &[Range<usize>]) {
         let ranges = ranges
             .iter()
             .map(|r| self.byte(r.start)..self.byte(r.end))
@@ -380,7 +304,7 @@ impl<M: Measure> Sequence<Piece> for Applying<'_, M> {
 }
 
 /// The character `item` carries on: the first a chain of moves copied it
-/// from (#68), or itself. A section's id is its heading's root, so it's the
+/// from (#68), or itself. A mark's id is its character's root, so it's the
 /// same through every move.
 fn root(books: &Accountant, item: Lv) -> Lv {
     let mut x = item;
@@ -469,8 +393,8 @@ fn apply<M: Measure>(
     for change in changes {
         if let Change::Mark { item, pos, level } = *change {
             let at = pos.map(|p| rope.char_to_offset(markers.to_char(p)));
-            edits.push(Edit::Section {
-                section: SectionId(root(books, item)),
+            edits.push(Edit::Mark {
+                mark: MarkId(root(books, item)),
                 at,
                 level,
             });
@@ -550,10 +474,6 @@ impl<M: Measure> TextState<M> {
         self.rope.char_to_offset(self.markers.to_char(pos))
     }
 
-    /// The byte at `at`, if there's one.
-    fn byte_at(&self, at: usize) -> Option<u8> {
-        (at < self.len()).then(|| self.rope.slice(at..at + 1).to_string().as_bytes()[0])
-    }
 }
 
 /// A text of a [`Doc`], to read: the content
@@ -612,18 +532,10 @@ impl<'a, M: Measure> TextRef<'a, M> {
         Ok(self.st().rope.slice(range))
     }
 
-    /// The sections the text shows, in order.
-    pub fn sections(&self) -> Vec<Section> {
-        self.doc.sections_of(self.text)
-    }
-
-    /// Where section `id` runs: from its first character to the next
-    /// section at its level or above, or the end. `None` if it isn't a
-    /// section now: unmarked, or its first character deleted and the
-    /// outline's policy folds it (by default a section whose heading is
-    /// deleted stays, headless, at its place).
-    pub fn section_range(&self, id: SectionId) -> Option<Range<usize>> {
-        self.doc.section_range_of(self.text, id)
+    /// The marks the text shows, in order. A mark whose character is
+    /// deleted isn't among them, till an undo brings the character back.
+    pub fn marks(&self) -> Vec<Mark> {
+        self.doc.marks_of(self.text)
     }
 
     /// Where `anchor` is now, in bytes: just before the character that was
@@ -680,8 +592,7 @@ impl<'a, M: Measure> TextMut<'a, M> {
     /// Moves the text in `range` to byte `to` (an offset before the move).
     /// A move is a delete and then an insert of the same text, one undo
     /// step, and that's what the edits say (#68). What's on the text goes
-    /// with it: anchors in it, its sections (with their ids) and paragraph
-    /// kinds, here and on every replica, by a record of where the new text
+    /// with it: anchors in it and marks (with their ids), here and on every replica, by a record of where the new text
     /// came from. Undo brings back the original characters, and with them
     /// everything where it was.
     ///
@@ -700,7 +611,7 @@ impl<'a, M: Measure> TextMut<'a, M> {
 
     /// Makes the text `incoming`, edited outside currens (#35): its content
     /// is matched against the text (see `reconcile.rs`), what matches keeps
-    /// its characters, so their anchors, sections and history, and the
+    /// its characters, so their anchors, marks and history, and the
     /// rest is ordinary edits, made here and recorded. A paragraph moved
     /// elsewhere is moved (a delete and an insert, with what's on it going
     /// along: see [`move_text`](Self::move_text)), not retyped. The edits
@@ -712,69 +623,13 @@ impl<'a, M: Measure> TextMut<'a, M> {
             .expect("reconciling always works")
     }
 
-    /// Makes the character at byte `at` start a section at `level` (0: no
-    /// section). Returns its id, the same through every edit and merge.
-    pub fn mark_section(&mut self, at: usize, level: u8) -> Result<(SectionId, Changes), TextError> {
+    /// Marks the character at byte `at` with `level` (0: takes its mark
+    /// off). A character has one mark or none: when two writers mark one at
+    /// once, one wins everywhere, and the other is told ([`Edit::Lost`]).
+    /// Returns the mark's id, the same through every edit, move and merge.
+    pub fn mark(&mut self, at: usize, level: u8) -> Result<(MarkId, Changes), TextError> {
         let t = self.text;
-        self.doc.local(t, |d| d.mark_section_step(t, at, level))
-    }
-
-    /// Moves section `id`, subsections and all, to byte `to`.
-    ///
-    /// Whole lines move, so lines never run together (#7, question 3):
-    ///
-    /// - Marked on a line's first letter, a section in a text that
-    ///   doesn't end with a newline still ends with one, implied, as in
-    ///   Vim. The last section moved earlier takes the newline before it
-    ///   along to end it; a section moved to the end puts its newline
-    ///   before itself. Two moves, in one step.
-    /// - By paragraph kind, a section starts with its break. Moved to the
-    ///   very start, before a first paragraph with no break of its own,
-    ///   it gives that paragraph one, a plain one, in the same step.
-    pub fn move_section(&mut self, id: SectionId, to: usize) -> Result<Changes, TextError> {
-        let t = self.text;
-        let range = self.doc.section_range_of(t, id).ok_or(TextError::NoSuchSection(id))?;
-        self.doc.local_edits(t, |d| d.move_section_step(t, range, to))
-    }
-
-    /// Moves section `id`, subsections and all, to byte `to`, as a heading
-    /// at `level` (1 to 15): its subsections keep their depth under it,
-    /// going as many levels up or down, though none deeper than 15. For an
-    /// outline that re-levels what it moves (#7, question 2: a setting of
-    /// the editor's); [`move_section`](Self::move_section) keeps levels as
-    /// they are. One step: one undo puts back both where it was and its
-    /// levels. A move to where it is only re-levels it.
-    pub fn move_section_at_level(&mut self, id: SectionId, to: usize, level: u8) -> Result<Changes, TextError> {
-        if !Kind::of(level).is_heading() {
-            return Err(TextError::NotAHeadingLevel(level));
-        }
-        let t = self.text;
-        let range = self.doc.section_range_of(t, id).ok_or(TextError::NoSuchSection(id))?;
-        let was = self
-            .doc
-            .sections_of(t)
-            .into_iter()
-            .find(|s| s.id == id)
-            .map(|s| s.level)
-            .filter(|&l| Kind::of(l).is_heading())
-            .ok_or(TextError::NoSuchSection(id))?;
-        self.doc.st(t).check_at(to)?;
-        self.doc.local_edits(t, |d| {
-            let mut edits = d.move_section_step(t, range, to)?;
-            let moved = d.section_range_of(t, id).expect("a section moves whole");
-            let shift = |l: u8| (l as i16 + level as i16 - was as i16).clamp(1, 15) as u8;
-            let headings: Vec<(usize, u8)> = d
-                .sections_of(t)
-                .into_iter()
-                .filter(|s| moved.contains(&s.at) && s.start == crate::Start::Heading)
-                .filter(|s| Kind::of(s.level).is_heading() && shift(s.level) != s.level)
-                .map(|s| (s.at, shift(s.level)))
-                .collect();
-            for (at, level) in headings {
-                edits.extend(d.mark_section_step(t, at, level)?.1);
-            }
-            Ok(edits)
-        })
+        self.doc.local(t, |d| d.mark_step(t, at, level))
     }
 
     /// An anchor at byte `at`: between the characters either side of it,
@@ -1051,7 +906,7 @@ impl<M: Measure> Doc<M> {
     /// Moves the items at `items` of text `t` to item position `to`
     /// (before the move, outside them): a delete, and a paste of what it
     /// deleted, whose lineage is what's watched on them follows (#68).
-    /// Section marks on them are taken off the originals and put on the
+    /// Marks on them are taken off the originals and put on the
     /// copies. The caller makes it one step.
     fn move_items(&mut self, t: Option<Lv>, items: Range<usize>, to: usize) -> Vec<Edit> {
         let books = &self.st(t).books;
@@ -1178,12 +1033,12 @@ impl<M: Measure> Doc<M> {
         edits
     }
 
-    pub(crate) fn mark_section_step(
+    pub(crate) fn mark_step(
         &mut self,
         t: Option<Lv>,
         at: usize,
         level: u8,
-    ) -> Result<(SectionId, Vec<Edit>), TextError> {
+    ) -> Result<(MarkId, Vec<Edit>), TextError> {
         let st = self.st(t);
         st.check_at(at)?;
         if at == st.len() {
@@ -1193,85 +1048,25 @@ impl<M: Measure> Doc<M> {
         let item = st.books.identities().item(pos);
         let (st, log, me) = self.parts(t);
         let v = log.add_mark(t, me, &log.version().to_vec(), pos, level);
-        let id = SectionId(root(&st.books, item));
+        let id = MarkId(root(&st.books, item));
         Ok((id, self.catch_up(t, &v)))
     }
 
-    pub(crate) fn sections_of(&self, t: Option<Lv>) -> Vec<Section> {
-        let st = self.st(t);
-        self.section_items(t)
-            .into_iter()
-            .map(|(id, s)| Section {
-                id,
-                at: st.byte_of(s.pos),
-                level: s.level,
-                start: s.start,
-            })
-            .collect()
-    }
-
-    /// The outline's sections, each with its id: its heading's root (see
-    /// [`root`]), so a moved section keeps it. Where two show with one
+    /// The marks text `t` shows, each with its id: its character's root
+    /// (see [`root`]), so a moved mark keeps it. Where two show with one
     /// root (two writers moved it at once), the first keeps it and the
-    /// rest go by their headings.
-    fn section_items(&self, t: Option<Lv>) -> Vec<(SectionId, crate::Section)> {
-        let books = &self.st(t).books;
+    /// rest go by their characters.
+    pub(crate) fn marks_of(&self, t: Option<Lv>) -> Vec<Mark> {
+        let st = self.st(t);
         let mut seen = std::collections::HashSet::new();
-        books
-            .sections()
-            .into_iter()
-            .map(|s| {
-                let r = root(books, s.item);
-                let id = if seen.insert(r) { r } else { s.item };
-                (SectionId(id), s)
+        let marks = st.books.marks().into_iter();
+        marks
+            .map(|m| {
+                let r = root(&st.books, m.item);
+                let id = MarkId(if seen.insert(r) { r } else { m.item });
+                Mark { id, at: st.byte_of(m.pos), level: m.level }
             })
             .collect()
-    }
-
-    pub(crate) fn section_range_of(&self, t: Option<Lv>, id: SectionId) -> Option<Range<usize>> {
-        let item = self
-            .section_items(t)
-            .into_iter()
-            .find(|(s, _)| *s == id)
-            .map_or(id.0, |(_, s)| s.item);
-        let st = self.st(t);
-        let r = st.books.section_range(item)?;
-        Some(st.byte_of(r.start)..st.byte_of(r.end))
-    }
-
-    /// Moves the section at bytes `range` of text `t` to byte `to`, whole
-    /// lines, as [`TextMut::move_section`] says.
-    fn move_section_step(&mut self, t: Option<Lv>, range: Range<usize>, to: usize) -> Result<Vec<Edit>, TextError> {
-        let st = self.st(t);
-        st.check_range(&range)?;
-        st.check_at(to)?;
-        let len = st.len();
-        let ends_open = len > 0 && st.byte_at(len - 1) != Some(b'\n');
-        let by_break = st.byte_at(range.start) == Some(b'\n');
-        let mut edits = self.move_text_step(t, range.clone(), to)?;
-        if edits.is_empty() {
-            return Ok(edits);
-        }
-        let n = range.len();
-        let byte_at = |d: &Self, at| d.st(t).byte_at(at);
-        if by_break {
-            // Its break leads: before a first paragraph with none, that
-            // paragraph needs one.
-            if to == 0 && byte_at(self, n).is_some_and(|b| b != b'\n') {
-                edits.extend(self.insert_step(t, n, "\n")?);
-            }
-        } else if ends_open && byte_at(self, len - 1) == Some(b'\n') {
-            if range.end == len && to < range.start {
-                // The last line, its newline implied: the one before it,
-                // now the text's last byte, goes to end it.
-                edits.extend(self.move_text_step(t, len - 1..len, to + n)?);
-            } else if to == len {
-                // To the end of a text with its last newline implied: its
-                // own newline, now the text's last byte, goes before it.
-                edits.extend(self.move_text_step(t, len - 1..len, len - n)?);
-            }
-        }
-        Ok(edits)
     }
 
     fn watch(&mut self, t: Option<Lv>, pos: usize) -> Lv {

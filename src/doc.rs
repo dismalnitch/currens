@@ -12,8 +12,9 @@
 //!
 //! The document holds what's one for all of them: one history, one undo
 //! ([`undo`](Doc::undo), across every container a step touched), one sync
-//! ([`hello`](Doc::hello) and [`receive`](Doc::receive)), one file
-//! ([`save`](Doc::save) and [`open`](Doc::open)).
+//! ([`hello`](Doc::hello) and [`receive`](Doc::receive)), one store
+//! ([`append`](Doc::append) and [`open`](Doc::open)). It never touches a
+//! file or a network itself: it gives out bytes, and takes them in.
 //!
 //! Every text is kept in a meitar [`Rope`], so a text's bytes, units and
 //! anchors read straight from its handle. Every change says what it did,
@@ -25,12 +26,16 @@ use std::ops::Range;
 
 use meitar::{Measure, Plain};
 
-use crate::sync::Message;
+use crate::items::Held;
+use crate::chunk::{self, ChunkError, Inbox, Span};
 use crate::text::{
-    Action, BadMessage, Changes, ContainerKind, Edit, ListId, MapId, OpenError, Piece, Received, Step, TextError,
+    Action, Changes, ContainerKind, Edit, ListId, MapId, Piece, Received, Step, TextError,
     TextId, TextMut, TextRef, TextState, TreeId, Value,
 };
-use crate::{AgentId, Lv, OpLog, file};
+use crate::oplog::Kind;
+use crate::state;
+use crate::sync::Summary;
+use crate::{AgentId, Lv, OpLog};
 
 /// One writer's replica of a document: its history, every container in
 /// it, and the books that keep merges cheap.
@@ -43,11 +48,13 @@ use crate::{AgentId, Lv, OpLog, file};
 pub struct Doc<M: Measure = Plain> {
     pub(crate) log: OpLog<Piece>,
     pub(crate) me: AgentId,
-    /// How many of the history's events the file holds.
-    saved: usize,
-    /// Whether the document has a file it appends to ([`Doc::append`]):
-    /// it was opened from one, or has started one.
-    in_file: bool,
+    /// Which edits the app has stored, by what it's been given to
+    /// ([`Doc::append`]) or it opened.
+    saved: Summary,
+    /// The document's id, and the chunks that came before what they follow.
+    inbox: Inbox,
+    /// The most bytes a chunk it gives out has.
+    limit: usize,
     /// Where the history was when the editor's outermost group began.
     group_from: Lv,
     /// The content: the text with no container. Its books are the
@@ -76,20 +83,20 @@ impl Doc {
         Doc::with_measure(writer)
     }
 
-    /// Opens a file `save` wrote, to be edited by `writer` (see
-    /// [`new`](Self::new)). A save cut off partway is read up to where
-    /// it's whole.
-    pub fn open(writer: &str, bytes: &[u8]) -> Result<Doc, OpenError> {
-        Doc::open_with_measure(writer, bytes)
+    /// Opens a document from its stored chunks, end to end, to be edited by
+    /// `writer` (see [`new`](Self::new)): what [`append`](Self::append),
+    /// [`since`](Self::since) or [`state`](Self::state) gave, or another
+    /// replica sent, in any order. No bytes at all are an empty document. A
+    /// chunk that's cut off or damaged is passed over:
+    /// [`open_to_append`](Self::open_to_append) says so.
+    pub fn open(writer: &str, chunks: &[u8]) -> Result<Doc, ChunkError> {
+        Doc::open_with_measure(writer, chunks)
     }
 
-    /// Opens a file to keep appending to ([`append`](Self::append)): the
-    /// document, and how many of the file's bytes are good. A save cut off
-    /// partway leaves bytes after the good ones that loading stops at, so
-    /// whatever's appended after them would never be read: cut the file to
-    /// `good` before appending.
-    pub fn open_to_append(writer: &str, bytes: &[u8]) -> Result<(Doc, usize), OpenError> {
-        Doc::open_to_append_with_measure(writer, bytes)
+    /// [`open`](Self::open), for an app that keeps appending to one place
+    /// ([`append`](Self::append)), with what it found there.
+    pub fn open_to_append(writer: &str, chunks: &[u8]) -> Result<OpenedDoc, ChunkError> {
+        Doc::open_to_append_with_measure(writer, chunks)
     }
 
     /// [`new`](Self::new), with the user `writer` writes for (#84): the
@@ -102,30 +109,21 @@ impl Doc {
     }
 
     /// [`open`](Self::open), with the user `writer` writes for (#84). If
-    /// the file already says `writer` writes for someone, that stays.
-    pub fn open_for(writer: &str, user: &str, bytes: &[u8]) -> Result<Doc, OpenError> {
-        let mut d = Doc::open(writer, bytes)?;
+    /// the chunks already say `writer` writes for someone, that stays.
+    pub fn open_for(writer: &str, user: &str, chunks: &[u8]) -> Result<Doc, ChunkError> {
+        let mut d = Doc::open(writer, chunks)?;
         d.set_user(user);
         Ok(d)
     }
 
-    /// The content a file holds, read from its last snapshot without
-    /// reading its history: what [`open`](Self::open) would show, at the
-    /// cost of the content's size, not the history's. `None` when that
-    /// can't be told so cheaply (the file ends in a save cut off partway,
-    /// or isn't a file): then open it.
-    ///
-    /// For showing a document straight away while it's opened elsewhere.
-    pub fn saved_content(bytes: &[u8]) -> Option<String> {
-        let doc = file::last_document::<Piece>(bytes).ok()??;
-        Some(
-            doc.into_iter()
-                .filter_map(|p| match p {
-                    Piece::Char(c) => Some(c),
-                    _ => None,
-                })
-                .collect(),
-        )
+    /// The content stored chunks hold, read from the latest state among them
+    /// without reading the history: what [`open`](Self::open) would show,
+    /// at the cost of the content's size, not the history's. `None` when
+    /// that can't be told so cheaply (they have edits after the state, or
+    /// something's damaged): then open them. For the rest of the document
+    /// too, see [`Snapshot`](crate::Snapshot).
+    pub fn saved_content(chunks: &[u8]) -> Option<String> {
+        state::content(chunks).ok()?
     }
 }
 
@@ -138,8 +136,9 @@ impl<M: Measure> Doc<M> {
         Doc {
             log,
             me,
-            saved: 0,
-            in_file: false,
+            saved: Summary::default(),
+            inbox: Inbox::default(),
+            limit: chunk::LIMIT,
             group_from: 0,
             content: TextState::new(),
             has_content: false,
@@ -245,11 +244,9 @@ impl<M: Measure> Doc<M> {
         Ok((r, self.settle(fresh, None, true)))
     }
 
-    /// Events `events` as a message.
+    /// Events `events` as chunks, end to end.
     pub(crate) fn message(&self, events: Range<Lv>) -> Vec<u8> {
-        let mut chunk = Vec::new();
-        self.log.view().encode_chunk(events, &mut chunk);
-        Message::Events(chunk).encode()
+        self.log.view().chunks(self.id(), &[events], self.limit).concat()
     }
 
     /// Brings every container up to the log, for events from `fresh` on,
@@ -270,7 +267,7 @@ impl<M: Measure> Doc<M> {
                 if let Some(Value::New(ContainerKind::Text)) = value {
                     self.texts.entry(lv).or_insert_with(TextState::new);
                 }
-            } else {
+            } else if log.raw_kind(lv) != Kind::Nothing {
                 match log.target(lv) {
                     None => self.has_content = true,
                     Some(t) if log.container_kind(t) == Some(ContainerKind::Text) => {
@@ -399,15 +396,15 @@ impl<M: Measure> Doc<M> {
     /// The action of the step [`undo`](Self::undo) would undo next, if it
     /// has one: for an undo menu's "Undo Add highlight".
     pub fn undo_action(&self) -> Option<Action> {
-        let seqs = self.content.books.next_undo(self.log.view(), self.me)?;
-        self.log.step_name(self.me, seqs.end - 1).cloned()
+        let step = self.content.books.next_undo(self.log.view(), self.me)?;
+        self.log.step_name(step.agent, step.end).cloned()
     }
 
     /// The action of the step [`redo`](Self::redo) would redo next, if it
     /// has one.
     pub fn redo_action(&self) -> Option<Action> {
-        let seqs = self.content.books.next_redo(self.log.view(), self.me)?;
-        self.log.step_name(self.me, seqs.end - 1).cloned()
+        let step = self.content.books.next_redo(self.log.view(), self.me)?;
+        self.log.step_name(step.agent, step.end).cloned()
     }
 
     /// Says this writer writes for `user` (#84): the app's id for them,
@@ -430,17 +427,17 @@ impl<M: Measure> Doc<M> {
         self.log
             .step_history()
             .into_iter()
-            .map(|(agent, _, action)| Step {
-                writer: self.log.agent_name(agent).to_string(),
-                user: self.log.user(agent).map(str::to_string),
+            .map(|(step, action)| Step {
+                writer: self.log.agent_name(step.agent).to_string(),
+                user: self.log.user(step.agent).map(str::to_string),
                 action: action.cloned(),
             })
             .collect()
     }
 
     /// Makes an undo or a redo with the kept states, `undo` saying which,
-    /// in `scope`: then catches everything up with it.
-    fn reversal(&mut self, undo: bool, scope: Option<&str>) -> Option<Changes> {
+    /// among the steps with `label`: then catches everything up with it.
+    fn reversal(&mut self, undo: bool, label: Option<&str>) -> Option<Changes> {
         let fresh = self.log.len();
         let kept = crate::Kept {
             lists: &mut self.lists,
@@ -450,22 +447,23 @@ impl<M: Measure> Doc<M> {
         };
         let books = &mut self.content.books;
         if undo {
-            books.make_undo_kept(&mut self.log, self.me, scope, Some(kept))?;
+            books.make_undo_kept(&mut self.log, self.me, label, Some(kept))?;
         } else {
-            books.make_redo_kept(&mut self.log, self.me, scope, Some(kept))?;
+            books.make_redo_kept(&mut self.log, self.me, label, Some(kept))?;
         }
         Some(self.settle(fresh, None, true))
     }
 
-    /// Undoes this writer's latest step that isn't undone, in every
-    /// container it touched: what changed, or `None` if there's nothing to
-    /// undo. Only the step's own effects are reversed: what other writers
-    /// did at the same time stays. Moved text goes back where it came from
-    /// (#30). The undo is a step of its own, in the history and sent to
+    /// Undoes the latest step that isn't undone of the person this writer
+    /// writes for ([`set_user`](Self::set_user)), on whichever device, in
+    /// every container it touched: what changed, or `None` if there's
+    /// nothing to undo. Only the step's own effects are reversed: what other writers
+    /// did at the same time stays. Moved text goes back where it came from. The undo is a step of its own, in the history and sent to
     /// others like any edit.
     ///
-    /// The undo and redo stacks are this replica's and aren't saved: after
-    /// [`open`](Doc::open), there's nothing to undo yet.
+    /// It carries on where the person left off, after
+    /// [`open`](Doc::open) too: each undo and redo is in the history. A
+    /// writer with no user undoes its own steps only.
     ///
     /// # Panics
     ///
@@ -474,8 +472,8 @@ impl<M: Measure> Doc<M> {
         self.reversal(true, None)
     }
 
-    /// Redoes the step [`undo`](Self::undo) last undid, if this writer has
-    /// made no step since: what changed, or `None`.
+    /// Redoes the step [`undo`](Self::undo) last undid, if the person
+    /// has made no step since: what changed, or `None`.
     ///
     /// # Panics
     ///
@@ -484,183 +482,297 @@ impl<M: Measure> Doc<M> {
         self.reversal(false, None)
     }
 
-    /// Puts this writer's steps from its next on in `scope` (`None`:
-    /// none): an app's page, say, so [`undo_in`](Self::undo_in) on one
-    /// page takes back only that page's steps. A step is in the scope in
-    /// force at its first edit. Local, as the stacks are: never saved or
-    /// sent.
-    pub fn set_scope(&mut self, scope: Option<&str>) {
-        self.content.books.set_scope(self.log.view(), self.me, scope);
+    /// Puts this writer's steps from its next on under `label` (`None`:
+    /// none): an app's page, say, so [`undo_in`](Self::undo_in) on one page
+    /// takes back only that page's steps. A step takes the label in force
+    /// at its first edit. It's saved and sent with the step; what it means
+    /// is the app's.
+    pub fn set_label(&mut self, label: Option<&str>) {
+        self.log.set_label(self.me, label);
     }
 
-    /// Undoes this writer's latest step in `scope` that isn't undone, as
-    /// [`undo`](Self::undo) does, whatever it did since in other scopes:
-    /// to this scope's history, those are someone else's, and stay. The
-    /// undo is a step in `scope`. Use scoped undo or [`undo`](Self::undo)
-    /// for a writer, not both: `undo` is every step's history.
+    /// Undoes the latest step with `label` that isn't undone, as
+    /// [`undo`](Self::undo) does, whatever was done since under others:
+    /// that stays, as someone else's would.
     ///
     /// # Panics
     ///
     /// Inside a group.
-    pub fn undo_in(&mut self, scope: &str) -> Option<Changes> {
-        self.reversal(true, Some(scope))
+    pub fn undo_in(&mut self, label: &str) -> Option<Changes> {
+        self.reversal(true, Some(label))
     }
 
-    /// Redoes the step [`undo_in`](Self::undo_in) last undid in `scope`, if
-    /// this writer has made no step in `scope` since.
+    /// Redoes the step with `label` last undone, if there's been no new
+    /// step with it since.
     ///
     /// # Panics
     ///
     /// Inside a group.
-    pub fn redo_in(&mut self, scope: &str) -> Option<Changes> {
-        self.reversal(false, Some(scope))
+    pub fn redo_in(&mut self, label: &str) -> Option<Changes> {
+        self.reversal(false, Some(label))
     }
 
-    /// Whether [`undo_in`](Self::undo_in) has a step to undo in `scope`.
-    pub fn can_undo_in(&self, scope: &str) -> bool {
-        self.content.books.next_undo_in(self.log.view(), self.me, Some(scope)).is_some()
+    /// Whether [`undo_in`](Self::undo_in) has a step to undo.
+    pub fn can_undo_in(&self, label: &str) -> bool {
+        self.content.books.next_undo_in(self.log.view(), self.me, Some(label)).is_some()
     }
 
-    /// Whether [`redo_in`](Self::redo_in) has a step to redo in `scope`.
-    pub fn can_redo_in(&self, scope: &str) -> bool {
-        self.content.books.next_redo_in(self.log.view(), self.me, Some(scope)).is_some()
+    /// Whether [`redo_in`](Self::redo_in) has a step to redo.
+    pub fn can_redo_in(&self, label: &str) -> bool {
+        self.content.books.next_redo_in(self.log.view(), self.me, Some(label)).is_some()
     }
 
-    /// The action of the step [`undo_in`](Self::undo_in) would undo next in
-    /// `scope`, if it has one.
-    pub fn undo_action_in(&self, scope: &str) -> Option<Action> {
-        let seqs = self.content.books.next_undo_in(self.log.view(), self.me, Some(scope))?;
-        self.log.step_name(self.me, seqs.end - 1).cloned()
+    /// The action of the step [`undo_in`](Self::undo_in) would undo next,
+    /// if it has one.
+    pub fn undo_action_in(&self, label: &str) -> Option<Action> {
+        let step = self.content.books.next_undo_in(self.log.view(), self.me, Some(label))?;
+        self.log.step_name(step.agent, step.end).cloned()
     }
 
-    /// The action of the step [`redo_in`](Self::redo_in) would redo next in
-    /// `scope`, if it has one.
-    pub fn redo_action_in(&self, scope: &str) -> Option<Action> {
-        let seqs = self.content.books.next_redo_in(self.log.view(), self.me, Some(scope))?;
-        self.log.step_name(self.me, seqs.end - 1).cloned()
+    /// The action of the step [`redo_in`](Self::redo_in) would redo next,
+    /// if it has one.
+    pub fn redo_action_in(&self, label: &str) -> Option<Action> {
+        let step = self.content.books.next_redo_in(self.log.view(), self.me, Some(label))?;
+        self.log.step_name(step.agent, step.end).cloned()
     }
 
-    /// Starts `scope`'s history here: nothing this writer did in it so far
-    /// is undone by [`undo_in`](Self::undo_in). For a history that holds
-    /// only what's done after it starts (a page's, from when it's shown).
-    pub fn start_undo_in(&mut self, scope: &str) {
-        self.content.books.start_undo_in(self.log.view(), self.me, Some(scope));
+    /// Starts undo here: nothing so far is undone by [`undo`](Self::undo)
+    /// or [`undo_in`](Self::undo_in), for as long as the document is open.
+    /// For an app that wants undo to start afresh when a document is
+    /// opened.
+    pub fn start_undo(&mut self) {
+        self.content.books.start_undo(self.log.view(), self.me);
     }
 
-    /// A message saying what this replica has: send it to another, and it
-    /// answers with what this one is missing (and asks for what it is).
+    /// Starts undo under `label` here: nothing so far is undone by
+    /// [`undo_in`](Self::undo_in) with it. For a history that holds only
+    /// what's done after it starts (a page's, from when it's shown).
+    pub fn start_undo_in(&mut self, label: &str) {
+        self.content.books.start_undo_in(self.log.view(), self.me, Some(label));
+    }
+
+    /// The document's id, as the app gave it ([`set_id`](Self::set_id)) or
+    /// the first chunk with one said: empty if neither has.
+    pub fn id(&self) -> &[u8] {
+        self.inbox.document()
+    }
+
+    /// Gives the document an id: any bytes, the app's own. Every chunk it
+    /// gives out says it, and it takes in none that says another. Give it
+    /// before anything's given out. Whether it had none, or this one.
+    pub fn set_id(&mut self, id: &[u8]) -> bool {
+        if self.id().is_empty() {
+            self.inbox = Inbox::new(id);
+        }
+        self.id() == id
+    }
+
+    /// Asks for chunks of at most `bytes` bytes, for storage or a network
+    /// that takes no more: [`chunk::LIMIT`] otherwise, and at most. One
+    /// that has to be bigger than a very small limit is.
+    pub fn set_chunk_limit(&mut self, bytes: usize) {
+        self.limit = bytes.min(chunk::LIMIT);
+    }
+
+    /// Which edits this replica has, as a chunk: send it to another, and it
+    /// answers with what this one is missing (and asks for what it is). Or
+    /// keep it, as the point to give out what's new [since](Self::since).
     pub fn hello(&self) -> Vec<u8> {
-        Message::Summary(self.log.view().summary()).encode()
+        self.log.view().known_chunk(self.id(), self.limit)
     }
 
-    /// Takes a message from another replica: brings the document up to
-    /// date with what it has, and says what to send back and what changed.
-    /// A message that comes too early (before something it builds on)
-    /// changes nothing, and asks again.
-    pub fn receive(&mut self, message: &[u8]) -> Result<Received, BadMessage> {
-        let message = Message::decode(message).map_err(|_| BadMessage)?;
+    /// Everything that's happened since `point`, a [`hello`](Self::hello)
+    /// of this replica's or another's, as chunks: all of it, if `point` is
+    /// empty.
+    pub fn since(&self, point: &[u8]) -> Result<Vec<Vec<u8>>, ChunkError> {
+        let theirs = if point.is_empty() {
+            Vec::new()
+        } else {
+            let mut inbox = Inbox::new(self.id());
+            inbox.receive(&mut OpLog::<Piece>::new(), point)?.known
+        };
+        if !point.is_empty() && theirs.len() != 1 {
+            return Err(ChunkError::Malformed);
+        }
+        Ok(self.log.view().chunks_since(self.id(), theirs.first(), self.limit))
+    }
+
+    /// Takes in chunks, one or any number placed end to end, from another
+    /// replica or the app's storage, in any order: brings the document up
+    /// to date with them, and says what to send back and what changed. One
+    /// that comes before what it follows changes nothing yet: it's
+    /// [held](Self::unmerged), and what it [needs](Self::needs) asked for.
+    /// An error means nothing was taken in.
+    pub fn receive(&mut self, chunks: &[u8]) -> Result<Received, ChunkError> {
         let mut out = Received::default();
-        match message {
-            Message::Summary(theirs) => {
-                let mut missing = self.log.view().missing(&theirs);
-                // And each writer's last step end, which nothing else
-                // would bring if its message was lost (#84).
-                missing.extend(self.log.view().repairs(&theirs));
-                missing.sort_by_key(|s| s.start);
-                if !missing.is_empty() {
-                    let mut chunk = Vec::new();
-                    self.log.view().encode_events(&missing, &mut chunk);
-                    out.reply.push(Message::Events(chunk).encode());
-                }
-                if !self.log.view().summary().covers(&theirs) {
-                    out.reply.push(self.hello());
-                }
-            }
-            Message::Events(chunk) => {
-                let fresh = self.log.len();
-                if self.log.decode_chunk(&chunk).is_err() {
-                    out.reply.push(self.hello());
-                    return Ok(out);
-                }
-                out.changes = self.settle(fresh, None, false);
-            }
+        let fresh = self.log.len();
+        let arrived = self.inbox.receive(&mut self.log, chunks)?;
+        out.refused = arrived.refused;
+        out.changes = self.settle(fresh, None, false);
+        let mut ask = arrived.held > 0 && self.inbox.is_waiting();
+        for theirs in &arrived.known {
+            out.reply.extend(self.log.view().chunks_since(self.id(), Some(theirs), self.limit));
+            ask |= !self.log.view().summary().covers(&theirs.summary());
+        }
+        if ask {
+            out.reply.push(self.hello());
         }
         Ok(out)
     }
 
-    /// Appends a save to `file` (begin with an empty `Vec`): whatever
-    /// history it doesn't hold yet, and the content as it is now.
-    pub fn save(&mut self, file: &mut Vec<u8>) {
-        if file.is_empty() {
-            *file = file::create();
-            self.saved = 0;
-        }
-        let doc = self.content.markers.pieces(self.content.rope.chars());
-        self.saved = file::save(file, self.log.view(), self.saved, doc, &self.content.books);
-        self.in_file = true;
+    /// The edits this document needs and doesn't have: those that chunks
+    /// already here follow, and the ends of steps undo would come to. Get
+    /// them however suits, and [`receive`](Self::receive) them: from
+    /// storage, [`chunk::answering`] picks the chunks. More than was asked
+    /// for is fine. If they can't be had, say so
+    /// ([`cant_get`](Self::cant_get)).
+    pub fn needs(&self) -> Vec<Span> {
+        self.inbox.needs(self.log.view())
     }
 
-    /// What to append to the file this document was opened from
-    /// ([`open_to_append`](Doc::open_to_append)), or last saved or
-    /// appended to: the history since, and with `snapshot`, the content as
-    /// it is now. Without one, a save costs only what changed; opening then
-    /// reads the history since the last snapshot again, so take one now and
-    /// then (when the document is closed, say). A document with no file
-    /// yet starts one: its first append is a whole file.
-    pub fn append(&mut self, snapshot: bool) -> Vec<u8> {
-        let mut out = Vec::new();
-        if !self.in_file {
-            out = file::create();
-            self.saved = 0;
-            self.in_file = true;
+    /// Says that `edits` can't be had: they're not asked for again. Edits
+    /// that follow them stay [unmerged](Self::unmerged), and are merged if
+    /// they come after all.
+    pub fn cant_get(&mut self, edits: &[Span]) {
+        self.inbox.cant_get(&mut self.log, edits);
+    }
+
+    /// Edits that are here but not in the document, as what they follow
+    /// isn't: they're merged when it comes.
+    pub fn unmerged(&self) -> Vec<Span> {
+        self.inbox.held()
+    }
+
+    /// The document as it stands, as chunks: with these in the app's
+    /// storage, opening it needn't replay the edits before, and
+    /// [`Snapshot`](crate::Snapshot) shows it with no history. They take
+    /// the place of any state stored before, but not of the edits.
+    pub fn state(&self) -> Vec<Vec<u8>> {
+        let log = self.log.view();
+        log.state_with(self.id(), self.limit, |w| {
+            if self.has_content {
+                w.text(None, self.content.markers.pieces(self.content.rope.chars()), &self.content.books);
+            }
+            let texts: BTreeMap<Lv, &TextState<M>> = self.texts.iter().map(|(&c, t)| (c, t)).collect();
+            for (c, t) in texts {
+                w.text(Some(c), t.markers.pieces(t.rope.chars()), &t.books);
+            }
+            let maps: BTreeSet<Option<Lv>> = self.maps.written().collect();
+            for m in maps {
+                let value = |by: Lv| log.write(by).expect("a write").2;
+                let keys: Vec<_> = self.maps.keys(m).map(|(k, w)| (k, w.by, value(w.by))).collect();
+                w.map(m, &keys);
+            }
+            for l in self.lists.all() {
+                w.list(l, &self.lists.list(l).expect("listed"));
+            }
+            for (t, nodes) in self.trees.all() {
+                w.tree(t, &nodes);
+            }
+        })
+    }
+
+    /// Adds to `chunks`, the document's stored chunks (begin with an empty
+    /// `Vec`), whatever they don't have yet and the document as it is now.
+    pub fn save(&mut self, chunks: &mut Vec<u8>) {
+        if chunks.is_empty() {
+            self.saved = Summary::default();
+            self.inbox.forget_saved();
         }
-        if snapshot {
-            let doc = self.content.markers.pieces(self.content.rope.chars());
-            self.saved = file::save(&mut out, self.log.view(), self.saved, doc, &self.content.books);
-        } else {
-            self.saved = file::save_events(&mut out, self.log.view(), self.saved);
+        chunks.extend(self.append(true));
+    }
+
+    /// What to add to the document's stored chunks, those it was opened
+    /// from or that this gave before: the edits since, those
+    /// [unmerged](Self::unmerged) too, and with `state`, the document as it
+    /// is now ([`state`](Self::state)). Without one, it's only what
+    /// changed; opening then replays the edits since the last state, so
+    /// take one now and then (when the document is closed, say).
+    ///
+    /// Edits stored a few at a time each take a chunk of their own. To
+    /// store them closer together, now and then store all of them anew:
+    /// [`since`](Self::since) the beginning.
+    pub fn append(&mut self, state: bool) -> Vec<u8> {
+        let log = self.log.view();
+        let mut out = log.chunks(self.id(), &log.missing(&self.saved), self.limit).concat();
+        self.saved = log.summary();
+        out.extend(self.inbox.unsaved().concat());
+        if state {
+            out.extend(self.state().concat());
         }
         out
     }
 
-    /// Opens a file `save` wrote, its texts counting what `M` counts: as
-    /// [`Doc::open`]. The measure isn't in the file: open it however the
-    /// document wants it counted.
-    pub fn open_with_measure(writer: &str, bytes: &[u8]) -> Result<Self, OpenError> {
-        Self::open_to_append_with_measure(writer, bytes).map(|(d, _)| d)
+    /// [`Doc::open`], its texts counting what `M` counts. The measure isn't
+    /// stored: open it however the document wants it counted.
+    pub fn open_with_measure(writer: &str, chunks: &[u8]) -> Result<Self, ChunkError> {
+        Self::open_to_append_with_measure(writer, chunks).map(|o| o.doc)
     }
 
     /// [`Doc::open_to_append`], counting what `M` counts.
-    pub fn open_to_append_with_measure(writer: &str, bytes: &[u8]) -> Result<(Self, usize), OpenError> {
-        let loaded = file::load::<Piece>(bytes).map_err(|e| match e {
-            file::LoadError::NotAFile => OpenError::NotAFile,
-            file::LoadError::Version(v) => OpenError::Version(v),
-        })?;
-        let loaded_good = loaded.good;
-        let mut log = loaded.log;
+    pub fn open_to_append_with_measure(writer: &str, chunks: &[u8]) -> Result<OpenedDoc<M>, ChunkError> {
+        let state::Loaded { mut log, inbox, texts, good, damaged, refused } = state::load::<Piece>(chunks)?;
         let me = log.agent(writer);
         let mut doc = Doc::with_measure(writer);
         doc.me = me;
-        if let Some(snapshot) = loaded.snapshot {
+        doc.saved = log.view().summary();
+        doc.log = log;
+        doc.inbox = inbox;
+        for (c, items, books) in texts {
             let mut text = String::new();
-            for (pos, piece) in snapshot.doc.into_iter().enumerate() {
+            let mut st = TextState::new();
+            for (pos, piece) in items.items(0..items.count()).enumerate() {
                 match piece {
                     Piece::Char(c) => text.push(c),
-                    marker => doc.content.markers.insert(pos, marker),
+                    marker => st.markers.insert(pos, marker),
                 }
             }
-            doc.content.rope.push_str(&text);
-            doc.content.books = snapshot.accountant;
+            st.rope.push_str(&text);
+            st.books = books;
+            match c {
+                None => doc.content = st,
+                Some(c) => drop(doc.texts.insert(c, st)),
+            }
         }
-        doc.log = log;
-        // Everything: the content from its snapshot's version on, every
-        // other container from the start.
-        let to = doc.log.version().to_vec();
-        doc.catch_up(None, &to);
-        let _ = doc.settle(0, Some((None, Vec::new())), false);
-        doc.saved = doc.log.len();
-        doc.in_file = true;
-        doc.content.books.start_undo(doc.log.view(), me);
-        Ok((doc, loaded_good))
+        doc.stand();
+        Ok(OpenedDoc { doc, good, damaged, refused })
     }
+
+    /// Brings every container up to a log just opened: the texts from the
+    /// state they were opened with, the others from the start.
+    fn stand(&mut self) {
+        let log = self.log.view();
+        for (lv, ..) in log.run_pieces(0..log.len()) {
+            // A write is a run of its own.
+            if let Some((_, _, value)) = log.write(lv) {
+                if let Some(Value::New(ContainerKind::Text)) = value {
+                    self.texts.entry(lv).or_insert_with(TextState::new);
+                }
+            } else if !self.has_content {
+                self.has_content = log.raw_kind(lv) != Kind::Nothing && log.target(lv).is_none();
+            }
+        }
+        self.maps.catch_up(log);
+        self.lists.catch_up(log);
+        self.trees.catch_up(log);
+        let to = log.version().to_vec();
+        let texts: Vec<Lv> = self.texts.keys().copied().collect();
+        for t in texts.into_iter().map(Some).chain([None]) {
+            self.catch_up(t, &to);
+        }
+    }
+}
+
+/// A document opened from its stored chunks, and what was found there.
+pub struct OpenedDoc<M: Measure = Plain> {
+    pub doc: Doc<M>,
+    /// Where the last whole chunk ends. After a crash while storing there
+    /// may be part of one after it: whatever's added next can go in its
+    /// place.
+    pub good: usize,
+    /// Whether anything was cut off or damaged. The rest is taken in; if
+    /// edits it follows are gone, the document [needs](Doc::needs) them.
+    pub damaged: bool,
+    /// How many chunks were whole but don't hold what they say.
+    pub refused: usize,
 }

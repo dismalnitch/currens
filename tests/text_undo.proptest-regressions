@@ -1,8 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc 62bf6ef173b24a4dc9b5ce749d65cc286fda91ab5747126bcf2dc98f6309c22f # shrinks to acts = [Insert(0, Index(0), "a")]
-cc f579b625aa78a036f7e261e2d9866810a4abadb9e1e0bc2c8a00c60708d18503 # shrinks to acts = [Delete(0, Index(0), Index(0))]

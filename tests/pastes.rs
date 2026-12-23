@@ -1,10 +1,10 @@
 //! Pastes (#36): an insert of copies, each remembering its source. The
 //! engines see only inserts; chunks carry the source by identity.
 
-use currens::{Lv, OpLog, copies};
+use currens::{Lv, OpLog, reference};
 
 fn text(log: &OpLog<char>) -> String {
-    copies::checkout(log.view(), log.version()).into_iter().collect()
+    reference::checkout(log.view(), log.version()).into_iter().collect()
 }
 
 /// `log`'s events re-read from one chunk into a fresh log.
@@ -162,7 +162,7 @@ fn typing_in_the_source_meanwhile_stays_out_of_the_copy() {
     let pasted = log.add_paste(None, b, &v, 2, &[0, 1]);
     let both = log.union(&typed, &pasted);
     assert_eq!(
-        copies::checkout(log.view(), &both).into_iter().collect::<String>(),
+        reference::checkout(log.view(), &both).into_iter().collect::<String>(),
         "a-bab"
     );
 }
@@ -172,7 +172,7 @@ fn typing_in_the_source_meanwhile_stays_out_of_the_copy() {
 /// A chunk of `a` typing "x", deleting it, then a copy of `sources`
 /// (each a ref and a count) with `count` items.
 fn copy_chunk(count: u8, sources: &[(u8, u8)]) -> Vec<u8> {
-    let mut c = vec![0, 1, 1, b'a', 3];
+    let mut c = vec![0, 1, 1, b'a', 0, 3];
     // Insert "x" at 0.
     c.extend([0, 0, 0, 0, 0, 1, 1, b'x']);
     // Delete at 0, after the insert.

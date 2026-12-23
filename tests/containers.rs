@@ -7,6 +7,8 @@
 
 use std::collections::BTreeMap;
 
+mod common;
+
 use currens::{Accountant, AgentId, ContainerKind, Lv, OpLog, Value};
 
 /// A replica: its own log (numbered its own way), its books of the root
@@ -153,14 +155,13 @@ fn a_document_has_a_root_map_beside_its_text() {
 }
 
 #[test]
-fn a_text_only_document_is_written_as_before() {
-    // No targets, no table: the same bytes a log without containers wrote
-    // (the golden test pins them too).
+fn a_text_only_document_writes_nothing_for_containers() {
+    // No targets, no table.
     let mut a = Replica::new("a");
     a.type_root(0, "x");
     let mut bytes = Vec::new();
     a.log.view().encode_chunk(0..1, &mut bytes);
-    assert_eq!(bytes, [0, 1, 1, b'a', 1, 0, 0, 0, 0, 0, 1, 1, b'x']);
+    assert_eq!(bytes, [0, 1, 1, b'a', 0, 1, 0, 0, 0, 0, 0, 1, 1, b'x']);
 }
 
 #[test]
@@ -279,13 +280,10 @@ fn containers_sync_save_and_load() {
     let bn = b.local(&a.stable(note));
     assert_eq!(b.text(bn), "first second");
     assert_eq!(b.root(), "root");
-    // A file holds it all.
-    let mut file = currens::file::create();
-    currens::file::save(&mut file, a.log.view(), 0, a.doc.iter().copied(), &a.books);
-    let Ok(loaded) = currens::file::load::<char>(&file) else {
-        panic!("it loads")
-    };
-    assert_eq!(loaded.snapshot.expect("a snapshot").doc, a.doc);
+    // Stored, it's all there.
+    let stored = common::store(&a.log, &a.doc, &a.books);
+    let loaded = currens::open::<char>(&stored).unwrap();
+    assert_eq!(loaded.items, a.doc);
     assert_eq!(loaded.log.view().text_in(note, loaded.log.version()), "first second".chars().collect::<Vec<_>>());
     assert_eq!(loaded.log.view().map(None, loaded.log.version()), a.map(None));
 }
@@ -374,14 +372,14 @@ fn noted() -> (OpLog<char>, Vec<u8>) {
 #[test]
 fn a_chunk_with_a_container_reads_back_byte_for_byte() {
     let (log, bytes) = noted();
-    // compression, agents, "a", 2 runs:
+    // users, agents, "a", its user (none), 2 runs:
     //   agent 0, seq 0, no parents, set (7 << 1), "n", new (9) text (0)
     //   agent 0, seq 1, 1 parent (back 1), insert with a target (0 << 1 | 1),
     //   target 1, pos 0, count 1, "x"
     // then the table: 1 container, the chunk's event 0.
     assert_eq!(
         bytes,
-        [0, 1, 1, b'a', 2, 0, 0, 0, 14, 1, b'n', 9, 0, 0, 0, 1, 2, 1, 1, 0, 1, 1, b'x', 1, 0]
+        [0, 1, 1, b'a', 0, 2, 0, 0, 0, 14, 1, b'n', 9, 0, 0, 0, 1, 2, 1, 1, 0, 1, 1, b'x', 1, 0]
     );
     let mut back = OpLog::<char>::new();
     assert_eq!(back.decode_chunk(&bytes), Ok(2));
@@ -400,37 +398,37 @@ fn refused(bytes: &[u8]) -> String {
 fn decoding_refuses_a_target_that_isnt_a_container() {
     let (_, mut bytes) = noted();
     // The set's value: a string instead of a new container.
-    bytes[11] = 0; // null
-    bytes.remove(12);
+    bytes[12] = 0; // null
+    bytes.remove(13);
     assert_eq!(refused(&bytes), "a target that isn't an earlier container its run saw");
 }
 
 #[test]
 fn decoding_refuses_an_op_that_doesnt_suit_its_container() {
     let (_, mut bytes) = noted();
-    bytes[12] = 1; // a new map, which an insert doesn't suit
+    bytes[13] = 1; // a new map, which an insert doesn't suit
     assert_eq!(refused(&bytes), "an op that doesn't suit its container");
 }
 
 #[test]
 fn decoding_refuses_a_container_kind_it_doesnt_know() {
     let (_, mut bytes) = noted();
-    bytes[12] = 4; // the first kind reserved for forms to come (#115)
+    bytes[13] = 4; // the first kind reserved for forms to come (#115)
     assert_eq!(refused(&bytes), "a container kind this version doesn't know");
 }
 
 #[test]
 fn decoding_refuses_a_value_kind_it_doesnt_know() {
     let (_, mut bytes) = noted();
-    bytes[11] = 10;
+    bytes[12] = 10;
     assert_eq!(refused(&bytes), "a value kind this version doesn't know");
 }
 
 #[test]
 fn decoding_refuses_a_container_its_run_didnt_see() {
     let (_, mut bytes) = noted();
-    bytes[15] = 0; // the insert has no parents now
-    bytes.remove(16);
+    bytes[16] = 0; // the insert has no parents now
+    bytes.remove(17);
     assert_eq!(refused(&bytes), "a target that isn't an earlier container its run saw");
 }
 
@@ -471,7 +469,7 @@ fn many_writes_into_a_container_decode_and_a_branch_that_never_saw_it_doesnt() {
 #[test]
 fn decoding_refuses_a_target_past_the_table() {
     let (_, mut bytes) = noted();
-    bytes[18] = 2; // target 2: there's one container
+    bytes[19] = 2; // target 2: there's one container
     assert_eq!(refused(&bytes), "a target past the container table");
 }
 
@@ -704,7 +702,7 @@ proptest! {
 // ---- Every text is equal (currens#115) ----
 
 /// The same edits made to the content (`None`) and to a text container:
-/// inserts, a paste, a mark, a range and a comment, then a concurrent edit.
+/// inserts, a paste and a mark, then a concurrent edit.
 fn every_op(log: &mut OpLog<char>, text: Option<Lv>, v: Vec<Lv>) -> Vec<Lv> {
     let a = log.agent("a");
     let b = log.agent("b");
@@ -712,8 +710,6 @@ fn every_op(log: &mut OpLog<char>, text: Option<Lv>, v: Vec<Lv>) -> Vec<Lv> {
     let v = log.add_insert(text, a, &v, 0, "# One\nabc\n".chars());
     let v = log.add_paste(text, a, &v, 10, &[first + 6, first + 7]);
     let v = log.add_mark(text, a, &v, 0, 1);
-    let v = log.add_range(text, a, &v, first + 6, first + 8, "tag");
-    let v = log.add_comment(text, a, &v, first + 7, first + 8);
     let theirs = log.add_insert(text, b, &v, 0, "x".chars());
     let mine = log.add_delete(text, a, &v, 7..8);
     let both: Vec<Lv> = theirs.into_iter().chain(mine).collect();
@@ -739,8 +735,6 @@ fn a_text_container_takes_every_text_op_as_the_content_does() {
     assert_eq!(log.view().text_in(made[0], &v), plain.view().checkout(plain.version()));
     let levels = |b: &Accountant| (0..b.len()).map(|p| b.level(b.identities().item(p))).collect::<Vec<_>>();
     assert_eq!(levels(&books), levels(&content));
-    assert_eq!(books.ranges().len(), content.ranges().len());
-    assert_eq!(books.comments().len(), content.comments().len());
 
     // And it reads back from a chunk the same.
     let bytes = chunk(&log, 0);
@@ -748,14 +742,4 @@ fn a_text_container_takes_every_text_op_as_the_content_does() {
     assert_eq!(back.decode_chunk(&bytes), Ok(log.len()));
     assert_eq!(chunk(&back, 0), bytes);
     assert_eq!(back.view().text_in(made[0], back.version()), log.view().text_in(made[0], &v));
-}
-
-#[test]
-fn an_aside_is_on_its_own_texts_items() {
-    let mut log = OpLog::<char>::new();
-    let a = log.agent("a");
-    let made = log.add_set(None, a, &[], "t", Value::New(ContainerKind::Text));
-    let v = log.add_insert(None, a, &made, 0, "ab".chars());
-    // A comment in the container on the content's items.
-    assert!(std::panic::catch_unwind(move || log.add_comment(Some(made[0]), a, &v, 1, 2)).is_err());
 }

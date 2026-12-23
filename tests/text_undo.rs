@@ -33,7 +33,7 @@ impl Replica {
                     assert!(from <= self.editor.len() && to.end <= self.editor.len());
                     self.moved.push((from, self.editor[to].to_string()));
                 }
-                Edit::Section { .. } | Edit::Isolates | Edit::Lost { .. } => {}
+                Edit::Mark { .. } | Edit::Isolates | Edit::Lost { .. } => {}
             }
         }
         assert_eq!(self.editor, self.text.content().map_or(String::new(), |c| c.to_string()), "the edits are the text's");
@@ -139,35 +139,35 @@ fn a_replace_is_one_step() {
 }
 
 #[test]
-fn a_section_move_is_one_step() {
+fn a_move_of_marked_text_is_one_step() {
     let mut a = Replica::new("a");
     a.type_(0, "Intro\nbody\nLater\nmore\n");
-    let (_, e) = a.text.content_mut().mark_section(0, 1).unwrap();
+    let (intro, e) = a.text.content_mut().mark(0, 1).unwrap();
     a.apply(e.content);
-    let (later, e) = a.text.content_mut().mark_section(11, 1).unwrap();
+    let (later, e) = a.text.content_mut().mark(11, 1).unwrap();
     a.apply(e.content);
-    let e = a.text.content_mut().move_section(later, 0).unwrap();
+    let marks = |a: &Replica| -> Vec<_> { a.text.content().unwrap().marks().iter().map(|m| (m.id, m.at)).collect() };
+    let e = a.text.content_mut().move_text(11..22, 0).unwrap();
     a.apply(e.content);
     assert_eq!(a.editor, "Later\nmore\nIntro\nbody\n");
+    assert_eq!(marks(&a), [(later, 0), (intro, 11)]);
     assert!(a.undo());
     assert_eq!(a.editor, "Intro\nbody\nLater\nmore\n");
-    // The section went back with its id.
-    assert_eq!(a.text.content().unwrap().section_range(later), Some(11..22));
+    assert_eq!(marks(&a), [(intro, 0), (later, 11)]);
     assert!(a.redo());
     assert_eq!(a.editor, "Later\nmore\nIntro\nbody\n");
-    assert_eq!(a.text.content().unwrap().section_range(later), Some(0..11));
+    assert_eq!(marks(&a), [(later, 0), (intro, 11)]);
 }
 
 #[test]
-fn a_section_mark_is_undone() {
+fn a_mark_is_undone() {
     let mut a = Replica::new("a");
     a.type_(0, "Title\ntext");
-    let (title, e) = a.text.content_mut().mark_section(0, 1).unwrap();
+    let (_, e) = a.text.content_mut().mark(0, 1).unwrap();
     a.apply(e.content);
-    assert_eq!(a.text.content().unwrap().sections().len(), 1);
+    assert_eq!(a.text.content().unwrap().marks().len(), 1);
     assert!(a.undo());
-    assert!(a.text.content().unwrap().sections().is_empty());
-    assert_eq!(a.text.content().unwrap().section_range(title), None);
+    assert!(a.text.content().unwrap().marks().is_empty());
     assert_eq!(a.editor, "Title\ntext", "marks don't change the text");
 }
 
@@ -258,11 +258,10 @@ fn a_moved_text_goes_back_while_another_types_in_it() {
     assert_eq!(b.editor, a.editor);
 }
 
-/// The stacks are the replica's: a history opened again has nothing to
-/// undo, but its steps are all there. (Which were undos isn't saved, so
-/// undoing one could undo an undo.)
+/// Undo carries on in a text opened again, unless the app says to start
+/// afresh.
 #[test]
-fn an_opened_text_starts_with_nothing_to_undo() {
+fn an_opened_text_can_start_undo_afresh() {
     let mut a = Replica::new("a");
     a.type_(0, "kept");
     let mut file = Vec::new();
@@ -270,6 +269,7 @@ fn an_opened_text_starts_with_nothing_to_undo() {
     let mut again = Replica::new("a");
     again.text = Doc::open("a", &file).unwrap();
     again.editor = again.text.content().map_or(String::new(), |c| c.to_string());
+    again.text.start_undo();
     assert!(!again.undo());
     again.type_(4, "!");
     assert!(again.undo());
@@ -287,8 +287,9 @@ fn an_opened_undo_isnt_undone() {
     again.text = Doc::open("a", &file).unwrap();
     again.editor = again.text.content().map_or(String::new(), |c| c.to_string());
     assert!(!again.undo());
-    assert!(!again.redo());
     assert_eq!(again.editor, "");
+    assert!(again.redo());
+    assert_eq!(again.editor, "gone");
 }
 
 #[test]
@@ -408,7 +409,7 @@ proptest! {
                     let bs = boundaries(&rs[r].editor);
                     if bs.len() > 1 {
                         let at = *p.get(&bs[..bs.len() - 1]);
-                        let (_, e) = rs[r].text.content_mut().mark_section(at, level).unwrap();
+                        let (_, e) = rs[r].text.content_mut().mark(at, level).unwrap();
                         rs[r].apply(e.content);
                     }
                     Some(r)

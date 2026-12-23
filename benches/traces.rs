@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use diamond_types::list::OpLog as Diamond;
 use diamond_types::list::operation::OpKind;
-use currens::{Lv, Op, OpLog, Sequence};
+use currens::{Items, Lv, Op, OpLog, Sequence};
 use meitar::Rope;
 
 const TRACES: [(&str, &str); 7] = [
@@ -92,7 +92,7 @@ fn convert(dt: &Diamond) -> OpLog<char> {
 struct Text(Rope);
 
 impl Sequence<char> for Text {
-    fn insert(&mut self, pos: usize, items: &[char]) {
+    fn insert(&mut self, pos: usize, items: Items<'_, char>) {
         let text: String = items.iter().collect();
         let at = self.0.char_to_offset(pos);
         self.0.insert(at, &text);
@@ -101,19 +101,6 @@ impl Sequence<char> for Text {
     fn delete(&mut self, range: std::ops::Range<usize>) {
         let range = self.0.char_to_offset(range.start)..self.0.char_to_offset(range.end);
         self.0.remove(range);
-    }
-
-    fn move_range(&mut self, range: std::ops::Range<usize>, to: usize) {
-        let bytes = self.0.char_to_offset(range.start)..self.0.char_to_offset(range.end);
-        let moved: String = self.0.slice(bytes.clone()).chars().collect();
-        let at = self.0.char_to_offset(to);
-        self.0.remove(bytes.clone());
-        let at = if at > bytes.start {
-            at - bytes.len()
-        } else {
-            at
-        };
-        self.0.insert(at, &moved);
     }
 }
 

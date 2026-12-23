@@ -14,7 +14,6 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::codec::{Codec, DecodeError, get_usize, put_usize};
 use meitar::sumtree::cursor::Bias;
 use meitar::sumtree::{Item, SumTree, Summary};
 
@@ -38,19 +37,6 @@ impl Summary for Count {
     }
     fn concat(&mut self, other: &Self) {
         self.0 += other.0;
-    }
-}
-
-impl Codec for Run {
-    fn encode(&self, out: &mut Vec<u8>) {
-        put_usize(out, self.first);
-        put_usize(out, self.len);
-    }
-    fn decode(input: &mut &[u8]) -> Result<Self, DecodeError> {
-        Ok(Run {
-            first: get_usize(input)?,
-            len: get_usize(input)?,
-        })
     }
 }
 
@@ -220,55 +206,44 @@ impl Identities {
         self.learn(gone);
     }
 
-    /// Appends these identities' bytes: the window, the runs (a sum tree,
-    /// saved as its items), and the remembered deletes, by how far each is
-    /// past the one before.
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
-        put_usize(out, self.window);
-        self.ids.runs.encode(out);
-        put_usize(out, self.removed.len());
-        let mut prev = 0;
-        for (&delete, &item) in self.removed.iter() {
-            put_usize(out, delete - prev);
-            put_usize(out, item);
-            prev = delete;
-        }
+    /// Of a document whose items are `runs`, in order, where the latest
+    /// deletes `removed` these: as its state says.
+    pub(crate) fn standing(runs: &[Range<Lv>], removed: Vec<(Lv, Lv)>) -> Self {
+        let runs = runs.iter().map(|r| Run { first: r.start, len: r.len() });
+        let mut out = Identities {
+            ids: Ids { runs: SumTree::from_items(runs) },
+            // A state says nothing of where deleted items lie.
+            graves: None,
+            ..Identities::default()
+        };
+        out.learn(removed);
+        out
     }
 
-    /// Reads identities [`encode`](Self::encode) wrote, for a log of
-    /// `events` events.
-    pub(crate) fn decode(input: &mut &[u8], events: usize) -> Result<Self, DecodeError> {
-        let window = get_usize(input)?;
-        let runs = SumTree::<Run>::decode(input)?;
-        if runs
-            .items()
-            .iter()
-            .any(|r| r.len == 0 || r.first.checked_add(r.len).is_none_or(|end| end > events))
-        {
-            return Err(DecodeError::Invalid("an identity this log doesn't have"));
-        }
-        let n = get_usize(input)?;
-        let mut removed = BTreeMap::new();
-        let mut prev: usize = 0;
-        for _ in 0..n {
-            let delete = prev
-                .checked_add(get_usize(input)?)
-                .ok_or(DecodeError::Overflow)?;
-            let item = get_usize(input)?;
-            if delete >= events || item >= events {
-                return Err(DecodeError::Invalid("a delete this log doesn't have"));
+    /// The items in `range` of the document, as runs of inserts.
+    pub(crate) fn runs_in(&self, range: Range<usize>) -> impl Iterator<Item = Range<Lv>> + '_ {
+        let mut cursor = self.ids.runs.cursor::<Count>();
+        cursor.seek(&Count(range.start), Bias::Right);
+        let mut at = range.start;
+        std::iter::from_fn(move || {
+            if at >= range.end {
+                return None;
             }
-            removed.insert(delete, item);
-            prev = delete;
-        }
-        Ok(Identities {
-            ids: Ids { runs },
-            removed: Arc::new(removed),
-            older: Arc::new(BTreeMap::new()),
-            // A file says nothing of where deleted items lie.
-            graves: None,
-            window,
+            let run = *cursor.item()?;
+            let start = cursor.start().0;
+            let from = run.first + (at - start);
+            let end = (start + run.len).min(range.end);
+            let out = from..from + (end - at);
+            at = end;
+            cursor.next();
+            Some(out)
         })
+    }
+
+    /// What each of the latest deletes removed, in order: those in the
+    /// window.
+    pub(crate) fn latest_removed(&self) -> impl Iterator<Item = (Lv, Lv)> + '_ {
+        self.removed.iter().map(|(&d, &i)| (d, i))
     }
 
     /// Remembers what deletes removed. The oldest past the window leave
@@ -380,37 +355,6 @@ impl Ids {
         }
     }
 
-    /// The items in `range` move to `to` (a position before the move,
-    /// outside the range or at either end), as `Rope::move_range` moves
-    /// text.
-    pub(crate) fn move_range(&mut self, range: Range<usize>, to: usize) {
-        debug_assert!(to <= range.start || to >= range.end);
-        if range.is_empty() || to == range.start || to == range.end {
-            return;
-        }
-        // Cut out, and spliced back in: whole subtrees, so it costs the
-        // tree's height, not the runs moved.
-        let (lo, mid, hi) = if to < range.start {
-            (to, range.start, range.end)
-        } else {
-            (range.start, range.end, to)
-        };
-        for p in [lo, mid, hi] {
-            self.cut(p);
-        }
-        let mut cursor = self.runs.cursor::<Count>();
-        let a = cursor.slice(&Count(lo), Bias::Right);
-        let b = cursor.slice(&Count(mid), Bias::Right);
-        let c = cursor.slice(&Count(hi), Bias::Right);
-        let d = cursor.suffix();
-        // [a][b][c][d] becomes [a][c][b][d]: the two middle pieces swap.
-        let mut out = a;
-        for piece in [c, b, d] {
-            join(&mut out, piece);
-        }
-        self.runs = out;
-    }
-
     /// Makes `pos` a boundary between runs.
     fn cut(&mut self, pos: usize) {
         if pos == 0 || pos >= self.len() {
@@ -440,17 +384,6 @@ impl Ids {
     }
 }
 
-/// `b` after `a`, joining the run where they meet if it carries on.
-fn join(a: &mut SumTree<Run>, mut b: SumTree<Run>) {
-    if let (Some(last), Some(first)) = (a.last().copied(), b.first().copied())
-        && last.first + last.len == first.first
-    {
-        a.update_last(|r| r.len += first.len);
-        b.remove_at::<Count>(&Count(0), Bias::Right);
-    }
-    a.append(b);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,12 +402,10 @@ mod tests {
         let all: Vec<_> = [100, 102, 104, 200, 201].iter().map(|&d| ids.removed(d)).collect();
         assert_eq!(all, [Some(2), Some(4), Some(6), Some(9), Some(8)]);
         assert_eq!(ids.older.len(), 1, "one run");
-        let mut bytes = Vec::new();
-        ids.encode(&mut bytes);
-        let read = Identities::decode(&mut &bytes[..], 300).unwrap();
+        let read = Identities::standing(&[], ids.latest_removed().collect());
         let saved: Vec<_> = [100, 104, 200, 201].iter().map(|&d| read.removed(d)).collect();
         assert_eq!(saved, [None, Some(6), Some(9), Some(8)]);
-        assert!(read.graves.is_none(), "a file knows no graves");
+        assert!(read.graves.is_none(), "a state knows no graves");
     }
 
     proptest! {
@@ -504,40 +435,6 @@ mod tests {
                 for (k, &lv) in want.iter().enumerate() {
                     prop_assert_eq!(ids.get(k), lv);
                 }
-            }
-        }
-
-        /// Moving runs (spliced as subtrees) keeps the same identities as
-        /// moving them in a plain list, and joins runs that meet.
-        #[test]
-        fn moves_match_a_vec(
-            runs in prop::collection::vec((1usize..5, any::<bool>()), 1..60),
-            moves in prop::collection::vec((any::<prop::sample::Index>(), any::<prop::sample::Index>(), any::<prop::sample::Index>()), 1..40),
-        ) {
-            let mut ids = Ids::default();
-            let mut want: Vec<Lv> = Vec::new();
-            let mut next = 0;
-            for (n, gap) in runs {
-                let first = if gap { next + 1 } else { next };
-                ids.insert(want.len(), first, n);
-                want.extend(first..first + n);
-                next = first + n;
-            }
-            for (a, b, t) in moves {
-                let (a, b) = (a.index(want.len()), b.index(want.len()));
-                let range = a.min(b)..a.max(b) + 1;
-                let to = t.index(want.len() + 1);
-                if to > range.start && to < range.end {
-                    continue;
-                }
-                ids.move_range(range.clone(), to);
-                let moved: Vec<Lv> = want.drain(range.clone()).collect();
-                let at = if to > range.start { to - moved.len() } else { to };
-                want.splice(at..at, moved);
-                ids.runs.check().map_err(TestCaseError::fail)?;
-                prop_assert_eq!(ids.runs().flatten().collect::<Vec<_>>(), want.clone());
-                let runs: Vec<_> = ids.runs().collect();
-                prop_assert!(runs.windows(2).all(|w| w[0].end != w[1].start), "runs that meet are joined: {:?}", runs);
             }
         }
     }
