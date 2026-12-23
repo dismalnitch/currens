@@ -99,7 +99,7 @@ fn lineage(log: &OpLog<char>) -> std::collections::BTreeSet<((String, u64), (Str
 
 /// How many of each writer's events a log has.
 fn had(log: &OpLog<char>) -> std::collections::BTreeSet<currens::chunk::Span> {
-    let known = log.view().known_chunk(&[]);
+    let known = log.view().known_chunk(&[], currens::chunk::LIMIT);
     currens::chunk::label(&known).unwrap().0.edits.into_iter().collect()
 }
 
@@ -228,7 +228,7 @@ fn run(n: usize, acts: &[Act]) -> Result<(), String> {
             }
             Act::Gossip { p, to } => {
                 if p != to {
-                    queue.push((p, to, peers[p].log.view().known_chunk(&[])));
+                    queue.push((p, to, peers[p].log.view().known_chunk(&[], peers[p].limit)));
                 }
                 vec![]
             }
@@ -304,7 +304,7 @@ fn run(n: usize, acts: &[Act]) -> Result<(), String> {
         for (p, peer) in peers.iter().enumerate() {
             for to in 0..n {
                 if p != to {
-                    queue.push((p, to, peer.log.view().known_chunk(&[])));
+                    queue.push((p, to, peer.log.view().known_chunk(&[], peer.limit)));
                 }
             }
         }

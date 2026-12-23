@@ -7,6 +7,8 @@
 
 use std::collections::BTreeMap;
 
+mod common;
+
 use currens::{Accountant, AgentId, ContainerKind, Lv, OpLog, Value};
 
 /// A replica: its own log (numbered its own way), its books of the root
@@ -278,13 +280,10 @@ fn containers_sync_save_and_load() {
     let bn = b.local(&a.stable(note));
     assert_eq!(b.text(bn), "first second");
     assert_eq!(b.root(), "root");
-    // A file holds it all.
-    let mut file = currens::file::create();
-    currens::file::save(&mut file, a.log.view(), 0, a.doc.iter().copied(), &a.books);
-    let Ok(loaded) = currens::file::load::<char>(&file) else {
-        panic!("it loads")
-    };
-    assert_eq!(loaded.snapshot.expect("a snapshot").doc, a.doc);
+    // Stored, it's all there.
+    let stored = common::store(&a.log, &a.doc, &a.books);
+    let loaded = currens::open::<char>(&stored).unwrap();
+    assert_eq!(loaded.items, a.doc);
     assert_eq!(loaded.log.view().text_in(note, loaded.log.version()), "first second".chars().collect::<Vec<_>>());
     assert_eq!(loaded.log.view().map(None, loaded.log.version()), a.map(None));
 }

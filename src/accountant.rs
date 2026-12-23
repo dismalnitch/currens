@@ -16,7 +16,7 @@
 //! handing the edit back. Everything from elsewhere is
 //! [`merge`](Accountant::merge)d, and its changes applied.
 
-use crate::codec::{DecodeError, get_usize, put_usize};
+use crate::codec::DecodeError;
 
 use crate::anchors::Anchors;
 use crate::oplog::Log;
@@ -292,56 +292,34 @@ impl Accountant {
         self.merge(log, to);
     }
 
-    /// Appends the books' bytes: the version, the identities, the anchors,
-    /// the outline, and its ghosts (#19): each deleted heading that keeps
-    /// its place, and the place.
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
-        put_usize(out, self.version.len());
-        for &lv in &self.version {
-            put_usize(out, lv);
-        }
-        self.ids.encode(out);
-        self.anchors.encode(out);
-        self.outline.encode(out);
-        let ghosts = self.outline.ghosts();
-        put_usize(out, ghosts.len());
-        for (item, place) in ghosts {
-            put_usize(out, item);
-            put_usize(out, place);
-        }
+    /// The outline's marks, for the document's state: see
+    /// [`Outline::marks`].
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn marks(&self) -> (Vec<(usize, u8)>, Vec<(Lv, u8, Option<usize>)>) {
+        self.outline.marks()
     }
 
-    /// Reads books [`encode`](Self::encode) wrote, for a log of `events`
-    /// events.
-    pub(crate) fn decode(input: &mut &[u8], events: usize) -> Result<Self, DecodeError> {
-        let n = get_usize(input)?;
-        let mut version = Vec::with_capacity(n.min(input.len()));
-        for _ in 0..n {
-            let lv = get_usize(input)?;
-            if lv >= events {
-                return Err(DecodeError::Invalid("a version this log doesn't have"));
-            }
-            version.push(lv);
-        }
-        let ids = Identities::decode(input, events)?;
-        let anchors = Anchors::decode(input, events)?;
-        let mut outline = Outline::decode(input, events)?;
-        let ghosts = (0..get_usize(input)?)
-            .map(|_| Ok((get_usize(input)?, get_usize(input)?)))
-            .collect::<Result<Vec<(Lv, usize)>, DecodeError>>()?;
-        outline.place_ghosts(&ghosts)?;
+    /// The books of a document at `version`, as its state says: who its
+    /// items are, its marks, and what the latest deletes removed.
+    pub(crate) fn standing(
+        version: &[Lv],
+        runs: &[std::ops::Range<Lv>],
+        shown: &[(usize, u8)],
+        hidden: &[(Lv, u8, Option<usize>)],
+        removed: Vec<(Lv, Lv)>,
+    ) -> Result<Self, DecodeError> {
+        let ids = Identities::standing(runs, removed);
+        let outline = Outline::standing(&ids, shown, hidden)?;
         let mut recent = Recent::default();
-        recent.keep(&version, &ids.ids);
+        recent.keep(version, &ids.ids);
         Ok(Accountant {
-            version,
+            version: version.to_vec(),
+            anchors: Anchors::new(ids.len()),
             ids,
-            anchors,
             outline,
             recent,
-            floors: Default::default(),
             moves: crate::follow::Moves::stale(),
-            marked: Default::default(),
-            units_backwards: false,
+            ..Accountant::default()
         })
     }
 }
@@ -375,57 +353,4 @@ fn ranges_of(events: &[Lv]) -> Vec<std::ops::Range<Lv>> {
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::OpLog;
-
-    /// The books read back as saved.
-    #[test]
-    fn the_books_round_trip() {
-        let mut log = OpLog::<char>::new();
-        let a = log.agent("a");
-        let v = log.add_insert(None, a, &[], 0, "abcdef".chars());
-        let v = log.add_delete(None, a, &v, 1..3);
-        let mut books = Accountant::new();
-        books.merge(log.view(), &v);
-        books.watch(2);
-        let mut bytes = Vec::new();
-        books.encode(&mut bytes);
-        let back = Accountant::decode(&mut bytes.as_slice(), log.len()).unwrap();
-        assert_eq!(back.version, books.version);
-        assert_eq!(back.len(), books.len());
-        assert_eq!(back.anchors.position(back.ids.item(2)), Some(2));
-    }
-}
-
-#[cfg(test)]
-mod outline_tests {
-    use super::*;
-    use crate::OpLog;
-
-    /// The outline is in the books, and reads back as saved.
-    #[test]
-    fn the_outline_round_trips() {
-        let mut log = OpLog::<char>::new();
-        let a = log.agent("a");
-        let v = log.add_insert(None, a, &[], 0, "abcdef".chars());
-        let v = log.add_mark(None, a, &v, 1, 2);
-        let v = log.add_mark(None, a, &v, 4, 1);
-        let v = log.add_delete(None, a, &v, 4..5);
-        let mut books = Accountant::new();
-        books.merge(log.view(), &v);
-        let mut bytes = Vec::new();
-        books.encode(&mut bytes);
-        let back = Accountant::decode(&mut bytes.as_slice(), log.len()).unwrap();
-        assert_eq!(back.sections(), books.sections());
-        assert_eq!(back.level(4), 1, "a deleted item keeps its mark");
-        // And its section, headless, at its place (#19).
-        assert_eq!(back.sections().len(), 2);
-        assert_eq!(back.sections()[1].start, crate::Start::Headless);
-        assert_eq!(back.sections()[1].pos, 4);
-        assert_eq!(back.headless(), vec![4]);
-    }
 }

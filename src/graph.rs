@@ -253,6 +253,25 @@ impl Graph {
             .collect()
     }
 
+    /// `agent`'s events `seqs` as ranges of this graph's numbers, in order:
+    /// `None` if it hasn't all of them.
+    pub(crate) fn spans_of_seqs(&self, agent: AgentId, seqs: Range<u64>) -> Option<Vec<Range<Lv>>> {
+        if seqs.end > self.next_seq[agent.index()] {
+            return None;
+        }
+        let spans = &self.spans[agent.index()];
+        let mut out = Vec::new();
+        let mut at = seqs.start;
+        while at < seqs.end {
+            let (&seq, &(lv, len)) = spans.range(..=at).next_back()?;
+            let from = (at - seq) as usize;
+            let n = (len - from).min((seqs.end - at) as usize);
+            out.push(lv + from..lv + from + n);
+            at += n as u64;
+        }
+        Some(out)
+    }
+
     /// The history a step at a time (#14): the versions after each step,
     /// in this log's order, each holding only whole steps. Where the
     /// events of a step need part of another (it saw that one half done),

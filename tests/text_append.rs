@@ -3,6 +3,7 @@
 //! cut off by a crash loses nothing that came before it, nor anything
 //! appended after the file is cut back to its good bytes.
 
+use currens::OpenedDoc;
 use currens::text::Doc;
 
 /// Appends `text`'s save to `file`.
@@ -23,7 +24,7 @@ fn appended_saves_open_as_the_text() {
     keep(&mut t, &mut file, false);
     // The last save had no snapshot: opening reads the history after the
     // last one again.
-    let (back, good) = Doc::open_to_append("bo", &file).unwrap();
+    let OpenedDoc { doc: back, good, .. } = Doc::open_to_append("bo", &file).unwrap();
     assert_eq!(back.content().unwrap().to_string(), "one two three");
     assert_eq!(good, file.len());
     // And a whole save of the same text says the same.
@@ -56,7 +57,7 @@ fn appending_carries_on_from_an_opened_file() {
     let mut file = Vec::new();
     let _ = t.content_mut().insert(0, "one").unwrap();
     t.save(&mut file);
-    let (mut again, good) = Doc::open_to_append("ana@2", &file).unwrap();
+    let OpenedDoc { doc: mut again, good, .. } = Doc::open_to_append("ana@2", &file).unwrap();
     assert_eq!(good, file.len());
     let _ = again.content_mut().insert(3, " two").unwrap();
     keep(&mut again, &mut file, false);
@@ -74,7 +75,8 @@ fn a_save_cut_off_loses_only_itself() {
     let more = t.append(false);
     // A crash partway through writing the second save.
     file.extend_from_slice(&more[..more.len() / 2]);
-    let (mut back, good) = Doc::open_to_append("ana@2", &file).unwrap();
+    let OpenedDoc { doc: mut back, good, damaged, .. } = Doc::open_to_append("ana@2", &file).unwrap();
+    assert!(damaged);
     assert_eq!(back.content().unwrap().to_string(), "one");
     assert_eq!(good, whole, "the good bytes end where the cut-off save began");
     // Cut back to the good bytes, what's appended next is read.

@@ -353,6 +353,28 @@ impl TreeState {
         log.node_tree(node).and_then(|t| self.tree(t)).is_some_and(|t| t.is_live(node))
     }
 
+    /// Every tree's nodes, parents first and siblings in order, each with
+    /// its parent: by tree, in order.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn all(&self) -> Vec<(Lv, Vec<(Lv, Option<Lv>)>)> {
+        let mut out: Vec<_> = self
+            .trees
+            .iter()
+            .map(|(&tree, t)| {
+                let mut nodes = Vec::new();
+                let kids = |of| t.kids(of).map(|(_, n)| n).collect::<Vec<_>>();
+                let mut next: Vec<(Lv, Option<Lv>)> = kids(TreeParent::Root).into_iter().rev().map(|n| (n, None)).collect();
+                while let Some((n, parent)) = next.pop() {
+                    nodes.push((n, parent));
+                    next.extend(kids(TreeParent::Node(n)).into_iter().rev().map(|k| (k, Some(n))));
+                }
+                (tree, nodes)
+            })
+            .collect();
+        out.sort_unstable_by_key(|t| t.0);
+        out
+    }
+
     /// `parent`'s children in tree `tree`, in order.
     pub fn children(&self, tree: Lv, parent: TreeParent) -> Vec<Lv> {
         self.tree(tree).map(|t| t.kids(parent).map(|(_, n)| n).collect()).unwrap_or_default()

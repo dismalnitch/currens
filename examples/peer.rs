@@ -175,7 +175,7 @@ fn main() {
 
         // Tell the other side what we have, every few milliseconds.
         if last_summary.elapsed() >= Duration::from_millis(5) {
-            send(&mut out, SYNC, &log.view().known_chunk(&[]));
+            send(&mut out, SYNC, &log.view().known_chunk(&[], chunk::LIMIT));
             last_summary = Instant::now();
         }
 
@@ -185,7 +185,7 @@ fn main() {
             send(&mut out, DONE, &[]);
             sent_done = true;
         }
-        if sent_done && their_done && !sent_hash && theirs == chunk::label(&log.view().known_chunk(&[])).ok().map(|(l, _)| l) {
+        if sent_done && their_done && !sent_hash && theirs == chunk::label(&log.view().known_chunk(&[], chunk::LIMIT)).ok().map(|(l, _)| l) {
             send(&mut out, HASH, &hash(&doc).to_le_bytes());
             sent_hash = true;
         }

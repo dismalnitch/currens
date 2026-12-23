@@ -30,9 +30,10 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use crate::codec::{DecodeError, get_usize, put_usize};
+use crate::codec::DecodeError;
 
 use crate::anchors::Anchors;
+use crate::ids::Identities;
 use crate::oplog::Lv;
 use crate::walk::Change;
 
@@ -305,50 +306,51 @@ impl Outline {
         Some(me.pos..end)
     }
 
-    /// Each ghost (a deleted heading's place) and its place: side data,
-    /// beside the books.
-    pub(crate) fn ghosts(&self) -> Vec<(Lv, usize)> {
-        self.anchors.ghosts()
-    }
-
-    /// Puts back the ghosts [`ghosts`](Self::ghosts) listed, after
-    /// [`decode`](Self::decode).
-    pub(crate) fn place_ghosts(&mut self, ghosts: &[(Lv, usize)]) -> Result<(), DecodeError> {
-        self.anchors.place_ghosts(ghosts)
-    }
-
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
-        put_usize(out, self.levels.len());
-        let mut prev = 0;
+    /// The marked items: those that show, by where, with their levels; and
+    /// those that don't, each with its level and its place, if it keeps one,
+    /// in order of place.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn marks(&self) -> (Vec<(usize, u8)>, Vec<(Lv, u8, Option<usize>)>) {
+        let mut shown = Vec::new();
+        let mut hidden = Vec::new();
+        let ghosts = self.anchors.ghosts();
         for (&item, &level) in &self.levels {
-            put_usize(out, item - prev);
-            put_usize(out, level as usize);
-            prev = item;
+            match self.anchors.position(item) {
+                Some(pos) => shown.push((pos, level)),
+                None if self.anchors.is_ghost(item) => {}
+                None => hidden.push((item, level, None)),
+            }
         }
-        self.anchors.encode(out);
+        shown.sort_unstable();
+        let kept = ghosts.into_iter().filter_map(|(item, at)| Some((item, *self.levels.get(&item)?, Some(at))));
+        hidden.extend(kept);
+        (shown, hidden)
     }
 
-    pub(crate) fn decode(input: &mut &[u8], events: usize) -> Result<Self, DecodeError> {
-        let n = get_usize(input)?;
+    /// Of a document of `ids`, with these [`marks`](Self::marks).
+    pub(crate) fn standing(
+        ids: &Identities,
+        shown: &[(usize, u8)],
+        hidden: &[(Lv, u8, Option<usize>)],
+    ) -> Result<Self, DecodeError> {
         let mut levels = BTreeMap::new();
-        let mut prev: usize = 0;
-        for _ in 0..n {
-            let item = prev
-                .checked_add(get_usize(input)?)
-                .ok_or(DecodeError::Overflow)?;
-            let level = get_usize(input)?;
-            if item >= events || level == 0 || level > u8::MAX as usize {
-                return Err(DecodeError::Invalid("a mark this log can't have"));
+        let mut anchors = Anchors::falling_back(ids.len());
+        for &(pos, level) in shown {
+            let item = ids.item(pos);
+            if level == 0 || levels.insert(item, level).is_some() {
+                return Err(DecodeError::Invalid("a mark that can't be"));
             }
-            levels.insert(item, level as u8);
-            prev = item;
+            anchors.watch(pos, item);
         }
-        let mut anchors = Anchors::decode(input, events)?;
-        anchors.fall_back();
-        Ok(Outline {
-            levels,
-            anchors,
-            ..Outline::default()
-        })
+        let mut ghosts = Vec::new();
+        for &(item, level, at) in hidden {
+            if level == 0 || levels.insert(item, level).is_some() {
+                return Err(DecodeError::Invalid("a mark that can't be"));
+            }
+            anchors.watch_deleted(item);
+            ghosts.extend(at.map(|at| (item, at)));
+        }
+        anchors.place_ghosts(&ghosts)?;
+        Ok(Outline { levels, anchors, ..Outline::default() })
     }
 }

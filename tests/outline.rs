@@ -2,6 +2,8 @@
 //! place by default; policies can carry it on or fold it; every deletion
 //! that leaves a section headless is reported once, and so is its end.
 
+mod common;
+
 use currens::reference;
 use currens::{
     Accountant, Ambiguity, Lv, Next, Op, OpLog, Policy, Resolution, Section, Start,
@@ -213,10 +215,8 @@ fn headless_sections_are_saved_with_the_books() {
     let v = log.add_delete(None, a, &v, 9..10);
     let v = log.add_delete(None, a, &v, 5..6);
     r.merge(&log, &v);
-    let mut file = currens::file::create();
-    currens::file::save(&mut file, log.view(), 0, r.doc.iter().cloned(), &r.books);
-    let loaded = currens::file::load::<char>(&file).unwrap();
-    let back = loaded.snapshot.unwrap().accountant;
+    let stored = common::store(&log, &r.doc, &r.books);
+    let back = currens::open::<char>(&stored).unwrap().books;
     assert_eq!(back.sections(), r.books.sections());
     assert_eq!(back.headless(), vec![5, 9]);
 }

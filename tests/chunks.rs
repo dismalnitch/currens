@@ -224,6 +224,17 @@ fn an_edit_bigger_than_a_chunk() {
         b.receive(&a.since(&[]).unwrap().concat()).unwrap();
         assert_same(&a, &b);
     }
+    // A part that comes again while the edit's held is nothing new.
+    let mut b = Doc::new("b");
+    a.set_chunk_limit(5000);
+    let chunks = a.since(&[]).unwrap();
+    for c in chunks[1..].iter().chain(&chunks[1..3]) {
+        b.receive(c).unwrap();
+    }
+    assert_eq!(b.needs(), [Span::new("a", 0..1)]);
+    b.receive(&chunks[0]).unwrap();
+    assert!(b.append(false).len() < 300_000, "what's held no longer isn't stored again");
+    assert_same(&a, &b);
     // Sent again to say it ended a step, it's taken in for that.
     let mut c = Doc::new("c");
     let mut b = Doc::new("b");
@@ -310,6 +321,32 @@ fn undo_waits_for_a_step_it_hasnt_got() {
     desk.set(MapId::ROOT, "new", Value::Int(1));
     desk.undo().unwrap();
     assert!(desk.get(MapId::ROOT, "new").is_none());
+}
+
+/// A step not here might be the one to undo or redo next, so neither goes
+/// round it to another.
+#[test]
+fn undo_doesnt_go_round_a_step_it_hasnt_got() {
+    let [mut phone, mut pad, mut desk] = ["phone", "pad", "desk"].map(|d| Doc::new_for(&format!("ana@{d}"), "ana"));
+    desk.set(MapId::ROOT, "d", Value::Int(1));
+    desk.set(MapId::ROOT, "e", Value::Int(1));
+    sync(&mut desk, &mut pad);
+    phone.begin_group();
+    desk.receive(&phone.set(MapId::ROOT, "p", Value::Int(1)).unwrap().send.unwrap()).unwrap();
+    let end = phone.end_group().send.unwrap();
+    sync(&mut phone, &mut pad);
+    // The pad undoes the desk's latest.
+    desk.receive(&pad.undo().unwrap().send.unwrap()).unwrap();
+    assert!(desk.get(MapId::ROOT, "e").is_none());
+    assert_eq!(desk.needs(), [Span::new("ana@phone", 0..1)]);
+    assert!(desk.undo().is_none() && desk.redo().is_none());
+    desk.receive(&end).unwrap();
+    desk.redo().unwrap();
+    assert!(desk.get(MapId::ROOT, "e").is_some());
+    for key in ["e", "p", "d"] {
+        desk.undo().unwrap();
+        assert!(desk.get(MapId::ROOT, key).is_none(), "{key}");
+    }
 }
 
 #[test]

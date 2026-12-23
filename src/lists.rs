@@ -316,6 +316,11 @@ impl ListState {
         Some(self.lists.get(&list)?.live.places())
     }
 
+    /// Every list.
+    pub(crate) fn all(&self) -> impl Iterator<Item = Lv> + '_ {
+        self.lists.keys().copied()
+    }
+
     /// List `list`'s items, as [`OpLog::list`] says.
     pub fn list(&self, list: Lv) -> Option<Vec<(Lv, Value)>> {
         Some(

@@ -14,7 +14,6 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::codec::{Codec, DecodeError, get_usize, put_usize};
 use meitar::sumtree::cursor::Bias;
 use meitar::sumtree::{Item, SumTree, Summary};
 
@@ -38,19 +37,6 @@ impl Summary for Count {
     }
     fn concat(&mut self, other: &Self) {
         self.0 += other.0;
-    }
-}
-
-impl Codec for Run {
-    fn encode(&self, out: &mut Vec<u8>) {
-        put_usize(out, self.first);
-        put_usize(out, self.len);
-    }
-    fn decode(input: &mut &[u8]) -> Result<Self, DecodeError> {
-        Ok(Run {
-            first: get_usize(input)?,
-            len: get_usize(input)?,
-        })
     }
 }
 
@@ -220,55 +206,44 @@ impl Identities {
         self.learn(gone);
     }
 
-    /// Appends these identities' bytes: the window, the runs (a sum tree,
-    /// saved as its items), and the remembered deletes, by how far each is
-    /// past the one before.
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
-        put_usize(out, self.window);
-        self.ids.runs.encode(out);
-        put_usize(out, self.removed.len());
-        let mut prev = 0;
-        for (&delete, &item) in self.removed.iter() {
-            put_usize(out, delete - prev);
-            put_usize(out, item);
-            prev = delete;
-        }
+    /// Of a document whose items are `runs`, in order, where the latest
+    /// deletes `removed` these: as its state says.
+    pub(crate) fn standing(runs: &[Range<Lv>], removed: Vec<(Lv, Lv)>) -> Self {
+        let runs = runs.iter().map(|r| Run { first: r.start, len: r.len() });
+        let mut out = Identities {
+            ids: Ids { runs: SumTree::from_items(runs) },
+            // A state says nothing of where deleted items lie.
+            graves: None,
+            ..Identities::default()
+        };
+        out.learn(removed);
+        out
     }
 
-    /// Reads identities [`encode`](Self::encode) wrote, for a log of
-    /// `events` events.
-    pub(crate) fn decode(input: &mut &[u8], events: usize) -> Result<Self, DecodeError> {
-        let window = get_usize(input)?;
-        let runs = SumTree::<Run>::decode(input)?;
-        if runs
-            .items()
-            .iter()
-            .any(|r| r.len == 0 || r.first.checked_add(r.len).is_none_or(|end| end > events))
-        {
-            return Err(DecodeError::Invalid("an identity this log doesn't have"));
-        }
-        let n = get_usize(input)?;
-        let mut removed = BTreeMap::new();
-        let mut prev: usize = 0;
-        for _ in 0..n {
-            let delete = prev
-                .checked_add(get_usize(input)?)
-                .ok_or(DecodeError::Overflow)?;
-            let item = get_usize(input)?;
-            if delete >= events || item >= events {
-                return Err(DecodeError::Invalid("a delete this log doesn't have"));
+    /// The items in `range` of the document, as runs of inserts.
+    pub(crate) fn runs_in(&self, range: Range<usize>) -> impl Iterator<Item = Range<Lv>> + '_ {
+        let mut cursor = self.ids.runs.cursor::<Count>();
+        cursor.seek(&Count(range.start), Bias::Right);
+        let mut at = range.start;
+        std::iter::from_fn(move || {
+            if at >= range.end {
+                return None;
             }
-            removed.insert(delete, item);
-            prev = delete;
-        }
-        Ok(Identities {
-            ids: Ids { runs },
-            removed: Arc::new(removed),
-            older: Arc::new(BTreeMap::new()),
-            // A file says nothing of where deleted items lie.
-            graves: None,
-            window,
+            let run = *cursor.item()?;
+            let start = cursor.start().0;
+            let from = run.first + (at - start);
+            let end = (start + run.len).min(range.end);
+            let out = from..from + (end - at);
+            at = end;
+            cursor.next();
+            Some(out)
         })
+    }
+
+    /// What each of the latest deletes removed, in order: those in the
+    /// window.
+    pub(crate) fn latest_removed(&self) -> impl Iterator<Item = (Lv, Lv)> + '_ {
+        self.removed.iter().map(|(&d, &i)| (d, i))
     }
 
     /// Remembers what deletes removed. The oldest past the window leave
@@ -427,12 +402,10 @@ mod tests {
         let all: Vec<_> = [100, 102, 104, 200, 201].iter().map(|&d| ids.removed(d)).collect();
         assert_eq!(all, [Some(2), Some(4), Some(6), Some(9), Some(8)]);
         assert_eq!(ids.older.len(), 1, "one run");
-        let mut bytes = Vec::new();
-        ids.encode(&mut bytes);
-        let read = Identities::decode(&mut &bytes[..], 300).unwrap();
+        let read = Identities::standing(&[], ids.latest_removed().collect());
         let saved: Vec<_> = [100, 104, 200, 201].iter().map(|&d| read.removed(d)).collect();
         assert_eq!(saved, [None, Some(6), Some(9), Some(8)]);
-        assert!(read.graves.is_none(), "a file knows no graves");
+        assert!(read.graves.is_none(), "a state knows no graves");
     }
 
     proptest! {

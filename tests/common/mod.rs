@@ -4,7 +4,7 @@
 // These read the document after each edit, not what the edit reports.
 #![allow(unused_must_use)]
 
-use currens::Start;
+use currens::{Accountant, OpLog, Start, chunk};
 use currens::text::{Direction, Doc, Held, Kind, ListId, MapId, Parent, TextId, TreeId, Value};
 
 pub fn text(d: &Doc) -> String {
@@ -147,4 +147,12 @@ pub fn edit(d: &mut Doc, what: u8, x: usize, y: usize, z: i64) {
         }
         _ => {}
     }
+}
+
+/// A log and its main sequence as an app stores them: all its edits, then
+/// the document as it stands.
+pub fn store(log: &OpLog<char>, doc: &[char], books: &Accountant) -> Vec<u8> {
+    let mut out = log.view().chunks_since(&[], None, chunk::LIMIT).concat();
+    out.extend(log.view().state_chunks(&[], doc.iter().copied(), books, chunk::LIMIT).concat());
+    out
 }

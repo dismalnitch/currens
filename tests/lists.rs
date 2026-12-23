@@ -118,7 +118,7 @@ impl Replica {
 
     /// What `other` has that this one doesn't, as a chunk of just that.
     fn pull_from(&mut self, other: &Replica) {
-        let (mine, _) = chunk::label(&self.log.view().known_chunk(&[])).unwrap();
+        let (mine, _) = chunk::label(&self.log.view().known_chunk(&[], chunk::LIMIT)).unwrap();
         let new = other.log.view().chunks_since(&[], Some(&mine), chunk::LIMIT);
         if new.is_empty() {
             return;

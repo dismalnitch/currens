@@ -1,9 +1,10 @@
-//! Saving and loading: a file must give back exactly what was saved, a crash
-//! at any byte must lose only the save it cut off, a damaged byte must be
-//! caught, and a chunk must sync a log as `pull` does.
+//! Storing and opening: chunks must give back exactly what was stored, a
+//! crash at any byte must lose only what it cut off, a damaged byte must be
+//! caught and cost only its own chunk, and a chunk must sync a log as
+//! `pull` does.
 
-use currens::file::{self, Loaded};
-use currens::{Accountant, Lv, Op, OpLog};
+use currens::chunk::{self, label};
+use currens::{Accountant, Lv, Op, OpLog, Opened, open};
 use proptest::prelude::*;
 
 #[derive(Clone, Debug)]
@@ -26,11 +27,12 @@ enum Act {
         r: usize,
         from: usize,
     },
+    /// Watches an item: the replica's own business, and not stored.
     Watch {
         r: usize,
         at: u16,
     },
-    /// Replica 0 saves.
+    /// Replica 0 stores what's new, and its state.
     Save,
 }
 
@@ -173,18 +175,18 @@ fn events(log: &OpLog<char>) -> Events {
         .collect()
 }
 
-/// What a replica saves, to compare with what loads.
+/// What a replica stores, to compare with what opens.
 #[derive(Debug, PartialEq)]
 struct State {
     version: Vec<Lv>,
     doc: Vec<char>,
     ids: Vec<Lv>,
     removed: Vec<(Lv, Lv)>,
-    anchors: Vec<(Lv, Option<usize>, bool)>,
+    marks: String,
 }
 
 fn state(log: &OpLog<char>, doc: &[char], books: &Accountant) -> State {
-    let (ids, anchors) = (books.identities(), books.anchors());
+    let ids = books.identities();
     State {
         version: books.version().to_vec(),
         doc: doc.to_vec(),
@@ -192,17 +194,14 @@ fn state(log: &OpLog<char>, doc: &[char], books: &Accountant) -> State {
         removed: (0..log.len())
             .filter_map(|lv| ids.removed(lv).map(|item| (lv, item)))
             .collect(),
-        anchors: (0..log.len())
-            .map(|lv| (lv, anchors.position(lv), anchors.is_parked(lv)))
-            .filter(|&(_, p, parked)| p.is_some() || parked)
-            .collect(),
+        marks: format!("{:?} {:?}", books.sections(), books.headless()),
     }
 }
 
-/// Runs the acts; returns the file replica 0 wrote, and the state and
-/// event count at each save, in order.
+/// Runs the acts; returns what replica 0 stored, in chunks of at most
+/// `limit` bytes, and the state and event count at each save, in order.
 #[allow(clippy::type_complexity)]
-fn run(acts: &[Act]) -> (Vec<u8>, Vec<(usize, usize, State, Events)>) {
+fn run(acts: &[Act], limit: usize) -> (Vec<u8>, Vec<(usize, usize, State, Events)>) {
     let mut reps: Vec<Replica> = (0..3)
         .map(|i| Replica {
             name: format!("r{i}"),
@@ -212,94 +211,136 @@ fn run(acts: &[Act]) -> (Vec<u8>, Vec<(usize, usize, State, Events)>) {
         })
         .collect();
     let mut next = 0;
-    let mut bytes = file::create();
-    let mut saved = 0;
+    let mut bytes = Vec::new();
+    let mut point = None;
     let mut saves = Vec::new();
     for a in acts.iter().chain([&Act::Save]) {
         act(&mut reps, a, &mut next);
         if let Act::Save = a {
             let r = &reps[0];
-            saved = file::save(&mut bytes, r.log.view(), saved, r.doc.iter().copied(), &r.books);
-            saves.push((
-                bytes.len(),
-                saved,
-                state(&r.log, &r.doc, &r.books),
-                events(&r.log),
-            ));
+            let log = r.log.view();
+            bytes.extend(log.chunks_since(&[], point.as_ref(), limit).concat());
+            bytes.extend(log.state_chunks(&[], r.doc.iter().copied(), &r.books, limit).concat());
+            point = Some(label(&log.known_chunk(&[], chunk::LIMIT)).unwrap().0);
+            saves.push((bytes.len(), r.log.len(), state(&r.log, &r.doc, &r.books), events(&r.log)));
         }
     }
     (bytes, saves)
 }
 
-fn loaded_state(l: &Loaded<char>) -> Option<State> {
-    let s = l.snapshot.as_ref()?;
-    Some(state(&l.log, &s.doc, &s.accountant))
+fn opened_state(l: &Opened<char>) -> State {
+    state(&l.log, &l.items, &l.books)
+}
+
+fn limit() -> impl Strategy<Value = usize> {
+    prop_oneof![Just(chunk::LIMIT), 150usize..600]
 }
 
 proptest! {
-    /// Loading gives back the log and the last snapshot exactly, and the
-    /// snapshot's document is what the log checks out to.
+    /// Opening gives back the log and the last state exactly, and the
+    /// state's document is what the log checks out to.
     #[test]
-    fn round_trip(acts in acts()) {
-        let (bytes, saves) = run(&acts);
-        let loaded = file::load::<char>(&bytes).unwrap();
+    fn round_trip(acts in acts(), limit in limit()) {
+        let (bytes, saves) = run(&acts, limit);
+        let loaded = open::<char>(&bytes).unwrap();
         prop_assert!(!loaded.damaged);
-        prop_assert_eq!(loaded.good, bytes.len());
+        prop_assert_eq!((loaded.good, loaded.refused), (bytes.len(), 0));
         let (_, saved, want, log_events) = saves.last().unwrap();
         prop_assert_eq!(loaded.log.len(), *saved);
         prop_assert_eq!(&events(&loaded.log), log_events, "the same events, numbered the same");
-        let got = loaded_state(&loaded).unwrap();
+        let got = opened_state(&loaded);
         prop_assert_eq!(&got, want);
         prop_assert_eq!(loaded.log.view().checkout(&got.version), got.doc);
     }
 
-    /// Cut off at any byte, a file loads as far as it was good: every save
-    /// that finished, nothing after, and never a panic.
+    /// With its chunks in another order, and so its events numbered
+    /// another way, the state is the same one by name.
     #[test]
-    fn a_crash_at_any_byte(acts in acts()) {
-        let (bytes, saves) = run(&acts);
-        let header = file::create().len();
+    fn opened_in_any_order(acts in acts(), limit in limit(), order in prop::collection::vec(any::<prop::sample::Index>(), 0..30)) {
+        let (bytes, _) = run(&acts, limit);
+        let one = open::<char>(&bytes).unwrap();
+        let mut chunks: Vec<&[u8]> = chunk::labels(&bytes).map(|(_, c)| c).collect();
+        for i in order {
+            let c = chunks.remove(i.index(chunks.len()));
+            chunks.push(c);
+        }
+        let mut other = open::<char>(&chunks.concat()).unwrap();
+        prop_assert_eq!(other.refused, 0);
+        // Whichever state came last was used: both up to date, they match.
+        let v = other.log.version().to_vec();
+        for change in other.books.merge(other.log.view(), &v) {
+            change.apply(&mut other.items);
+        }
+        prop_assert_eq!(&other.items, &one.items);
+        let named = |l: &Opened<char>| {
+            let name = |lv: Lv| {
+                let e = l.log.view().event(lv);
+                (l.log.agent_name(e.agent).to_string(), e.seq)
+            };
+            let ids = l.books.identities();
+            let mut removed: Vec<_> = (0..l.log.len()).filter_map(|lv| Some((name(lv), name(ids.removed(lv)?)))).collect();
+            removed.sort();
+            ((0..ids.len()).map(|k| name(ids.item(k))).collect::<Vec<_>>(), removed)
+        };
+        prop_assert_eq!(named(&other), named(&one));
+    }
+
+    /// Cut off at any byte, what's stored opens as far as it's whole: every
+    /// save that finished, the state of the last, and never a panic.
+    #[test]
+    fn a_crash_at_any_byte(acts in acts(), limit in limit()) {
+        let (bytes, saves) = run(&acts, limit);
+        let (_, first) = label(&bytes).unwrap();
         for cut in 0..=bytes.len() {
-            let Ok(loaded) = file::load::<char>(&bytes[..cut]) else {
-                prop_assert!(cut < header);
+            let Ok(loaded) = open::<char>(&bytes[..cut]) else {
+                prop_assert!(cut < first);
                 continue;
             };
             prop_assert!(loaded.good <= cut);
             prop_assert_eq!(loaded.damaged, loaded.good != cut);
-            // The last save that finished before the cut is what loads.
+            let got = opened_state(&loaded);
             match saves.iter().rev().find(|(end, ..)| *end <= cut) {
-                Some((_, _, want, _)) => {
-                    let got = loaded_state(&loaded);
-                    prop_assert_eq!(got.as_ref(), Some(want));
+                Some((_, saved, want, _)) => {
+                    prop_assert!(loaded.log.len() >= *saved);
+                    prop_assert_eq!(&got, want);
                 }
-                None => prop_assert!(loaded.snapshot.is_none()),
+                None => prop_assert!(got.version.is_empty() && got.doc.is_empty()),
             }
         }
     }
 
-    /// A damaged byte anywhere is caught: loading stops at or before it,
-    /// and never panics.
+    /// A damaged byte anywhere is caught. What it doesn't touch is read,
+    /// what's held up by it is held, and with the damaged chunk had from
+    /// elsewhere, nothing is missing.
     #[test]
-    fn a_damaged_byte(acts in acts(), at in any::<prop::sample::Index>(), flip in 1u8..=255) {
-        let (mut bytes, _) = run(&acts);
-        let header = file::create().len();
+    fn a_damaged_byte(acts in acts(), limit in limit(), at in any::<prop::sample::Index>(), flip in 1u8..=255) {
+        let (good, saves) = run(&acts, limit);
+        let mut bytes = good.clone();
         let i = at.index(bytes.len());
         bytes[i] ^= flip;
-        match file::load::<char>(&bytes) {
-            Err(_) => prop_assert!(i < header),
-            Ok(loaded) => {
-                prop_assert!(loaded.damaged);
-                prop_assert!(loaded.good <= i);
-            }
-        }
+        let Ok(mut loaded) = open::<char>(&bytes) else {
+            prop_assert_eq!(chunk::labels(&bytes).count(), 0);
+            return Ok(());
+        };
+        prop_assert!(loaded.damaged);
+        prop_assert_eq!(loaded.refused, 0);
+        let got = opened_state(&loaded);
+        prop_assert_eq!(loaded.log.view().checkout(&got.version), got.doc);
+        loaded.inbox.receive(&mut loaded.log, &good).unwrap();
+        prop_assert!(!loaded.inbox.is_waiting() && loaded.inbox.needs(loaded.log.view()).is_empty());
+        let mut all = events(&loaded.log);
+        let mut want = saves.last().unwrap().3.clone();
+        all.sort();
+        want.sort();
+        prop_assert_eq!(all, want);
     }
 
     /// A chunk syncs a log behind as `pull` does, and applying it again
     /// adds nothing.
     #[test]
     fn a_chunk_syncs_like_pull(acts in acts(), split in any::<prop::sample::Index>()) {
-        let (bytes, _) = run(&acts);
-        let full = file::load::<char>(&bytes).unwrap().log;
+        let (bytes, _) = run(&acts, chunk::LIMIT);
+        let full = open::<char>(&bytes).unwrap().log;
         if full.is_empty() {
             return Ok(());
         }
@@ -321,13 +362,14 @@ proptest! {
         prop_assert_eq!(behind.decode_chunk(&chunk).unwrap(), 0, "again: nothing new");
     }
 
-    /// Any bytes at all, as a file or a chunk: an error or a result, never
-    /// a panic.
+    /// Any bytes at all, alone or after what's good: an error or a result,
+    /// never a panic.
     #[test]
     fn garbage_never_panics(bytes in prop::collection::vec(any::<u8>(), 0..200)) {
-        let mut file_bytes = file::create();
-        file_bytes.extend(&bytes);
-        let _ = file::load::<char>(&file_bytes);
+        let _ = open::<char>(&bytes);
+        let mut some = run(&[], chunk::LIMIT).0;
+        some.extend(&bytes);
+        let _ = open::<char>(&some);
         let mut log: OpLog<char> = OpLog::new();
         let _ = log.decode_chunk(&bytes);
     }
@@ -345,4 +387,47 @@ fn a_chunk_needs_what_came_before() {
     let mut empty: OpLog<char> = OpLog::new();
     assert!(empty.decode_chunk(&chunk).is_err());
     assert!(empty.is_empty(), "nothing added");
+}
+
+/// One writer's typing, in several chunks, opened with another's between
+/// them: its letters are no longer numbered one after another, and what a
+/// delete across them removed is still right.
+#[test]
+fn a_run_split_by_another_writer() {
+    let mut log: OpLog<char> = OpLog::new();
+    let (a, b) = (log.agent("a"), log.agent("b"));
+    let letters: String = (0..600).map(|k| char::from(b'a' + (k * k % 26) as u8)).collect();
+    let v = log.add_insert(None, a, &[], 0, letters.chars());
+    let w = log.add_insert(None, b, &[], 0, "someone else".chars());
+    let v = log.union(&v, &w);
+    let mut books = Accountant::new();
+    let mut doc = Vec::new();
+    for change in books.merge(log.view(), &v) {
+        change.apply(&mut doc);
+    }
+    // Forward from one place, and backspacing from another.
+    let mut v = log.add_delete(None, a, &v, 100..250);
+    for at in (300..420).rev() {
+        v = log.add_delete(None, a, &v, at..at + 1);
+    }
+    for change in books.merge(log.view(), &v) {
+        change.apply(&mut doc);
+    }
+    let mut chunks = log.view().chunks(&[], &[0..600], 200);
+    assert!(chunks.len() > 2, "a's come in several");
+    chunks.splice(1..1, log.view().chunks(&[], &[600..612], 200));
+    chunks.extend(log.view().chunks(&[], &[612..log.len()], 200));
+    chunks.extend(log.view().state_chunks(&[], doc.iter().copied(), &books, 200));
+    let back = open::<char>(&chunks.concat()).unwrap();
+    assert_eq!((back.refused, &back.items), (0, &doc));
+    let name = |log: &OpLog<char>, lv: Lv| {
+        let e = log.view().event(lv);
+        (log.agent_name(e.agent).to_string(), e.seq)
+    };
+    let removed = |log: &OpLog<char>, books: &Accountant| {
+        let of = |lv| Some((name(log, lv), name(log, books.identities().removed(lv)?)));
+        (0..log.len()).filter_map(of).collect::<std::collections::BTreeMap<_, _>>()
+    };
+    assert_eq!(removed(&log, &books).len(), 270);
+    assert_eq!(removed(&back.log, &back.books), removed(&log, &books));
 }

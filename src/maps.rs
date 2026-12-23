@@ -59,6 +59,11 @@ impl MapState {
         self.maps.get(&map).into_iter().flat_map(|keys| keys.iter().map(|(k, w)| (k.as_str(), w)))
     }
 
+    /// Every map ever written to: `None` is the root map.
+    pub(crate) fn written(&self) -> impl Iterator<Item = Option<Lv>> + '_ {
+        self.maps.keys().copied()
+    }
+
     /// Takes in the log's writes since last time: the keys they wrote, by
     /// map, in the order they landed.
     pub fn catch_up<T: Clone>(&mut self, log: Log<'_, T>) -> Vec<(Option<Lv>, String)> {

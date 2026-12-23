@@ -155,7 +155,7 @@ const BACKSPACE: u64 = 12;
 
 /// A reference to an event, as read: in this chunk, or from before it.
 #[derive(Clone, Copy)]
-enum Ref {
+pub(crate) enum Ref {
     Back(usize),
     Before { agent: usize, seq: u64 },
 }
@@ -184,9 +184,9 @@ enum RawParent {
 }
 
 /// A value as read: a reference not yet resolved.
-enum RawValue {
+pub(crate) enum RawValue<R = Ref> {
     Value(Value),
-    Ref(Ref),
+    Ref(R),
 }
 
 struct RawRun<T> {
@@ -880,44 +880,6 @@ impl<T: Clone + Codec> Writer<'_, T> {
         }
     }
 
-    /// Writes a value (see `value.rs`). Mirrors [`get_value`].
-    fn put_value(&self, out: &mut Vec<u8>, value: &Value, first: usize) {
-        match value {
-            Value::Null => out.push(0),
-            Value::Bool(false) => out.push(1),
-            Value::Bool(true) => out.push(2),
-            Value::Int(n) => {
-                out.push(3);
-                n.encode(out);
-            }
-            Value::Float(f) => {
-                out.push(4);
-                out.extend_from_slice(&f.to_le_bytes());
-            }
-            Value::Str(s) => {
-                out.push(5);
-                put_str(out, s);
-            }
-            Value::Bytes(b) => {
-                out.push(6);
-                put_usize(out, b.len());
-                out.extend_from_slice(b);
-            }
-            Value::Blob(h) => {
-                out.push(7);
-                out.extend_from_slice(h);
-            }
-            Value::Ref(lv) => {
-                out.push(8);
-                self.put_ref(out, *lv, first);
-            }
-            Value::New(kind) => {
-                out.push(9);
-                put_varint(out, kind.code());
-            }
-        }
-    }
-
     /// Writes pasted inserts `range`, from `k` in their run: a copy.
     /// Mirrors the copy in [`get_op`].
     fn put_copy(
@@ -947,7 +909,7 @@ impl<T: Clone + Codec> Writer<'_, T> {
                 put_usize(out, pos + ks.start);
                 put_usize(out, ks.len());
                 for v in &items[ks] {
-                    self.put_value(out, v, first);
+                    put_value(out, v, |out, lv| self.put_ref(out, lv, first));
                 }
             }
             op => self.put_op(out, &op.clone().retype(), ks, first, target),
@@ -979,7 +941,7 @@ impl<T: Clone + Codec> Writer<'_, T> {
             RunOp::Set { key, value } => {
                 self.put_tag(out, SET, target);
                 put_str(out, key);
-                self.put_value(out, value, first);
+                put_value(out, value, |out, lv| self.put_ref(out, lv, first));
             }
             RunOp::Remove { key } => {
                 self.put_tag(out, REMOVE, target);
@@ -1634,8 +1596,49 @@ fn get_table(input: &mut &[u8]) -> Result<Vec<TableRef>, DecodeError> {
     Ok(table)
 }
 
-/// Reads a value. Mirrors [`Writer::put_value`].
-fn get_value(input: &mut &[u8]) -> Result<RawValue, DecodeError> {
+/// Writes a value (see `value.rs`), what it refers to by `put_ref`. Mirrors [`get_value`].
+pub(crate) fn put_value(out: &mut Vec<u8>, value: &Value, put_ref: impl FnOnce(&mut Vec<u8>, Lv)) {
+    match value {
+        Value::Null => out.push(0),
+        Value::Bool(false) => out.push(1),
+        Value::Bool(true) => out.push(2),
+        Value::Int(n) => {
+            out.push(3);
+            n.encode(out);
+        }
+        Value::Float(f) => {
+            out.push(4);
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        Value::Str(s) => {
+            out.push(5);
+            put_str(out, s);
+        }
+        Value::Bytes(b) => {
+            out.push(6);
+            put_usize(out, b.len());
+            out.extend_from_slice(b);
+        }
+        Value::Blob(h) => {
+            out.push(7);
+            out.extend_from_slice(h);
+        }
+        Value::Ref(lv) => {
+            out.push(8);
+            put_ref(out, *lv);
+        }
+        Value::New(kind) => {
+            out.push(9);
+            put_varint(out, kind.code());
+        }
+    }
+}
+
+/// Reads a value, what it refers to by `get_ref`. Mirrors [`put_value`].
+pub(crate) fn get_value<R>(
+    input: &mut &[u8],
+    get_ref: impl FnOnce(&mut &[u8]) -> Result<R, DecodeError>,
+) -> Result<RawValue<R>, DecodeError> {
     let tag = u8::decode(input)?;
     let fixed = |input: &mut &[u8], n: usize| -> Result<Vec<u8>, DecodeError> {
         if input.len() < n {
@@ -1670,11 +1673,12 @@ fn get_value(input: &mut &[u8]) -> Result<RawValue, DecodeError> {
 /// parents and op, references spelled out as agent and seq. Mirrors
 /// [`parse_chunk`]; nothing is checked against a log.
 pub(crate) fn dump_chunk<T: Codec + serde::Serialize>(
-    mut body: &[u8],
+    names: &Names,
+    contents: &[u8],
 ) -> Result<serde_json::Value, DecodeError> {
     use serde_json::{Value, json};
-    let Names { names, users } = get_names(&mut body)?;
-    let Parsed { runs, table, labels, steps } = parse_contents::<T>(body, names.len())?;
+    let Names { names, users } = names;
+    let Parsed { runs, table, labels, steps } = parse_contents::<T>(contents, names.len())?;
     let name = |agent: usize| {
         names
             .get(agent)
@@ -1762,7 +1766,7 @@ pub(crate) fn dump_chunk<T: Codec + serde::Serialize>(
     }
     let agents: Vec<Value> = names
         .iter()
-        .zip(&users)
+        .zip(users)
         .map(|(name, user)| match user {
             Some(user) => json!({"name": name, "user": user}),
             None => json!(name),
@@ -1986,7 +1990,7 @@ fn get_op<T: Codec>(input: &mut &[u8]) -> Result<(Option<usize>, RawOp<T>), Deco
         }
         SET => RawOp::Set {
             key: get_str(input)?.to_string(),
-            value: get_value(input)?,
+            value: get_value(input, get_ref)?,
         },
         NOTHING => RawOp::Nothing,
         REMOVE => RawOp::Remove {
@@ -2021,7 +2025,7 @@ fn get_op<T: Codec>(input: &mut &[u8]) -> Result<(Option<usize>, RawOp<T>), Deco
             }
             let mut values = Vec::with_capacity(len);
             for _ in 0..len {
-                values.push(get_value(input)?);
+                values.push(get_value(input, get_ref)?);
             }
             RawOp::Values { pos, values }
         }

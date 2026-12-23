@@ -195,15 +195,6 @@ pub enum TextError {
     NotAHeadingLevel(u8),
 }
 
-/// Why a file couldn't be opened.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OpenError {
-    /// It doesn't start like a currens file, or its header is damaged.
-    NotAFile,
-    /// It's a format version this one can't read.
-    Version(u8),
-}
-
 impl fmt::Display for TextError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -241,17 +232,6 @@ impl fmt::Display for TextError {
 }
 
 impl std::error::Error for TextError {}
-
-impl fmt::Display for OpenError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            OpenError::NotAFile => write!(f, "not a currens file"),
-            OpenError::Version(v) => write!(f, "format version {v}, which this can't read"),
-        }
-    }
-}
-
-impl std::error::Error for OpenError {}
 
 /// The rope and its markers, edited by the CRDT's changes, noting each
 /// in bytes. Positions count items: characters and markers.

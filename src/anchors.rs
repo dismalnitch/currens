@@ -26,7 +26,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
-use crate::codec::{DecodeError, get_usize, put_usize};
+use crate::codec::DecodeError;
 use meitar::sumtree::cursor::Bias;
 use meitar::sumtree::{Item, SeekTarget, SumTree, Summary};
 
@@ -141,11 +141,6 @@ impl Anchors {
         }
     }
 
-    /// From now on, deleted items keep their places.
-    pub(crate) fn fall_back(&mut self) {
-        self.fallback = true;
-    }
-
     /// Starts watching `item`, the one at `pos` now (as
     /// [`Identities::item`](crate::Identities::item) names it).
     pub fn watch(&mut self, pos: usize, item: Lv) {
@@ -253,43 +248,8 @@ impl Anchors {
         self.parked.contains(&item)
     }
 
-    /// Appends these anchors' bytes: the tail, each visible mark's item
-    /// and gap in order, and the parked items (ghosts among them). Order
-    /// keys are the tree's own, made afresh on load. Ghosts' places are
-    /// side data, written as JSON beside the books: see
-    /// [`ghosts`](Self::ghosts).
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
-        // The visible marks as if there were no ghosts: a ghost's gap goes
-        // to the next visible mark's, or the tail.
-        let mut shown = Vec::new();
-        let (mut pos, mut gap) = (0, 0);
-        for m in self.marks.items() {
-            let at = pos + m.before;
-            gap += m.before;
-            if m.ghost {
-                pos = at;
-            } else {
-                shown.push((m.item, gap));
-                gap = 0;
-                pos = at + 1;
-            }
-        }
-        put_usize(out, self.tail + gap);
-        put_usize(out, shown.len());
-        for (item, before) in shown {
-            put_usize(out, item);
-            put_usize(out, before);
-        }
-        put_usize(out, self.parked.len());
-        let mut prev = 0;
-        for &item in &self.parked {
-            put_usize(out, item - prev);
-            prev = item;
-        }
-    }
-
-    /// Each ghost and its place, in order: what [`encode`](Self::encode)
-    /// leaves out, for [`place_ghosts`](Self::place_ghosts) to put back.
+    /// Each ghost and its place, in order, for
+    /// [`place_ghosts`](Self::place_ghosts) to put back.
     pub(crate) fn ghosts(&self) -> Vec<(Lv, usize)> {
         let mut ghosts = Vec::new();
         let mut pos = 0;
@@ -305,8 +265,8 @@ impl Anchors {
         ghosts
     }
 
-    /// Puts back the ghosts [`ghosts`](Self::ghosts) listed, after
-    /// [`decode`](Self::decode): each must be a parked item, and fit.
+    /// Puts back the ghosts [`ghosts`](Self::ghosts) listed: each must be a
+    /// parked item, and fit.
     pub(crate) fn place_ghosts(&mut self, ghosts: &[(Lv, usize)]) -> Result<(), DecodeError> {
         let mut last = 0;
         for &(item, place) in ghosts {
@@ -322,51 +282,6 @@ impl Anchors {
             last = place;
         }
         Ok(())
-    }
-
-    /// Reads anchors [`encode`](Self::encode) wrote, for a log of `events`
-    /// events.
-    pub(crate) fn decode(input: &mut &[u8], events: usize) -> Result<Self, DecodeError> {
-        let tail = get_usize(input)?;
-        let n = get_usize(input)?;
-        let mut anchors = Anchors {
-            tail,
-            ..Anchors::default()
-        };
-        let mut key: Option<Key> = None;
-        for _ in 0..n {
-            let item = get_usize(input)?;
-            let before = get_usize(input)?;
-            if item >= events || anchors.keys.contains_key(&item) {
-                return Err(DecodeError::Invalid(
-                    "an anchor on an item this log doesn't have",
-                ));
-            }
-            let k = Key::between(key.as_ref(), None);
-            anchors.keys.insert(item, k.clone());
-            anchors.marks.push(Mark {
-                key: k.clone(),
-                item,
-                before,
-                ghost: false,
-            });
-            key = Some(k);
-        }
-        let n = get_usize(input)?;
-        let mut prev: usize = 0;
-        for _ in 0..n {
-            let item = prev
-                .checked_add(get_usize(input)?)
-                .ok_or(DecodeError::Overflow)?;
-            if item >= events {
-                return Err(DecodeError::Invalid(
-                    "an anchor on an item this log doesn't have",
-                ));
-            }
-            anchors.parked.insert(item);
-            prev = item;
-        }
-        Ok(anchors)
     }
 
     /// A change from a merge or an undo.
@@ -732,9 +647,14 @@ mod fallback_tests {
                     prop_assert_eq!(a.ghosts_at(pos), want_ghosts, "ghosts at {} in {:?}", pos, model);
                 }
                 // Saved and read back: the same places.
-                let mut bytes = Vec::new();
-                a.encode(&mut bytes);
-                let mut back = Anchors::decode(&mut bytes.as_slice(), 1000).unwrap();
+                let mut back = Anchors::new(a.len());
+                for &(item, pos, ghost) in &want {
+                    if ghost {
+                        back.watch_deleted(item);
+                    } else {
+                        back.watch(pos, item);
+                    }
+                }
                 back.place_ghosts(&a.ghosts()).unwrap();
                 prop_assert_eq!(back.len(), a.len());
                 for &(item, pos, ghost) in &want {

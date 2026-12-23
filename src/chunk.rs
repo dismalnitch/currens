@@ -10,6 +10,7 @@
 //! chunk    = "CURRENS", format version (byte, 1), kind (byte), body length,
 //!            body, CRC-32C of all before it (4 bytes, LE)
 //! kind     = 1 edits:  a stretch of the history
+//!            2 state:  the document as it stands (see `state.rs`)
 //!            3 known:  which edits a replica has, and nothing else
 //!            4 part:   a piece of a chunk too big to give out whole
 //!            (any other is skipped by its length, so they can be added)
@@ -18,14 +19,15 @@
 //!            id), users and agents (see `encode.rs`), edits, follows
 //! edits    = count, then each: agent, first seq, then how many times 2,
 //!            plus 1 if the last is known to end a step: what the chunk
-//!            holds
+//!            holds, or, of a state, the edits it's of
 //! follows  = count, then each: agent, how many of its edits: what must be
 //!            there first, beside each agent's own edits before these
 //! contents = of edits: runs, [containers], [steps] (see `encode.rs`)
 //!            of known: nothing
 //!            of a part: the whole chunk's kind (byte), length and CRC-32C
-//!            (4 bytes, LE), where in it this goes, then the bytes. Its
-//!            label is the whole's
+//!            (4 bytes, LE), where in it this goes, then the bytes. Of
+//!            edits, its label is the whole's; of the others, whose labels
+//!            can be too big themselves, it says only the document
 //! ```
 //!
 //! Whatever the version, a chunk's outside is the same: a reader can step
@@ -44,12 +46,14 @@ use std::ops::Range;
 use crate::codec::{Codec, DecodeError, crc32c, get_bytes, get_usize, get_varint, put_usize, put_varint};
 use crate::encode::{Names, get_names};
 use crate::oplog::{Log, Lv, OpLog};
+use crate::state::StateWriter;
 use crate::steps::StepId;
 use crate::sync::Summary;
 
 const MAGIC: &[u8; 7] = b"CURRENS";
 const VERSION: u8 = 1;
 const EDITS: u8 = 1;
+const STATE: u8 = 2;
 const KNOWN: u8 = 3;
 const PART: u8 = 4;
 
@@ -82,6 +86,8 @@ impl Span {
 pub enum Holds {
     /// A stretch of the history.
     Edits,
+    /// The document as it stands, or part of it: `edits` are those it's of.
+    State,
     /// Which edits a replica has: [`Doc::hello`](crate::Doc::hello).
     Known,
     /// Something a later version writes: this one steps over it.
@@ -154,7 +160,7 @@ impl From<DecodeError> for ChunkError {
 pub(crate) struct Raw<'a> {
     pub(crate) label: Label,
     pub(crate) names: Names,
-    contents: &'a [u8],
+    pub(crate) contents: &'a [u8],
     /// All of it.
     pub(crate) bytes: &'a [u8],
 }
@@ -203,13 +209,25 @@ fn frame(bytes: &[u8]) -> Result<(u8, u8, &[u8], &[u8]), ChunkError> {
     Ok((version, kind, &bytes[body.clone()], &bytes[..body.end + 4]))
 }
 
+/// How long the chunk `bytes` starts with is.
+pub(crate) fn len(bytes: &[u8]) -> Result<usize, ChunkError> {
+    frame(bytes).map(|f| f.3.len())
+}
+
+/// Where in `bytes`, past its start, a chunk might start next: its end if
+/// none does. A checksum says whether one does, so what looks like one
+/// inside another's damaged bytes is no trouble.
+pub(crate) fn next_start(bytes: &[u8]) -> usize {
+    bytes[1..].windows(MAGIC.len()).position(|w| w == MAGIC).map_or(bytes.len(), |at| at + 1)
+}
+
 /// Reads the chunk `bytes` starts with, all but what it holds.
 pub(crate) fn read(bytes: &[u8]) -> Result<Raw<'_>, ChunkError> {
     let (version, kind, mut body, bytes) = frame(bytes)?;
     if version != VERSION {
         return Err(ChunkError::Version(version));
     }
-    if !matches!(kind, EDITS | KNOWN | PART) {
+    if !matches!(kind, EDITS | STATE | KNOWN | PART) {
         let label = Label {
             document: Vec::new(),
             holds: Holds::Unknown,
@@ -254,7 +272,8 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Raw<'_>, ChunkError> {
     }
     let holds = match holds {
         EDITS => Holds::Edits,
-        KNOWN if kind == KNOWN && body.is_empty() => Holds::Known,
+        STATE => Holds::State,
+        KNOWN if kind == PART || body.is_empty() => Holds::Known,
         _ => return Err(ChunkError::Malformed),
     };
     Ok(Raw { label: Label { document, holds, edits, follows, part, ended }, names, contents: body, bytes })
@@ -275,11 +294,7 @@ impl<'a> Iterator for Whole<'a> {
                 self.rest = &self.rest[raw.bytes.len()..];
                 return Some(raw);
             }
-            // On to where the next one might start. A checksum says whether
-            // it does, so what looks like one inside another's damaged
-            // bytes is no trouble.
-            let next = self.rest[1..].windows(MAGIC.len()).position(|w| w == MAGIC);
-            self.rest = next.map_or(&[], |at| &self.rest[at + 1..]);
+            self.rest = &self.rest[next_start(self.rest)..];
         }
         None
     }
@@ -341,8 +356,17 @@ fn in_parts(whole: &[u8], kind: u8, label: &[u8], limit: usize) -> Vec<Vec<u8>> 
 
 impl<T: Clone + Codec> Log<'_, T> {
     /// Which edits this log has, as a chunk: a replica that takes it in
-    /// answers with what this one is missing.
-    pub fn known_chunk(&self, document: &[u8]) -> Vec<u8> {
+    /// answers with what this one is missing. Bigger than `limit`, it comes
+    /// in parts, end to end.
+    pub fn known_chunk(&self, document: &[u8], limit: usize) -> Vec<u8> {
+        let mut body = Vec::new();
+        self.put_known(&mut body, document);
+        let whole = put_chunk(KNOWN, &body);
+        self.whole_or_parts(whole, KNOWN, document, limit).concat()
+    }
+
+    /// The label of all this log has.
+    fn put_known(&self, body: &mut Vec<u8>, document: &[u8]) {
         let agents: Vec<_> = self.agents_with_events().collect();
         let mut names = Vec::new();
         self.put_agents(&mut names, &agents);
@@ -354,9 +378,67 @@ impl<T: Clone + Codec> Log<'_, T> {
                 (i, 0, n, self.step_ends[a.index()].contains(&(n - 1)))
             })
             .collect();
-        let mut body = Vec::new();
-        put_label(&mut body, document, &names, &had, &[]);
-        put_chunk(KNOWN, &body)
+        put_label(body, document, &names, &had, &[]);
+    }
+
+    /// `whole`, a chunk of `kind`, or its parts if it's bigger than `limit`.
+    fn whole_or_parts(&self, whole: Vec<u8>, kind: u8, document: &[u8], limit: usize) -> Vec<Vec<u8>> {
+        if whole.len() <= limit {
+            return vec![whole];
+        }
+        let (mut names, mut label) = (Vec::new(), Vec::new());
+        self.put_agents(&mut names, &[]);
+        put_label(&mut label, document, &names, &[], &[]);
+        in_parts(&whole, kind, &label, limit)
+    }
+
+    /// The document at this log's version, as chunks of at most `limit`
+    /// bytes: its main sequence, `items`, with its books.
+    pub fn state_chunks(
+        &self,
+        document: &[u8],
+        items: impl IntoIterator<Item = T>,
+        books: &crate::Accountant,
+        limit: usize,
+    ) -> Vec<Vec<u8>> {
+        debug_assert_eq!(self.union(books.version(), &[]), self.union(self.version(), &[]), "books behind the log");
+        self.state_with(document, limit, |w| w.text(None, items, books))
+    }
+
+    /// The document at this log's version, as `write` writes it.
+    pub(crate) fn state_with(
+        &self,
+        document: &[u8],
+        limit: usize,
+        write: impl FnOnce(&mut StateWriter<'_, T>),
+    ) -> Vec<Vec<u8>> {
+        let limit = limit.min(LIMIT);
+        let mut label = Vec::new();
+        self.put_known(&mut label, document);
+        // What's in a chunk beside its sections; if that's most of it, the
+        // chunks are bigger, and come in parts.
+        let around = label.len() + 40;
+        let room = limit.saturating_sub(around).max(limit / 2).max(64);
+        let mut writer = StateWriter::new(*self, room);
+        write(&mut writer);
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        for s in &writer.sections {
+            match chunks.last_mut() {
+                Some(last) if last.len() + s.len() <= room => last.extend_from_slice(s),
+                _ => chunks.push(s.clone()),
+            }
+        }
+        let id = crc32c(&writer.sections.concat());
+        let n = chunks.len();
+        let chunk = |(i, sections): (usize, &Vec<u8>)| {
+            let mut body = label.clone();
+            body.extend_from_slice(&id.to_le_bytes());
+            put_usize(&mut body, i);
+            put_usize(&mut body, n);
+            body.extend_from_slice(sections);
+            self.whole_or_parts(put_chunk(STATE, &body), STATE, document, limit)
+        };
+        chunks.iter().enumerate().flat_map(chunk).collect()
     }
 
     /// Events `spans` (sorted, apart) as one chunk, and its label's bytes.
@@ -479,6 +561,8 @@ struct Pieces {
     /// Each piece's bytes, and the chunk it came in, by where it goes.
     got: BTreeMap<usize, (Vec<u8>, Vec<u8>)>,
     saved: BTreeSet<usize>,
+    /// Which came first.
+    since: u64,
 }
 
 /// What taking in some chunks did.
@@ -504,9 +588,15 @@ pub struct Inbox {
     /// Which wait for a writer's first so many edits: the first they lack.
     on: BTreeMap<(String, u64), Vec<u64>>,
     pieces: HashMap<(u32, usize), Pieces>,
+    /// How many of each writer's edits a state that came is of.
+    stood: BTreeMap<String, u64>,
     /// What the app said it can't get.
     unavailable: Vec<Span>,
 }
+
+/// How many chunks saying what a replica has can be here in part: a hello
+/// whose other parts are lost is never finished, only sent anew.
+const HALF_KNOWN: usize = 8;
 
 /// The first thing chunk `label` follows that `log` doesn't have.
 fn lacks<T>(log: Log<'_, T>, label: &Label) -> Option<(String, u64)> {
@@ -547,13 +637,7 @@ impl Inbox {
             rest = &rest[raw.bytes.len()..];
             raws.push(raw);
         }
-        let mut document = self.document.clone();
-        for raw in &raws {
-            if !is_of(&mut document, &raw.label) {
-                return Err(ChunkError::WrongDocument);
-            }
-        }
-        self.document = document;
+        self.check(&raws)?;
         let mut arrived = Arrived::default();
         for raw in raws {
             self.take(log, raw, false, &mut arrived);
@@ -562,21 +646,39 @@ impl Inbox {
         Ok(arrived)
     }
 
+    /// Whether `raws` are all of this document, which takes their id if it
+    /// had none.
+    pub(crate) fn check(&mut self, raws: &[Raw<'_>]) -> Result<(), ChunkError> {
+        let mut document = self.document.clone();
+        if !raws.iter().all(|raw| is_of(&mut document, &raw.label)) {
+            return Err(ChunkError::WrongDocument);
+        }
+        self.document = document;
+        Ok(())
+    }
+
     /// Takes in one chunk of this document, `saved` if it's from the app's
     /// storage.
     pub(crate) fn take<T: Clone + Codec>(&mut self, log: &mut OpLog<T>, raw: Raw<'_>, saved: bool, arrived: &mut Arrived) {
-        match raw.label.holds {
-            Holds::Unknown => return,
-            Holds::Known => return arrived.known.push(raw.label),
-            Holds::Edits => {}
-        }
-        let Some(part) = &raw.label.part else {
+        if raw.label.part.is_none() {
             return self.take_whole(log, &raw, saved, arrived);
-        };
-        // Of a chunk that's here already, nothing's wanted.
-        if !has_new(log.view(), &raw.label) {
+        }
+        // Of edits that are here already, nothing's wanted.
+        if raw.label.holds == Holds::Edits && !has_new(log.view(), &raw.label) {
             return;
         }
+        if let Some(whole) = self.join(&raw, saved) {
+            match read(&whole) {
+                Ok(whole) if whole.label.part.is_none() => self.take_whole(log, &whole, saved, arrived),
+                _ => arrived.refused += 1,
+            }
+        }
+    }
+
+    /// Adds `raw`, part of a chunk, to the others here: all of that chunk,
+    /// if this was the last.
+    pub(crate) fn join(&mut self, raw: &Raw<'_>, saved: bool) -> Option<Vec<u8>> {
+        let part = raw.label.part.as_ref()?;
         let mut input = raw.contents;
         let head = (|| {
             get_bytes(&mut input, 1)?;
@@ -586,10 +688,12 @@ impl Inbox {
             Ok::<_, DecodeError>((crc, of))
         })();
         let key = head.expect("read with the label");
+        self.next += 1;
         let pieces = self.pieces.entry(key).or_insert_with(|| Pieces {
             label: raw.label.clone(),
             got: BTreeMap::new(),
             saved: BTreeSet::new(),
+            since: self.next,
         });
         // Of two at one place, the longer: they may be cut to other sizes.
         if pieces.got.get(&part.from).is_none_or(|(got, _)| got.len() < input.len()) {
@@ -602,29 +706,44 @@ impl Inbox {
         let mut whole: Vec<u8> = Vec::new();
         for (&from, (piece, _)) in &pieces.got {
             if from > whole.len() {
-                return;
+                return None;
             }
             let new = whole.len() - from;
             whole.extend_from_slice(piece.get(new..).unwrap_or(&[]));
         }
         if whole.len() < key.1 {
-            return;
+            return None;
         }
         self.pieces.remove(&key);
-        match read(&whole) {
-            Ok(whole) if whole.label.part.is_none() && whole.label.holds == Holds::Edits => {
-                self.take_whole(log, &whole, saved, arrived)
-            }
-            _ => arrived.refused += 1,
-        }
+        Some(whole)
     }
 
     /// Forgets the pieces of chunks that have since come another way.
-    fn drop_old_pieces<T>(&mut self, log: Log<'_, T>) {
-        self.pieces.retain(|_, p| has_new(log, &p.label));
+    pub(crate) fn drop_old_pieces<T>(&mut self, log: Log<'_, T>) {
+        self.pieces.retain(|_, p| p.label.holds != Holds::Edits || has_new(log, &p.label));
+        let mut known: Vec<u64> =
+            self.pieces.values().filter(|p| p.label.holds == Holds::Known).map(|p| p.since).collect();
+        if known.len() > HALF_KNOWN {
+            known.sort_unstable();
+            let from = known[known.len() - HALF_KNOWN];
+            self.pieces.retain(|_, p| p.label.holds != Holds::Known || p.since >= from);
+        }
     }
 
     fn take_whole<T: Clone + Codec>(&mut self, log: &mut OpLog<T>, raw: &Raw<'_>, saved: bool, arrived: &mut Arrived) {
+        match raw.label.holds {
+            Holds::Edits => {}
+            Holds::Known => return arrived.known.push(raw.label.clone()),
+            // It's for opening with: here it only says what there is.
+            Holds::State => {
+                for e in &raw.label.edits {
+                    let n = self.stood.entry(e.writer.clone()).or_default();
+                    *n = e.to.max(*n);
+                }
+                return;
+            }
+            Holds::Unknown => return,
+        }
         if let Some(lack) = lacks(log.view(), &raw.label) {
             arrived.held += 1;
             let same = self.on.entry(lack).or_default();
@@ -670,12 +789,13 @@ impl Inbox {
         !self.early.is_empty()
     }
 
-    /// The edits to ask for: what those held follow, the rest of a chunk
+    /// The edits to ask for: what those held follow, those a state that
+    /// came is of, the rest of a chunk
     /// that's come in part, and the ends of steps that undo would come to,
     /// but for what the app [can't get](Self::cant_get).
     pub fn needs<T>(&self, log: Log<'_, T>) -> Vec<Span> {
         // Of each writer, the most any follows; of a chunk in pieces, all.
-        let mut most: BTreeMap<&str, u64> = BTreeMap::new();
+        let mut most: BTreeMap<&str, u64> = self.stood.iter().map(|(w, &n)| (w.as_str(), n)).collect();
         let mut out: Vec<Span> = Vec::new();
         for l in self.early.values().map(|e| &e.label).chain(self.pieces.values().map(|p| &p.label)) {
             let before = l.edits.iter().map(|e| (&e.writer, e.from));
@@ -729,7 +849,7 @@ impl Inbox {
             e.saved = true;
             out.push(e.bytes.clone());
         }
-        for p in self.pieces.values_mut() {
+        for p in self.pieces.values_mut().filter(|p| p.label.holds == Holds::Edits) {
             for (&at, (_, chunk)) in &p.got {
                 if p.saved.insert(at) {
                     out.push(chunk.clone());

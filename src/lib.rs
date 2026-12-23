@@ -39,10 +39,10 @@
 //!   what the merge does.
 //! - [`Anchors`]: kept beside it too, where watched items are; deleted ones
 //!   wait, and come back with their item.
-//! - [`file`](mod@file): a document's file, one append-only container of its history
-//!   and the state to open it with; and [`OpLog::encode_chunk`] /
-//!   [`OpLog::decode_chunk`], a stretch of history as bytes, for saving and
-//!   for sync.
+//! - [`chunk`](mod@chunk): what a document gives out and takes in, for storage and
+//!   for sync alike: its history, and itself as it stands, as bytes that
+//!   can come in any order. [`open`] reads stored ones, and [`Snapshot`]
+//!   the document alone.
 //! - [`reference`](mod@reference): the slow, obviously-correct version the walk is tested
 //!   against.
 //!
@@ -73,10 +73,10 @@ mod doc;
 pub mod chunk;
 pub mod codec;
 pub mod container;
+mod dump;
 mod encode;
 mod fast;
 mod follow;
-pub mod file;
 mod graph;
 mod graves;
 mod ids;
@@ -98,15 +98,18 @@ mod sync;
 pub mod text;
 mod undo;
 mod value;
+mod state;
 mod steps;
 mod walk;
 
 pub use accountant::Accountant;
 pub use action::Action;
+pub use state::{Name, Opened, Shown, ShownText, Snapshot, open};
 pub use steps::{StepId, StepKind};
 pub use undo::Kept;
 pub use anchors::Anchors;
-pub use doc::Doc;
+pub use doc::{Doc, OpenedDoc};
+pub use dump::dump;
 pub use follow::Follow;
 pub use ids::Identities;
 pub use list::Place;
