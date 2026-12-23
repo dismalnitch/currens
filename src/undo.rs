@@ -27,7 +27,7 @@ use crate::accountant::Accountant;
 use crate::container::{Container, Reversal};
 use crate::{ListState, MapState, TreeState};
 use crate::oplog::Log;
-use crate::oplog::{AgentId, Aside, CommentState, Kind, Lv, Op, OpLog};
+use crate::oplog::{AgentId, Kind, Lv, Op, OpLog};
 use crate::value::ContainerKind;
 use crate::walk::Change;
 
@@ -483,9 +483,8 @@ impl Accountant {
 
     /// Reverses `evs`, a step's events in text `text` (`None`: the
     /// content), over these books, that text's at the undo's start: its
-    /// marks put back, its inserts deleted where they show, its deletes and
-    /// moves undone, its ranges' and comments' sets and re-pins put back.
-    /// Returns the version after, from `v`.
+    /// marks put back, its inserts deleted where they show, its deletes
+    /// undone. Returns the version after, from `v`.
     #[allow(clippy::too_many_arguments)]
     fn reverse_in_text<T: Clone>(
         &self,
@@ -498,27 +497,6 @@ impl Accountant {
         let mut to_delete: BTreeSet<Lv> = BTreeSet::new();
         let mut to_undo: Vec<Lv> = Vec::new();
         let mut marks: Vec<(Lv, Vec<Lv>)> = Vec::new();
-        // Ranges: the step's own removed; its sets put back, where they're
-        // still the latest.
-        let mut ranges: Vec<(Lv, Option<String>)> = Vec::new();
-        let added: HashSet<Lv> = evs
-            .iter()
-            .copied()
-            .filter(|&e| matches!(log.text_view(text).event(e).op, Op::Aside(Aside::RangeAdd { .. })))
-            .collect();
-        let mut sets: Vec<(Lv, Lv)> = Vec::new();
-        // Comments: the step's own taken back; its states put back.
-        let mut comments: Vec<(Lv, CommentState)> = Vec::new();
-        let mut states: Vec<Lv> = Vec::new();
-        // Re-pins (#85): put back to the ends before the step, where
-        // they're still the latest.
-        let mut repins: Vec<Lv> = Vec::new();
-        let mut repinned: Vec<(Lv, Lv, Lv)> = Vec::new();
-        let commented: HashSet<Lv> = evs
-            .iter()
-            .copied()
-            .filter(|&e| matches!(log.text_view(text).event(e).op, Op::Aside(Aside::CommentAdd { .. })))
-            .collect();
         // What the step's undeletes brought back, read all at once.
         let undeleted: Vec<Lv> = evs
             .iter()
@@ -542,41 +520,8 @@ impl Accountant {
                     to_delete.insert(brought[&target]);
                 }
                 Op::Mark { .. } => marks.push((e, log.text_view(text).event(e).parents)),
-                Op::Aside(Aside::RangeAdd { .. }) => {
-                    if self.ranges.tag(e).is_some_and(|t| t.is_some()) {
-                        ranges.push((e, None));
-                    }
-                }
-                Op::Aside(Aside::RangeSet { range, .. }) => {
-                    if !added.contains(&range) && self.ranges.set_by(range) == Some(e) {
-                        sets.push((range, e));
-                    }
-                }
-                Op::Aside(Aside::CommentAdd { .. }) => {
-                    if self
-                        .comments
-                        .state(e)
-                        .is_some_and(|s| s != CommentState::Removed)
-                    {
-                        comments.push((e, CommentState::Removed));
-                    }
-                }
-                Op::Aside(Aside::CommentSet { comment, .. }) => {
-                    if !commented.contains(&comment) && self.comments.set_by(comment) == Some(e) {
-                        states.push(comment);
-                    }
-                }
                 // Another container's: not in this text's own history.
                 Op::Elsewhere => unreachable!("a text's own events"),
-                // A body's edits aren't undone with the step yet: its
-                // undo needs undeletes of body deletes (a follow-up).
-                Op::Aside(Aside::BodyInsert { .. } | Aside::BodyDelete { .. }) => {}
-                Op::Aside(Aside::Repin { link, .. }) => {
-                    let latest = self.ranges.pinned_by(link).or(self.comments.pinned_by(link));
-                    if !added.contains(&link) && !commented.contains(&link) && latest == Some(e) {
-                        repins.push(link);
-                    }
-                }
             }
         }
         // Marks back where they were before the step: positions don't move.
@@ -618,36 +563,6 @@ impl Accountant {
                     v = log.add_mark(text, agent, &v, pos, level);
                 }
             }
-        }
-        // Sets and states put back to what they were before the step: the
-        // books there.
-        if !sets.is_empty() || !states.is_empty() || !repins.is_empty() {
-            let mut before = Accountant::new();
-            before.merge(log.text_view(text), &log.text_view(text).event(evs[0]).parents);
-            for (range, _) in sets {
-                ranges.push((range, before.ranges.tag(range).flatten()));
-            }
-            for comment in states {
-                let was = before
-                    .comments
-                    .state(comment)
-                    .unwrap_or(CommentState::Removed);
-                comments.push((comment, was));
-            }
-            for link in repins {
-                if let Some((s, e)) = before.ranges.ends(link).or(before.comments.ends(link)) {
-                    repinned.push((link, s, e));
-                }
-            }
-        }
-        for (comment, state) in comments {
-            v = log.set_comment(agent, &v, comment, state);
-        }
-        for (range, tag) in ranges {
-            v = log.set_range(agent, &v, range, tag.as_deref());
-        }
-        for (link, s, e) in repinned {
-            v = log.add_repin(agent, &v, link, s, e);
         }
         v
     }

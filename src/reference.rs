@@ -169,7 +169,7 @@ fn replay<T: Clone>(log: Log<'_, T>) -> State<T> {
                 state.undone_by.entry(target).or_default().push(lv);
             }
             // Not the text's.
-            Op::Aside(_) | Op::Elsewhere => {}
+            Op::Elsewhere => {}
         }
     }
     state

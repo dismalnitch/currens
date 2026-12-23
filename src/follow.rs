@@ -19,10 +19,9 @@
 //! To know where a copy is, it's watched too, for as long as anything
 //! watched has it among its copies. The record of copies is kept in runs,
 //! as the log keeps it: a moved chapter costs a few entries, not one a
-//! character. It's rebuilt from the log after a load, as ranges are.
+//! character. It's rebuilt from the log after a load.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::ops::Range;
 
 use crate::anchors::Anchors;
 use crate::oplog::Log;
@@ -44,62 +43,6 @@ pub enum Follow {
     Gone,
 }
 
-/// Something pinned to text in the log (#85).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Pin {
-    /// A comment, by the event that added it.
-    Comment(Lv),
-    /// A range the author defined, by the event that added it.
-    Range(Lv),
-}
-
-/// How a move touched something pinned to text (#85): what the editor
-/// asks about (#79). currens's own answer, until the editor re-pins it, is to
-/// follow: one wholly inside goes with the text, the others stay.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Touch {
-    /// All of it was in the moved text.
-    Inside,
-    /// Some of it was, and some wasn't: it overlaps the moved text, or
-    /// holds it.
-    Partly,
-    /// None of it was, but it ends where the moved text began or begins
-    /// where it ended.
-    Edge,
-}
-
-/// Something pinned to text, and how a move touched it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Touched {
-    pub pin: Pin,
-    pub touch: Touch,
-}
-
-/// How moving `stretches` (positions, sorted and apart) touches `span`.
-pub(crate) fn touch(span: &Range<usize>, stretches: &[Range<usize>]) -> Option<Touch> {
-    if span.is_empty() {
-        // Nothing of its own: at most at an edge.
-        let at = span.start;
-        return stretches
-            .iter()
-            .any(|s| s.start <= at && at <= s.end)
-            .then_some(Touch::Edge);
-    }
-    if stretches.iter().any(|s| s.start <= span.start && span.end <= s.end) {
-        Some(Touch::Inside)
-    } else if stretches.iter().any(|s| s.start < span.end && span.start < s.end) {
-        Some(Touch::Partly)
-    } else if stretches.iter().any(|s| s.end == span.start || span.end == s.start) {
-        Some(Touch::Edge)
-    } else {
-        None
-    }
-}
-
-/// Where a moved item is now: its one copy that shows, if a move carried
-/// it (#68). `None` if it shows itself, or no single copy does.
-pub(crate) type Moved<'a> = &'a dyn Fn(Lv) -> Option<usize>;
-
 /// Moves' copies, in runs, and why each item is watched.
 #[derive(Clone, Default)]
 pub(crate) struct Moves {
@@ -112,8 +55,8 @@ pub(crate) struct Moves {
     longest: usize,
     /// Items watched for their own sake.
     direct: HashSet<Lv>,
-    /// Ends of ranges and comments: watched for as long as the books are,
-    /// apart from what's watched for its own sake (#85).
+    /// Characters that maps' values refer to (#6): watched for as long as
+    /// the books are, apart from what's watched for its own sake.
     pinned: HashSet<Lv>,
     /// How many reasons each watched item has: being watched for its own
     /// sake, and each watched item it's a copy of.
@@ -163,7 +106,7 @@ impl Moves {
         }
     }
 
-    /// Watches `item`, an end of a range or a comment, for as long as the
+    /// Watches `item`, a character a map refers to, for as long as the
     /// books are kept: wherever it is, or deleted.
     pub(crate) fn pin(&mut self, anchors: &mut Anchors, ids: &Identities, item: Lv) {
         if self.pinned.insert(item) {
@@ -249,8 +192,8 @@ impl Moves {
 
     /// Rebuilds the copies from every move in the log up to `version`.
     /// Nothing's watched for its own sake after a load, and nothing's
-    /// pinned until the books pin ranges' and comments' ends, and the
-    /// characters maps refer to (#6), again.
+    /// pinned until the books pin the characters maps refer to (#6)
+    /// again.
     pub(crate) fn rebuild<T: Clone>(&mut self, log: Log<'_, T>, version: &[Lv]) {
         *self = Moves::default();
         let holds = log.closure(version);

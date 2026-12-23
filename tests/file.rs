@@ -166,7 +166,6 @@ fn events(log: &OpLog<char>) -> Events {
                 Op::Delete { pos } => format!("del {pos}"),
                 Op::Undelete { target } => format!("undel {:?}", stable(target)),
                 Op::Mark { pos, level } => format!("mark {pos} {level}"),
-                Op::Aside(a) => format!("aside {a:?}"),
                 Op::Elsewhere => "elsewhere".to_string(),
             };
             (stable(lv), parents, op)

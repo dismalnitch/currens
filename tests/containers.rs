@@ -704,7 +704,7 @@ proptest! {
 // ---- Every text is equal (currens#115) ----
 
 /// The same edits made to the content (`None`) and to a text container:
-/// inserts, a paste, a mark, a range and a comment, then a concurrent edit.
+/// inserts, a paste and a mark, then a concurrent edit.
 fn every_op(log: &mut OpLog<char>, text: Option<Lv>, v: Vec<Lv>) -> Vec<Lv> {
     let a = log.agent("a");
     let b = log.agent("b");
@@ -712,8 +712,6 @@ fn every_op(log: &mut OpLog<char>, text: Option<Lv>, v: Vec<Lv>) -> Vec<Lv> {
     let v = log.add_insert(text, a, &v, 0, "# One\nabc\n".chars());
     let v = log.add_paste(text, a, &v, 10, &[first + 6, first + 7]);
     let v = log.add_mark(text, a, &v, 0, 1);
-    let v = log.add_range(text, a, &v, first + 6, first + 8, "tag");
-    let v = log.add_comment(text, a, &v, first + 7, first + 8);
     let theirs = log.add_insert(text, b, &v, 0, "x".chars());
     let mine = log.add_delete(text, a, &v, 7..8);
     let both: Vec<Lv> = theirs.into_iter().chain(mine).collect();
@@ -739,8 +737,6 @@ fn a_text_container_takes_every_text_op_as_the_content_does() {
     assert_eq!(log.view().text_in(made[0], &v), plain.view().checkout(plain.version()));
     let levels = |b: &Accountant| (0..b.len()).map(|p| b.level(b.identities().item(p))).collect::<Vec<_>>();
     assert_eq!(levels(&books), levels(&content));
-    assert_eq!(books.ranges().len(), content.ranges().len());
-    assert_eq!(books.comments().len(), content.comments().len());
 
     // And it reads back from a chunk the same.
     let bytes = chunk(&log, 0);
@@ -748,14 +744,4 @@ fn a_text_container_takes_every_text_op_as_the_content_does() {
     assert_eq!(back.decode_chunk(&bytes), Ok(log.len()));
     assert_eq!(chunk(&back, 0), bytes);
     assert_eq!(back.view().text_in(made[0], back.version()), log.view().text_in(made[0], &v));
-}
-
-#[test]
-fn an_aside_is_on_its_own_texts_items() {
-    let mut log = OpLog::<char>::new();
-    let a = log.agent("a");
-    let made = log.add_set(None, a, &[], "t", Value::New(ContainerKind::Text));
-    let v = log.add_insert(None, a, &made, 0, "ab".chars());
-    // A comment in the container on the content's items.
-    assert!(std::panic::catch_unwind(move || log.add_comment(Some(made[0]), a, &v, 1, 2)).is_err());
 }

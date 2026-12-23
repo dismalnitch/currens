@@ -22,7 +22,6 @@ use crate::anchors::Anchors;
 use crate::oplog::Log;
 use crate::ext::{Ghost, SnapshotExt};
 use crate::ids::Identities;
-use crate::follow::{Pin, Touched};
 use crate::oplog::{Copied, Lv};
 use crate::outline::{Ambiguity, Next, Outline, Policies, Policy, Section};
 use crate::recent::Recent;
@@ -39,10 +38,6 @@ pub struct Accountant {
     /// Each local writer's undo and redo stacks (see `undo.rs`): this
     /// replica's, not saved.
     pub(crate) history: crate::undo::Histories,
-    /// The ranges the author defined (#32).
-    pub(crate) ranges: crate::ranges::Ranges,
-    /// Comments (#33).
-    pub(crate) comments: crate::comments::Comments,
     /// Moves' copies (#68), and why each anchor is watched.
     moves: crate::follow::Moves,
     /// Each mark merged along a line (see `graves.rs`): the item it marked,
@@ -83,8 +78,6 @@ impl Accountant {
             outline: Outline::default(),
             recent: Recent::default(),
             history: Default::default(),
-            ranges: Default::default(),
-            comments: crate::comments::Comments::new(0),
             moves: Default::default(),
             marked: Default::default(),
             units_backwards: false,
@@ -210,178 +203,14 @@ impl Accountant {
         self.outline.policies.set(next, policy);
     }
 
-    /// The ranges the author defined that the document shows, by where they
-    /// start (see `ranges.rs`).
-    pub fn ranges(&self) -> Vec<crate::AuthorRange> {
-        self.ranges.all(&|i| self.moved(i))
-    }
-
-    /// Range `id`, if the document shows it.
-    pub fn range(&self, id: Lv) -> Option<crate::AuthorRange> {
-        self.ranges.get(id, &|i| self.moved(i))
-    }
-
-    /// Where `item` is now, if a move carried it: its one copy that shows.
-    fn moved(&self, item: Lv) -> Option<usize> {
-        match self.moves.follow(&self.anchors, item) {
-            crate::Follow::Moved(pos) => Some(pos),
-            _ => None,
-        }
-    }
-
-    /// What's pinned to text (comments and ranges) that moving the text at
-    /// `stretches` (positions now) would touch, and how: for the editor of
-    /// whoever's moving it to ask about before it does (#79, #85).
-    pub fn pins_touching(&self, stretches: &[std::ops::Range<usize>]) -> Vec<Touched> {
-        let mut stretches: Vec<_> = stretches.iter().filter(|s| !s.is_empty()).cloned().collect();
-        stretches.sort_unstable_by_key(|s| s.start);
-        let mut out = Vec::new();
-        for c in self.comments() {
-            if let Some(touch) = crate::follow::touch(&c.span, &stretches) {
-                out.push(Touched { pin: Pin::Comment(c.id), touch });
-            }
-        }
-        for r in self.ranges() {
-            if let Some(touch) = crate::follow::touch(&r.span, &stretches) {
-                out.push(Touched { pin: Pin::Range(r.id), touch });
-            }
-        }
-        out.sort_unstable();
-        out
-    }
-
-    /// [`merge`](Self::merge), and what's pinned to text that the moves it
-    /// brings touched, and how (#85): moves, and undos and redos of them,
-    /// from here or elsewhere. For the editor of whoever the pinned thing
-    /// is to ask about (#79). A paste moves nothing, so touches nothing.
-    pub fn merge_noting_pins<'a, T: Clone>(
-        &mut self,
-        log: Log<'a, T>,
-        to: &[Lv],
-    ) -> (Vec<Change<'a, T>>, Vec<Touched>) {
-        let all = log.union(&self.version, to);
-        let (_, mut new) = log.diff(&self.version, &all);
-        new.sort_unstable();
-        let mut sides = Vec::new();
-        for events in ranges_of(&new) {
-            for r in self.moves_among(log, events) {
-                sides.push(r.copy..r.copy + r.len);
-                sides.push(r.source..r.source + r.len);
-            }
-        }
-        let was = self.ids.shown(&sides);
-        // The pinned things' spans before, to classify against what left.
-        let spans: Vec<(Pin, std::ops::Range<usize>)> = if was.is_empty() {
-            Vec::new()
-        } else {
-            let mut spans: Vec<_> = self.comments().into_iter().map(|c| (Pin::Comment(c.id), c.span)).collect();
-            spans.extend(self.ranges().into_iter().map(|r| (Pin::Range(r.id), r.span)));
-            spans
-        };
-        let changes = self.merge(log, to);
-        if was.is_empty() {
-            return (changes, Vec::new());
-        }
-        // What showed before and doesn't now: the text the moves took away,
-        // at its positions before.
-        let still: Vec<std::ops::Range<Lv>> = self.ids.shown(&sides).into_iter().map(|(r, _)| r).collect();
-        let mut stretches: Vec<std::ops::Range<usize>> = Vec::new();
-        for (piece, pos) in was {
-            for gone in minus(piece.clone(), &still) {
-                let at = pos + (gone.start - piece.start);
-                stretches.push(at..at + gone.len());
-            }
-        }
-        stretches.sort_unstable_by_key(|s| s.start);
-        let mut joined: Vec<std::ops::Range<usize>> = Vec::new();
-        for s in stretches {
-            match joined.last_mut() {
-                Some(j) if s.start <= j.end => j.end = j.end.max(s.end),
-                _ => joined.push(s),
-            }
-        }
-        let mut touched: Vec<Touched> = spans
-            .into_iter()
-            .filter_map(|(pin, span)| crate::follow::touch(&span, &joined).map(|touch| Touched { pin, touch }))
-            .collect();
-        touched.sort_unstable();
-        (changes, touched)
-    }
-
-    /// The items `pin` is pinned to now, its first and last: the ones it
-    /// was added on, or the latest re-pin's (#85).
-    pub fn ends(&self, pin: Pin) -> Option<(Lv, Lv)> {
-        match pin {
-            Pin::Comment(id) => self.comments.ends(id),
-            Pin::Range(id) => self.ranges.ends(id),
-        }
-    }
-
-    /// Pins the ends of the ranges and comments `events` add, so they can
-    /// follow moves (#85).
-    fn pin_ends<T: Clone>(&mut self, log: Log<'_, T>, events: &[Lv]) {
-        for &lv in events {
-            if let crate::Op::Aside(
-                crate::Aside::RangeAdd { start, end, .. }
-                | crate::Aside::CommentAdd { start, end }
-                | crate::Aside::Repin { start, end, .. },
-            ) = log.event(lv).op
-            {
-                for item in [start, end] {
-                    self.moves.pin(&mut self.anchors, &self.ids, item);
-                }
-            }
-        }
-    }
-
     /// Pins `items`, characters a map's value refers to (#6): the ends of
     /// a thing pinned to the text in a list of the app's, a stroke of ink,
     /// say. They're watched for as long as the books are kept, wherever
-    /// they are, following moves, as ranges' and comments' ends are.
+    /// they are, following moves.
     fn pin_items(&mut self, items: &[Lv]) {
         for &item in items {
             self.moves.pin(&mut self.anchors, &self.ids, item);
         }
-    }
-
-    /// The ranges covering position `pos`.
-    pub fn ranges_at(&self, pos: usize) -> Vec<crate::AuthorRange> {
-        self.ranges()
-            .into_iter()
-            .filter(|r| r.span.contains(&pos))
-            .collect()
-    }
-
-    /// The ranges overlapping positions `span`.
-    pub fn ranges_overlapping(&self, span: std::ops::Range<usize>) -> Vec<crate::AuthorRange> {
-        self.ranges()
-            .into_iter()
-            .filter(|r| r.span.start < span.end && span.start < r.span.end)
-            .collect()
-    }
-
-    /// The comments the document shows, by where they start (see
-    /// `comments.rs`): open and resolved, not removed.
-    pub fn comments(&self) -> Vec<crate::Comment> {
-        self.comments.all(&|i| self.moved(i))
-    }
-
-    /// Comment `id`, if the document shows it.
-    pub fn comment(&self, id: Lv) -> Option<crate::Comment> {
-        self.comments.get(id, &|i| self.moved(i))
-    }
-
-    /// The comments covering position `pos`.
-    pub fn comments_at(&self, pos: usize) -> Vec<crate::Comment> {
-        self.comments()
-            .into_iter()
-            .filter(|c| c.span.contains(&pos))
-            .collect()
-    }
-
-    /// Comment `id`'s body, at this version.
-    pub fn comment_body<T: Clone>(&self, log: Log<'_, T>, id: Lv) -> String {
-        log.comment_body(id, &self.version)
     }
 
     /// The level of the section `item` starts: 0 if none.
@@ -393,35 +222,12 @@ impl Accountant {
     /// and returns the changes that bring the document there.
     pub fn merge<'a, T: Clone>(&mut self, log: Log<'a, T>, to: &[Lv]) -> Vec<Change<'a, T>> {
         let to = log.union(&self.version, to);
-        // Ranges read from a file are rebuilt from the log first.
-        // What the books hold already, for rebuilding what a file left
-        // stale: worked out once, as it costs the whole log.
-        let held = (self.ranges.stale || self.moves.stale || self.comments.stale)
-            .then(|| log.closure(&self.version));
-        let held_asides = || -> Vec<Lv> {
-            let held = held.as_ref().expect("worked out when something's stale");
-            (0..log.len())
-                .filter(|&lv| held[lv] && log.kind(lv) == crate::oplog::Kind::Aside)
-                .collect()
-        };
-        if self.ranges.stale {
-            self.ranges = Default::default();
-            self.ranges.resize(self.ids.len());
-            let all = held_asides();
-            self.ranges.take_in(log, &all, &self.ids);
-        }
+        // Moves' copies aren't in a file: rebuilt from the log first.
         if self.moves.stale {
             self.moves.rebuild(log, &self.version);
-            let all = held_asides();
-            self.pin_ends(log, &all);
-            let held = held.as_ref().expect("worked out when something's stale");
+            let held = log.closure(&self.version);
             let refs = text_refs(log, &(0..log.len()).filter(|&lv| held[lv]).collect::<Vec<_>>());
             self.pin_items(&refs);
-        }
-        if self.comments.stale {
-            self.comments = crate::comments::Comments::new(self.ids.len());
-            let all = held_asides();
-            self.comments.take_in(log, &all, &self.ids);
         }
         let (_, mut new) = log.diff(&self.version, &to);
         new.sort_unstable();
@@ -449,7 +255,6 @@ impl Accountant {
             marks.clear();
         }
         let mut marks = marks.into_iter();
-        new.retain(|&lv| log.kind(lv) == crate::oplog::Kind::Aside);
         for change in &out {
             if let Change::Mark { item, .. } = *change
                 && let Some(mark) = marks.next()
@@ -458,13 +263,8 @@ impl Accountant {
             }
             self.anchors.apply(change);
             self.outline.apply(change);
-            self.ranges.apply(change);
-            self.comments.apply(change);
         }
-        self.ranges.take_in(log, &new, &self.ids);
-        self.comments.take_in(log, &new, &self.ids);
         self.moves.take_in(&copied, &mut self.anchors, &self.ids);
-        self.pin_ends(log, &new);
         self.pin_items(&refs);
         self.version = to;
         self.recent.keep(&self.version, &self.ids.ids);
@@ -550,8 +350,6 @@ impl Accountant {
             outline,
             recent,
             history: Default::default(),
-            ranges: crate::ranges::Ranges::stale(),
-            comments: crate::comments::Comments::stale(),
             moves: crate::follow::Moves::stale(),
             marked: Default::default(),
             units_backwards: false,
@@ -586,23 +384,6 @@ fn ranges_of(events: &[Lv]) -> Vec<std::ops::Range<Lv>> {
             Some(r) if r.end == lv => r.end += 1,
             _ => out.push(lv..lv + 1),
         }
-    }
-    out
-}
-
-/// `piece` without `not` (sorted ranges, apart).
-fn minus(piece: std::ops::Range<Lv>, not: &[std::ops::Range<Lv>]) -> Vec<std::ops::Range<Lv>> {
-    let mut out = Vec::new();
-    let mut at = piece.start;
-    let i = not.partition_point(|n| n.end <= piece.start);
-    for n in not[i..].iter().take_while(|n| n.start < piece.end) {
-        if n.start > at {
-            out.push(at..n.start);
-        }
-        at = at.max(n.end);
-    }
-    if at < piece.end {
-        out.push(at..piece.end);
     }
     out
 }

@@ -245,7 +245,7 @@ impl<'a, T: Clone> Walk<'a, T> {
             Op::Delete { pos } => self.delete(lv, *pos, out),
             Op::Undelete { target } => self.undelete(*target, out),
             &Op::Mark { pos, level } => self.mark(lv, pos, level, out),
-            Op::Aside(_) | Op::Elsewhere => {}
+            Op::Elsewhere => {}
         }
         self.prepared.insert(lv);
     }
@@ -260,7 +260,7 @@ impl<'a, T: Clone> Walk<'a, T> {
     fn retreat(&mut self, x: Lv) {
         match self.log.kind(x) {
             Kind::Undelete => return self.shift_undelete(x, false),
-            Kind::Mark | Kind::Aside | Kind::Elsewhere => return,
+            Kind::Mark | Kind::Elsewhere => return,
             _ => {}
         }
         let insert = self.log.is_insert(x);
@@ -281,7 +281,7 @@ impl<'a, T: Clone> Walk<'a, T> {
     fn advance(&mut self, x: Lv) {
         match self.log.kind(x) {
             Kind::Undelete => return self.shift_undelete(x, true),
-            Kind::Mark | Kind::Aside | Kind::Elsewhere => return,
+            Kind::Mark | Kind::Elsewhere => return,
             _ => {}
         }
         let insert = self.log.is_insert(x);

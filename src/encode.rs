@@ -30,19 +30,6 @@
 //!                         its lineage, which the merge never reads.
 //!                         A move (#68) is a delete and a copy of what
 //!                         it deleted, in one step.
-//!             6 aside:    an extension (see `ext.rs`): the event as JSON,
-//!                         one event per run, the events it names by
-//!                         agent name and seq. Ranges (#32): {"range_add":
-//!                         {"start", "end", "tag"}} or {"range_set":
-//!                         {"range", "tag"}}. Comments (#33):
-//!                         {"comment_add": {"start", "end"}},
-//!                         {"comment_set": {"comment", "state"}}, and a
-//!                         body's edits, a character each:
-//!                         {"body_insert": {"comment", "pos", "item"}},
-//!                         {"body_delete": {"comment", "pos"}}. A
-//!                         re-pin (#85): {"repin": {"link", "start",
-//!                         "end"}}, a comment or range pinned to other
-//!                         inserts
 //!             7 set:      key (length, UTF-8), value (see `value.rs`):
 //!                         one write to a map (#70), one event per run
 //!             8 remove:   key: one write to a map
@@ -81,7 +68,7 @@
 //!             for; the first held stays. Older readers ignore both.
 //! target    = varint, never 0: an index into the chunk's container table,
 //!             plus one (#69). With no target, a run edits the document's
-//!             root that suits its op: the root text (ops 0–6), or the root
+//!             root that suits its op: the root text (ops 0–5), or the root
 //!             map (7, 8). So text costs nothing for this. A target is an
 //!             earlier event that made a container (a set of a new one),
 //!             which the run's first event saw; a text container takes
@@ -115,10 +102,10 @@ use crate::codec::{
     Codec, DecodeError, get_str, get_usize, get_varint, put_str, put_usize, put_varint,
 };
 
-use crate::ext::{self, AsideJson, ChunkExt, Named};
+use crate::ext::{self, ChunkExt};
 use crate::oplog::Log;
 use crate::fast::{FastMap, FastSet};
-use crate::oplog::{AgentId, Aside, Kind, Lv, Op, OpLog, RunOp, normalize};
+use crate::oplog::{AgentId, Kind, Lv, Op, OpLog, RunOp, normalize};
 use crate::key::Key;
 use crate::trees::TreeParent;
 use crate::value::{ContainerKind, Value};
@@ -128,7 +115,6 @@ const DELETE: u64 = 1;
 const UNDO: u64 = 2;
 const MARK: u64 = 4;
 const COPY: u64 = 5;
-const ASIDE: u64 = 6;
 const SET: u64 = 7;
 const REMOVE: u64 = 8;
 const VALUES: u64 = 9;
@@ -164,7 +150,6 @@ enum RawOp<T> {
     Mark { pos: usize, level: u8 },
     /// Sources as (the first, how many of its agent's from there).
     Copy { pos: usize, len: usize, sources: Vec<(Ref, usize)> },
-    Aside(AsideJson),
     Set { key: String, value: RawValue },
     Remove { key: String },
     Values { pos: usize, values: Vec<RawValue> },
@@ -203,7 +188,6 @@ impl<T> RawRun<T> {
             RawOp::Delete { len, .. } | RawOp::Copy { len, .. } => *len,
             RawOp::Undo { targets } => targets.len(),
             RawOp::Mark { .. }
-            | RawOp::Aside(_)
             | RawOp::Set { .. }
             | RawOp::Remove { .. }
             | RawOp::Tree { .. } => 1,
@@ -841,10 +825,6 @@ impl<T: Clone + Codec> Writer<'_, T> {
                     self.put_ref(out, undone + k, first);
                 }
             }
-            RunOp::Aside(aside) => {
-                self.put_tag(out, ASIDE, target);
-                ext::put_json(out, &self.aside_json(aside));
-            }
             RunOp::Set { key, value } => {
                 self.put_tag(out, SET, target);
                 put_str(out, key);
@@ -879,52 +859,6 @@ impl<T: Clone + Codec> Writer<'_, T> {
                 put_usize(out, *pos);
                 put_usize(out, *level as usize);
             }
-        }
-    }
-
-    /// `lv` named for side data: its agent's name and seq.
-    fn named(&self, lv: Lv) -> Named {
-        let run = self.log.run_of(lv);
-        Named {
-            agent: self.log.agent_name(run.agent).to_string(),
-            seq: run.seq + (lv - run.start) as u64,
-        }
-    }
-
-    /// An aside as its run carries it. Mirrors [`Planner::aside`].
-    fn aside_json(&self, aside: &Aside) -> AsideJson {
-        match aside {
-            Aside::RangeAdd { start, end, tag } => AsideJson::RangeAdd {
-                start: self.named(*start),
-                end: self.named(*end),
-                tag: tag.clone(),
-            },
-            Aside::RangeSet { range, tag } => AsideJson::RangeSet {
-                range: self.named(*range),
-                tag: tag.clone(),
-            },
-            Aside::CommentAdd { start, end } => AsideJson::CommentAdd {
-                start: self.named(*start),
-                end: self.named(*end),
-            },
-            Aside::CommentSet { comment, state } => AsideJson::CommentSet {
-                comment: self.named(*comment),
-                state: *state,
-            },
-            Aside::BodyInsert { comment, pos, item } => AsideJson::BodyInsert {
-                comment: self.named(*comment),
-                pos: *pos,
-                item: *item,
-            },
-            Aside::Repin { link, start, end } => AsideJson::Repin {
-                link: self.named(*link),
-                start: self.named(*start),
-                end: self.named(*end),
-            },
-            Aside::BodyDelete { comment, pos } => AsideJson::BodyDelete {
-                comment: self.named(*comment),
-                pos: *pos,
-            },
         }
     }
 
@@ -993,14 +927,8 @@ struct Planner<'a, T> {
     new_parents: Vec<Vec<Lv>>,
     /// The number the next new event gets.
     next: Lv,
-    /// The chunk's agents' names, for events side data names.
-    names: &'a [String],
     /// Each agent's new runs so far: first seq, first number, length.
     planned: Vec<Vec<(u64, Lv, usize)>>,
-    /// The new events that add a range, for a range set to name.
-    new_ranges: FastSet<Lv>,
-    /// The new events that add a comment, for its later events to name.
-    new_comments: FastSet<Lv>,
     /// The chunk's container table (#69), as read.
     table: Vec<TableRef>,
     /// The container each new event edits so far.
@@ -1028,10 +956,7 @@ impl<'a, T: Clone> Planner<'a, T> {
             new_kinds: Vec::new(),
             new_parents: Vec::new(),
             next: log.len(),
-            names,
             planned: vec![Vec::new(); names.len()],
-            new_ranges: Default::default(),
-            new_comments: Default::default(),
             table,
             new_targets: Vec::new(),
             new_containers: FastMap::default(),
@@ -1127,7 +1052,6 @@ impl<'a, T: Clone> Planner<'a, T> {
                             | RawOp::Undo { .. }
                             | RawOp::Mark { .. }
                             | RawOp::Copy { .. }
-                            | RawOp::Aside(_)
                     ),
                     ContainerKind::Map => matches!(run.op, RawOp::Set { .. } | RawOp::Remove { .. }),
                     ContainerKind::Tree => matches!(run.op, RawOp::Tree { .. }),
@@ -1323,21 +1247,6 @@ impl<'a, T: Clone> Planner<'a, T> {
                     sources: each.split_off(known),
                 }
             }
-            RawOp::Aside(json) => {
-                let lv = self.next - 1;
-                let aside = self.aside(json, lv, target)?;
-                match aside {
-                    Aside::RangeAdd { .. } => {
-                        self.new_ranges.insert(lv);
-                    }
-                    Aside::CommentAdd { .. } => {
-                        self.new_comments.insert(lv);
-                    }
-                    _ => {}
-                }
-                self.new_kinds.push(Kind::Aside);
-                PlannedOp::Run(RunOp::Aside(aside))
-            }
             RawOp::Set { key, value } => {
                 let lv = self.next - 1;
                 let value = match value {
@@ -1452,19 +1361,6 @@ impl<'a, T: Clone> Planner<'a, T> {
         }
     }
 
-    /// The event side data names: in the log, or new in this chunk.
-    fn named(&self, named: &Named) -> Result<Lv, DecodeError> {
-        let Some(i) = self.names.iter().position(|n| *n == named.agent) else {
-            // An agent the chunk doesn't name: one the log has.
-            return self
-                .log
-                .agent_by_name(&named.agent)
-                .and_then(|a| self.log.find(a, named.seq))
-                .ok_or(DecodeError::Invalid("an event this log doesn't have"));
-        };
-        self.lv_of(i, named.seq)
-    }
-
     /// Event `seq` of agent `i` (into the chunk's names): in the log, or
     /// new in this chunk so far.
     fn lv_of(&self, i: usize, seq: u64) -> Result<Lv, DecodeError> {
@@ -1483,69 +1379,6 @@ impl<'a, T: Clone> Planner<'a, T> {
             .filter(|&(s, _, n)| seq < s + n as u64)
             .map(|(s, lv, _)| lv + (seq - s) as usize)
             .ok_or(unknown)
-    }
-
-    /// An aside as event `lv` in text `text`, from its JSON: what it names
-    /// must be earlier and in the same text, a range's ends inserts, a
-    /// range set's range a range. Mirrors [`Writer::aside_json`].
-    fn aside(&self, json: AsideJson, lv: Lv, text: Option<Lv>) -> Result<Aside, DecodeError> {
-        let earlier = |named: &Named, ok: &dyn Fn(Lv) -> bool, what| {
-            let at = self.named(named)?;
-            if at < lv && ok(at) && self.target_of(at) == text { Ok(at) } else { Err(DecodeError::Invalid(what)) }
-        };
-        let insert = |at: Lv| self.kind(at) == Some(Kind::Insert);
-        let range = |at: Lv| {
-            if at < self.log.len() {
-                matches!(self.log.run_of(at).op, RunOp::Aside(Aside::RangeAdd { .. }))
-            } else {
-                self.new_ranges.contains(&at)
-            }
-        };
-        let comment = |at: Lv| {
-            if at < self.log.len() {
-                matches!(self.log.run_of(at).op, RunOp::Aside(Aside::CommentAdd { .. }))
-            } else {
-                self.new_comments.contains(&at)
-            }
-        };
-        let not_comment = "an event about a comment that isn't an earlier comment";
-        Ok(match json {
-            AsideJson::RangeAdd { start, end, tag } => Aside::RangeAdd {
-                start: earlier(&start, &insert, "a range's end that isn't an earlier insert")?,
-                end: earlier(&end, &insert, "a range's end that isn't an earlier insert")?,
-                tag,
-            },
-            AsideJson::RangeSet { range: r, tag } => Aside::RangeSet {
-                range: earlier(&r, &range, "a range set of something not an earlier range")?,
-                tag,
-            },
-            AsideJson::CommentAdd { start, end } => Aside::CommentAdd {
-                start: earlier(&start, &insert, "a comment's end that isn't an earlier insert")?,
-                end: earlier(&end, &insert, "a comment's end that isn't an earlier insert")?,
-            },
-            AsideJson::CommentSet { comment: c, state } => Aside::CommentSet {
-                comment: earlier(&c, &comment, not_comment)?,
-                state,
-            },
-            AsideJson::BodyInsert { comment: c, pos, item } => Aside::BodyInsert {
-                comment: earlier(&c, &comment, not_comment)?,
-                pos,
-                item,
-            },
-            AsideJson::BodyDelete { comment: c, pos } => Aside::BodyDelete {
-                comment: earlier(&c, &comment, not_comment)?,
-                pos,
-            },
-            AsideJson::Repin { link, start, end } => Aside::Repin {
-                link: earlier(
-                    &link,
-                    &|at| comment(at) || range(at),
-                    "a re-pin of something not an earlier comment or range",
-                )?,
-                start: earlier(&start, &insert, "a re-pin's end that isn't an earlier insert")?,
-                end: earlier(&end, &insert, "a re-pin's end that isn't an earlier insert")?,
-            },
-        })
     }
 
     /// The kind of event `lv`, in the log or planned.
@@ -1693,7 +1526,6 @@ pub(crate) fn dump_chunk<T: Codec + serde::Serialize>(
                     .collect::<Result<Vec<_>, DecodeError>>()?;
                 json!({"copy": {"pos": pos, "count": len, "sources": sources}})
             }
-            RawOp::Aside(aside) => json!({"aside": aside}),
             RawOp::Set { key, value } => json!({"set": {"key": key, "value": match value {
                 RawValue::Ref(r) => json!({"ref": spell(r)?}),
                 RawValue::Value(v) => value_json(v),
@@ -1869,7 +1701,6 @@ fn get_op<T: Codec>(input: &mut &[u8]) -> Result<(Option<usize>, RawOp<T>), Deco
             }
             RawOp::Copy { pos, len, sources }
         }
-        ASIDE => RawOp::Aside(ext::get_json(input)?),
         SET => RawOp::Set {
             key: get_str(input)?.to_string(),
             value: get_value(input)?,

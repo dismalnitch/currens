@@ -530,7 +530,7 @@ impl<'a, T: Clone> Log<'a, T> {
                         out.mark(graves.item(pos), Some(pos), level);
                     }
                 }
-                Op::Aside(_) | Op::Elsewhere => {}
+                Op::Elsewhere => {}
             }
         }
         Ok(())
@@ -778,7 +778,7 @@ impl<'a, T: Clone> Log<'a, T> {
                                 let item = out.ids.as_ref().expect("kept for marks").get(pos);
                                 out.mark(item, Some(pos), level);
                             }
-                            Op::Aside(_) | Op::Elsewhere => {}
+                            Op::Elsewhere => {}
                         }
                     }
                     let last = lv + n - 1;
@@ -982,7 +982,7 @@ impl<'a, T: Clone> Walk<'a, T> {
             Op::Delete { pos } => self.delete(lv, pos, out),
             Op::Undelete { target } => self.undelete(target, out),
             Op::Mark { pos, level } => self.mark(lv, pos, level, out),
-            Op::Aside(_) | Op::Elsewhere => {}
+            Op::Elsewhere => {}
         }
         self.prepared = vec![lv];
     }
@@ -1013,7 +1013,7 @@ impl<'a, T: Clone> Walk<'a, T> {
             // Not this text's: nothing to do for the rest either.
             Kind::Elsewhere | Kind::Set | Kind::Remove | Kind::Values | Kind::Tree => true,
             // One at a time.
-            Kind::Undelete | Kind::Mark | Kind::Aside => false,
+            Kind::Undelete | Kind::Mark => false,
         };
         if done {
             self.replayed += n - 1;
@@ -1226,7 +1226,7 @@ impl<'a, T: Clone> Walk<'a, T> {
             }
             // A mark shows nothing and hides nothing, and a range isn't the
             // text's.
-            if matches!(kind, Kind::Mark | Kind::Aside | Kind::Elsewhere) {
+            if matches!(kind, Kind::Mark | Kind::Elsewhere) {
                 i += 1;
                 continue;
             }

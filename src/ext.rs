@@ -1,11 +1,9 @@
 //! Side data: what isn't the text's core log, written as JSON.
 //!
-//! The core log (text inserts and deletes, moves, marks, undos, with their
-//! parents and agents) is our own bytes, in `encode.rs`: it's nearly all of
-//! a file, and it's settled. What sits beside the text (ranges, comments,
-//! undo steps, ghosts' places, the history index) is rare, so its size
-//! hardly matters, and it's what's still changing, so being able to add a
-//! field matters more. It's written with serde:
+//! The core log (inserts, deletes, marks, undos, containers' edits, with
+//! their parents and agents) is our own bytes, in `encode.rs`: it's nearly
+//! all of a file. What sits beside it here, undo steps and ghosts' places,
+//! is to go into the format proper (#121). It's written with serde:
 //!
 //! ```text
 //! extension = format (byte, 1: JSON), length, the bytes
@@ -16,9 +14,6 @@
 //! doesn't know are ignored, so later versions can add them; a field whose
 //! meaning a reader can't do without belongs in the core log, or behind a
 //! new event kind, which older readers refuse.
-//!
-//! Characters are named as `{"agent": "…", "seq": n}` in side data, not by
-//! the core log's back references: side data stands alone.
 
 use std::collections::BTreeMap;
 
@@ -162,35 +157,4 @@ mod tests {
         put_str(&mut out, "{\"steps\": [");
         assert!(get_json::<ChunkExt>(&mut &out[..]).is_err());
     }
-}
-
-/// An event, named for side data: its agent's name and seq.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Named {
-    pub(crate) agent: String,
-    pub(crate) seq: u64,
-}
-
-/// An aside event (see [`Aside`](crate::Aside)) as a chunk carries it:
-/// JSON in its run, after the kind. Events it names are named in full.
-/// A variant a reader doesn't know is refused, as an unknown event kind
-/// is: a later event could depend on it.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum AsideJson {
-    /// A range from `start` to `end` (inserts, both included), tagged.
-    RangeAdd { start: Named, end: Named, tag: String },
-    /// A range's tag set, or the range removed (`null`).
-    RangeSet { range: Named, tag: Option<String> },
-    /// A comment on `start` to `end` (inserts, both included).
-    CommentAdd { start: Named, end: Named },
-    /// A comment's state: "open", "resolved" or "removed".
-    CommentSet { comment: Named, state: crate::CommentState },
-    /// A character typed into a comment's body at `pos`.
-    BodyInsert { comment: Named, pos: usize, item: char },
-    /// The character at `pos` taken out of a comment's body.
-    BodyDelete { comment: Named, pos: usize },
-    /// A comment or range (`link`, the event that added it) pinned to
-    /// `start` to `end` instead (inserts, both included): #85.
-    Repin { link: Named, start: Named, end: Named },
 }

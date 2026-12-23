@@ -16,8 +16,8 @@ perf = []
 [dependencies]
 # The sum tree and the rope: github.com/dismalnitch/meitar, pinned by tag.
 meitar = { git = "https://github.com/dismalnitch/meitar", tag = "v0.2.0" }
-# Side data (ranges, comments, undo steps, the history index) is written as
-# JSON, beside the core log's own bytes: see `ext.rs`.
+# Side data (undo steps, ghosts' places) is written as JSON, beside the
+# core log's own bytes: see `ext.rs`.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
