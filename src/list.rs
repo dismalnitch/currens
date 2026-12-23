@@ -20,6 +20,7 @@
 
 use std::collections::HashMap;
 
+use crate::items::Element;
 use crate::accountant::Accountant;
 use crate::live::Live;
 use crate::oplog::Log;
@@ -43,7 +44,7 @@ pub struct Place {
     pub value: Value,
 }
 
-impl<T: Clone> OpLog<T> {
+impl<T: Element> OpLog<T> {
 
 
 
@@ -208,7 +209,7 @@ impl<T: Clone> OpLog<T> {
 
 }
 
-impl<'a, T: Clone> Log<'a, T> {
+impl<'a, T: Element> Log<'a, T> {
     /// The item `place` is a place of: the insert its chain of copies
     /// started from.
     pub fn list_item(&self, mut place: Lv) -> Lv {

@@ -112,6 +112,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+use crate::items::{Element, Held};
 use crate::codec::{
     Codec, DecodeError, get_str, get_usize, get_varint, put_str, put_usize, put_varint,
 };
@@ -160,7 +161,7 @@ pub(crate) enum Ref {
     Before { agent: usize, seq: u64 },
 }
 
-enum RawOp<T> {
+enum RawOp<T: Element> {
     Insert { pos: usize, items: Vec<T> },
     Delete { pos: usize, len: usize, back: bool },
     Undo { targets: Vec<Ref> },
@@ -189,7 +190,7 @@ pub(crate) enum RawValue<R = Ref> {
     Ref(R),
 }
 
-struct RawRun<T> {
+struct RawRun<T: Element> {
     agent: usize,
     seq: u64,
     parents: Vec<Ref>,
@@ -198,7 +199,7 @@ struct RawRun<T> {
     op: RawOp<T>,
 }
 
-impl<T> RawRun<T> {
+impl<T: Element> RawRun<T> {
     fn len(&self) -> usize {
         match &self.op {
             RawOp::Insert { items, .. } => items.len(),
@@ -340,7 +341,7 @@ impl Seqs {
     }
 }
 
-impl<T: Clone + Codec> OpLog<T> {
+impl<T: Element + Codec> OpLog<T> {
 
 
 
@@ -457,7 +458,7 @@ impl<T: Clone + Codec> OpLog<T> {
     }
 }
 
-impl<'a, T: Clone + Codec> Log<'a, T> {
+impl<'a, T: Element + Codec> Log<'a, T> {
     /// Appends the events in `events` (in this log's order) as a chunk.
     /// Events before `events.start` are referred to by agent and sequence
     /// number, so whoever reads it needs to have them already.
@@ -747,12 +748,12 @@ impl<'a, T: Clone + Codec> Log<'a, T> {
                     }
                 }
                 RunOp::List => match *run.list.expect("a list's run") {
-                    RunOp::Insert { ref items, .. } => {
+                    RunOp::Insert { .. } => {
                         for (source, _) in self.copy_sources(range.clone()) {
                             outside(source);
                         }
-                        for v in &items[range.start - run.start..range.end - run.start] {
-                            if let Value::Ref(lv) = v {
+                        for lv in range.clone() {
+                            if let Some(Value::Ref(lv)) = self.list_value(lv) {
                                 outside(*lv);
                             }
                         }
@@ -764,12 +765,16 @@ impl<'a, T: Clone + Codec> Log<'a, T> {
                     }
                     _ => {}
                 },
-                RunOp::Set { value: Value::Ref(lv), .. } => outside(lv),
-                RunOp::Tree { node, parent, .. } => {
+                RunOp::Set { ref value, .. } => {
+                    if let Value::Ref(lv) = **value {
+                        outside(lv);
+                    }
+                }
+                RunOp::Tree { node, ref at } => {
                     if let Some(n) = node {
                         outside(n);
                     }
-                    if let TreeParent::Node(p) = parent {
+                    if let TreeParent::Node(p) = at.0 {
                         outside(p);
                     }
                 }
@@ -803,7 +808,7 @@ impl<'a, T: Clone + Codec> Log<'a, T> {
     fn piece_parents(&self, r: usize, first: Lv) -> Vec<Lv> {
         let run = self.run(r);
         if first == run.start {
-            run.parents.clone()
+            run.parents.to_vec()
         } else {
             vec![first - 1]
         }
@@ -812,14 +817,14 @@ impl<'a, T: Clone + Codec> Log<'a, T> {
 
 /// Writes a chunk's runs: the log, the events the chunk carries, and the
 /// agents it names.
-struct Writer<'a, T> {
+struct Writer<'a, T: Element> {
     log: Log<'a, T>,
     spans: &'a Spans,
     agents: &'a AgentTable,
     containers: &'a ContainerTable,
 }
 
-impl<T: Clone + Codec> Writer<'_, T> {
+impl<T: Element + Codec> Writer<'_, T> {
     /// Writes one piece: agent, seq, parents, then the op. Mirrors
     /// [`get_run`].
     fn put_run(&self, out: &mut Vec<u8>, (r, range): &Piece, seqs: &mut Seqs) {
@@ -847,7 +852,7 @@ impl<T: Clone + Codec> Writer<'_, T> {
             };
             self.put_copy(out, pos, k, range.clone(), first, target);
         } else if let Some(op) = run.list {
-            self.put_list_op(out, op, k..k + range.len(), first, target);
+            self.put_list_op(out, op, k..k + range.len(), range.start, first, target);
         } else {
             self.put_op(out, run.op, k..k + range.len(), first, target);
         }
@@ -900,31 +905,33 @@ impl<T: Clone + Codec> Writer<'_, T> {
         }
     }
 
-    /// Writes events `ks` of a list's run (#82): its value inserts, or as
-    /// [`put_op`](Self::put_op) does, its deletes, undeletes and undos.
-    fn put_list_op(&self, out: &mut Vec<u8>, op: &RunOp<Value>, ks: Range<usize>, first: usize, target: Option<usize>) {
+    /// Writes events `ks` of a list's run (#82), from event `lv` on: its
+    /// value inserts, or as [`put_op`](Self::put_op) does, its deletes,
+    /// undeletes and undos.
+    fn put_list_op(&self, out: &mut Vec<u8>, op: &RunOp<usize>, ks: Range<usize>, lv: Lv, first: usize, target: Option<usize>) {
         match op {
-            RunOp::Insert { pos, items } => {
+            RunOp::Insert { pos, .. } => {
                 self.put_tag(out, VALUES, target);
                 put_usize(out, pos + ks.start);
                 put_usize(out, ks.len());
-                for v in &items[ks] {
+                for lv in lv..lv + ks.len() {
+                    let v = self.log.list_value(lv).expect("a list's insert");
                     put_value(out, v, |out, lv| self.put_ref(out, lv, first));
                 }
             }
-            op => self.put_op(out, &op.clone().retype(), ks, first, target),
+            op => self.put_op(out, op, ks, first, target),
         }
     }
 
     /// Writes events `ks` (counted from the run's first) of a run's op: its
     /// tag, then its fields. Mirrors [`get_op`].
-    fn put_op(&self, out: &mut Vec<u8>, op: &RunOp<T>, ks: Range<usize>, first: usize, target: Option<usize>) {
+    fn put_op(&self, out: &mut Vec<u8>, op: &RunOp<usize>, ks: Range<usize>, first: usize, target: Option<usize>) {
         match op {
             RunOp::Insert { pos, items } => {
                 self.put_tag(out, INSERT, target);
                 put_usize(out, pos + ks.start);
                 put_usize(out, ks.len());
-                T::encode_run(&items[ks], out);
+                T::encode_iter(self.log.ops.held.items(items + ks.start..items + ks.end), out);
             }
             RunOp::Delete { pos, back, .. } => {
                 self.put_tag(out, if *back { BACKSPACE } else { DELETE }, target);
@@ -947,7 +954,8 @@ impl<T: Clone + Codec> Writer<'_, T> {
                 self.put_tag(out, REMOVE, target);
                 put_str(out, key);
             }
-            RunOp::Tree { node, parent, key } => {
+            RunOp::Tree { node, at } => {
+                let (parent, key) = &**at;
                 self.put_tag(out, TREE, target);
                 let kind = match parent {
                     TreeParent::Root => 0,
@@ -997,8 +1005,8 @@ impl<T: Clone + Codec> Writer<'_, T> {
 /// What a new run of a chunk adds: a run as the log keeps it, or undos,
 /// one target each (they needn't be side by side here, nor of one kind):
 /// undeletes and undos of moves.
-enum PlannedOp<T> {
-    Run(RunOp<T>),
+enum PlannedOp<T: Element> {
+    Run(RunOp<Vec<T>>),
     /// A list's value inserts (#82), at `pos`.
     Values { pos: usize, values: Vec<Value> },
     Undos(Vec<Op<T>>),
@@ -1008,7 +1016,7 @@ enum PlannedOp<T> {
 
 /// A run of a chunk with the events this log has already left out: the
 /// agent (into the chunk's names), its first new seq, its parents, its op.
-struct PlannedRun<T> {
+struct PlannedRun<T: Element> {
     agent: usize,
     seq: u64,
     parents: Vec<Lv>,
@@ -1020,7 +1028,7 @@ struct PlannedRun<T> {
 /// Checks a chunk's runs against a log, run by run: which events the log
 /// has already (a prefix of each agent's), the numbers the new ones get,
 /// and their parents.
-struct Planner<'a, T> {
+struct Planner<'a, T: Element> {
     log: Log<'a, T>,
     /// The log's agent for each name, if it has one.
     agents: Vec<Option<AgentId>>,
@@ -1053,7 +1061,7 @@ struct Planner<'a, T> {
     new_nodes: FastSet<Lv>,
 }
 
-impl<'a, T: Clone> Planner<'a, T> {
+impl<'a, T: Element> Planner<'a, T> {
     fn new(log: Log<'a, T>, names: &'a [String], table: Vec<TableRef>) -> Self {
         let agents: Vec<Option<AgentId>> = names.iter().map(|n| log.agent_by_name(n)).collect();
         let have: Vec<u64> = agents
@@ -1375,7 +1383,7 @@ impl<'a, T: Clone> Planner<'a, T> {
                     self.new_containers.insert(lv, kind);
                 }
                 self.new_kinds.push(Kind::Set);
-                PlannedOp::Run(RunOp::Set { key, value })
+                PlannedOp::Run(RunOp::Set { key: key.into(), value: Box::new(value) })
             }
             RawOp::Nothing => {
                 self.new_kinds.push(Kind::Nothing);
@@ -1383,7 +1391,7 @@ impl<'a, T: Clone> Planner<'a, T> {
             }
             RawOp::Remove { key } => {
                 self.new_kinds.push(Kind::Remove);
-                PlannedOp::Run(RunOp::Remove { key })
+                PlannedOp::Run(RunOp::Remove { key: key.into() })
             }
             RawOp::Tree { node, parent, key } => {
                 let lv = self.next - 1;
@@ -1419,7 +1427,7 @@ impl<'a, T: Clone> Planner<'a, T> {
                 };
                 let key = Key::from_digits(key).ok_or(DecodeError::Invalid("a tree key that isn't one"))?;
                 self.new_kinds.push(Kind::Tree);
-                PlannedOp::Run(RunOp::Tree { node, parent, key })
+                PlannedOp::Run(RunOp::Tree { node, at: Box::new((parent, key)) })
             }
             RawOp::Values { pos, values } => {
                 let pos = pos.checked_add(known).ok_or(DecodeError::Overflow)?;
@@ -1514,7 +1522,7 @@ impl<'a, T: Clone> Planner<'a, T> {
 }
 
 /// A chunk as read.
-struct Parsed<T> {
+struct Parsed<T: Element> {
     runs: Vec<RawRun<T>>,
     table: Vec<TableRef>,
     labels: Vec<String>,
@@ -1558,7 +1566,7 @@ enum TableRef {
 
 /// Reads a chunk's runs, containers and steps: all but its names, of which
 /// there are `agents`. Mirrors [`Log::encode_parts`].
-fn parse_contents<T: Codec>(mut contents: &[u8], agents: usize) -> Result<Parsed<T>, DecodeError> {
+fn parse_contents<T: Element + Codec>(mut contents: &[u8], agents: usize) -> Result<Parsed<T>, DecodeError> {
     let input = &mut contents;
     let n = get_usize(input)?;
     let mut runs = Vec::with_capacity(n.min(input.len()));
@@ -1672,7 +1680,7 @@ pub(crate) fn get_value<R>(
 /// A chunk as JSON, for reading by people: each run with its agent, seq,
 /// parents and op, references spelled out as agent and seq. Mirrors
 /// [`parse_chunk`]; nothing is checked against a log.
-pub(crate) fn dump_chunk<T: Codec + serde::Serialize>(
+pub(crate) fn dump_chunk<T: Element + Codec + serde::Serialize>(
     names: &Names,
     contents: &[u8],
 ) -> Result<serde_json::Value, DecodeError> {
@@ -1917,7 +1925,7 @@ pub(crate) fn get_names(input: &mut &[u8]) -> Result<Names, DecodeError> {
 }
 
 /// Reads one run. Mirrors [`Writer::put_run`].
-fn get_run<T: Codec>(input: &mut &[u8], seqs: &mut Seqs) -> Result<RawRun<T>, DecodeError> {
+fn get_run<T: Element + Codec>(input: &mut &[u8], seqs: &mut Seqs) -> Result<RawRun<T>, DecodeError> {
     let agent = get_usize(input)?;
     let seq = seqs.get(input, agent)?;
     let parents = get_refs(input)?;
@@ -1941,7 +1949,7 @@ fn get_run<T: Codec>(input: &mut &[u8], seqs: &mut Seqs) -> Result<RawRun<T>, De
 
 /// Reads one run's op: its tag, its target if any, then its fields.
 /// Mirrors [`Writer::put_op`].
-fn get_op<T: Codec>(input: &mut &[u8]) -> Result<(Option<usize>, RawOp<T>), DecodeError> {
+fn get_op<T: Element + Codec>(input: &mut &[u8]) -> Result<(Option<usize>, RawOp<T>), DecodeError> {
     let tag = get_varint(input)?;
     let target = if tag & 1 == 1 { Some(get_target(input)?) } else { None };
     Ok((target, match tag >> 1 {

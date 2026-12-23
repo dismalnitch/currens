@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::items::Element;
 use crate::oplog::{Lv, RunOp};
 use crate::oplog::Log;
 use crate::value::{ContainerKind, Value};
@@ -31,7 +32,7 @@ pub struct Written {
 impl Written {
     /// The container the key holds, if it holds one: made by the winning
     /// write, or named by a reference (as an undo puts one back).
-    pub fn container<T: Clone>(&self, log: Log<'_, T>) -> Option<(Lv, ContainerKind)> {
+    pub fn container<T: Element>(&self, log: Log<'_, T>) -> Option<(Lv, ContainerKind)> {
         match self.value {
             Some(Value::New(kind)) => Some((self.by, kind)),
             Some(Value::Ref(r)) => log.container_kind(r).map(|kind| (r, kind)),
@@ -40,7 +41,7 @@ impl Written {
     }
 }
 
-impl<'a, T: Clone> Log<'a, T> {
+impl<'a, T: Element> Log<'a, T> {
     /// Every key map `map` (`None`: the root map) has had a write to by
     /// `version`, with its winning write: removed keys too.
     pub fn map_writes(&self, map: Option<Lv>, version: &[Lv]) -> BTreeMap<String, Written> {

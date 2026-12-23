@@ -43,6 +43,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::ops::Range;
 
+use crate::items::Element;
 use crate::codec::{Codec, DecodeError, crc32c, get_bytes, get_usize, get_varint, put_usize, put_varint};
 use crate::encode::{Names, get_names};
 use crate::oplog::{Log, Lv, OpLog};
@@ -354,7 +355,7 @@ fn in_parts(whole: &[u8], kind: u8, label: &[u8], limit: usize) -> Vec<Vec<u8>> 
     (0..whole.len()).step_by(room).map(|from| piece(from, (from + room).min(whole.len()))).collect()
 }
 
-impl<T: Clone + Codec> Log<'_, T> {
+impl<T: Element + Codec> Log<'_, T> {
     /// Which edits this log has, as a chunk: a replica that takes it in
     /// answers with what this one is missing. Bigger than `limit`, it comes
     /// in parts, end to end.
@@ -599,7 +600,7 @@ pub struct Inbox {
 const HALF_KNOWN: usize = 8;
 
 /// The first thing chunk `label` follows that `log` doesn't have.
-fn lacks<T>(log: Log<'_, T>, label: &Label) -> Option<(String, u64)> {
+fn lacks<T: Element>(log: Log<'_, T>, label: &Label) -> Option<(String, u64)> {
     let before = label.edits.iter().map(|e| (&e.writer, e.from));
     let follows = label.follows.iter().map(|f| (&f.writer, f.to));
     before.chain(follows).find(|&(w, n)| log.known(w) < n).map(|(w, n)| (w.clone(), n))
@@ -607,7 +608,7 @@ fn lacks<T>(log: Log<'_, T>, label: &Label) -> Option<(String, u64)> {
 
 /// Whether a chunk with `label` has an edit `log` doesn't, or the end of a
 /// step it doesn't know.
-fn has_new<T>(log: Log<'_, T>, label: &Label) -> bool {
+fn has_new<T: Element>(log: Log<'_, T>, label: &Label) -> bool {
     label.edits.iter().zip(&label.ended).any(|(e, &ended)| {
         let end = |agent| StepId { agent, end: e.to - 1 };
         log.known(&e.writer) < e.to || ended && !log.agent_by_name(&e.writer).is_some_and(|a| log.has_step(end(a)))
@@ -629,7 +630,7 @@ impl Inbox {
     /// Takes in `bytes`, any number of chunks placed end to end. If any is
     /// damaged, of another document, or of a version this can't read, none
     /// is taken in.
-    pub fn receive<T: Clone + Codec>(&mut self, log: &mut OpLog<T>, bytes: &[u8]) -> Result<Arrived, ChunkError> {
+    pub fn receive<T: Element + Codec>(&mut self, log: &mut OpLog<T>, bytes: &[u8]) -> Result<Arrived, ChunkError> {
         let mut raws = Vec::new();
         let mut rest = bytes;
         while !rest.is_empty() {
@@ -659,7 +660,7 @@ impl Inbox {
 
     /// Takes in one chunk of this document, `saved` if it's from the app's
     /// storage.
-    pub(crate) fn take<T: Clone + Codec>(&mut self, log: &mut OpLog<T>, raw: Raw<'_>, saved: bool, arrived: &mut Arrived) {
+    pub(crate) fn take<T: Element + Codec>(&mut self, log: &mut OpLog<T>, raw: Raw<'_>, saved: bool, arrived: &mut Arrived) {
         if raw.label.part.is_none() {
             return self.take_whole(log, &raw, saved, arrived);
         }
@@ -719,7 +720,7 @@ impl Inbox {
     }
 
     /// Forgets the pieces of chunks that have since come another way.
-    pub(crate) fn drop_old_pieces<T>(&mut self, log: Log<'_, T>) {
+    pub(crate) fn drop_old_pieces<T: Element>(&mut self, log: Log<'_, T>) {
         self.pieces.retain(|_, p| p.label.holds != Holds::Edits || has_new(log, &p.label));
         let mut known: Vec<u64> =
             self.pieces.values().filter(|p| p.label.holds == Holds::Known).map(|p| p.since).collect();
@@ -730,7 +731,7 @@ impl Inbox {
         }
     }
 
-    fn take_whole<T: Clone + Codec>(&mut self, log: &mut OpLog<T>, raw: &Raw<'_>, saved: bool, arrived: &mut Arrived) {
+    fn take_whole<T: Element + Codec>(&mut self, log: &mut OpLog<T>, raw: &Raw<'_>, saved: bool, arrived: &mut Arrived) {
         match raw.label.holds {
             Holds::Edits => {}
             Holds::Known => return arrived.known.push(raw.label.clone()),
@@ -793,7 +794,7 @@ impl Inbox {
     /// came is of, the rest of a chunk
     /// that's come in part, and the ends of steps that undo would come to,
     /// but for what the app [can't get](Self::cant_get).
-    pub fn needs<T>(&self, log: Log<'_, T>) -> Vec<Span> {
+    pub fn needs<T: Element>(&self, log: Log<'_, T>) -> Vec<Span> {
         // Of each writer, the most any follows; of a chunk in pieces, all.
         let mut most: BTreeMap<&str, u64> = self.stood.iter().map(|(w, &n)| (w.as_str(), n)).collect();
         let mut out: Vec<Span> = Vec::new();
@@ -829,7 +830,7 @@ impl Inbox {
     /// Notes that the app can't get `spans`: they're not asked for again.
     /// What waits for them stays held, and is still taken in if they come.
     /// Undo no longer waits for the steps they end: it stops there.
-    pub fn cant_get<T>(&mut self, log: &mut OpLog<T>, spans: &[Span]) {
+    pub fn cant_get<T: Element>(&mut self, log: &mut OpLog<T>, spans: &[Span]) {
         for s in spans {
             log.without_steps(s);
             self.unavailable.push(s.clone());

@@ -15,6 +15,9 @@
 
 use crate::codec::{Codec, DecodeError, get_str, get_varint, put_str, put_usize, put_varint};
 
+use std::ops::Range;
+
+use crate::items::{Element, Held, push};
 use crate::text::Direction;
 
 /// One item of the sequence.
@@ -25,6 +28,77 @@ pub(crate) enum Piece {
     Open(Direction, u64),
     /// Where isolate `id` ends.
     Close(u64),
+}
+
+impl Element for Piece {
+    type Held = Letters;
+}
+
+/// Many pieces: the characters as text, and the markers, which are few,
+/// beside it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Letters {
+    /// A character for every item: a marker's is a NUL.
+    text: String,
+    /// The markers, by item, in order.
+    markers: Vec<(usize, Piece)>,
+    /// Where in `text` every [`EVERY`]th item starts.
+    starts: Vec<usize>,
+    len: usize,
+}
+
+/// So many items are read past, at most, to find one.
+const EVERY: usize = 64;
+
+impl Letters {
+    /// Where item `k` starts in the text.
+    fn byte(&self, k: usize) -> usize {
+        // All of it ASCII: a byte each.
+        if self.text.len() == self.len {
+            return k;
+        }
+        let Some(&start) = self.starts.get(k / EVERY) else { return self.text.len() };
+        let mut rest = self.text[start..].char_indices();
+        rest.nth(k % EVERY).map_or(self.text.len(), |(i, _)| start + i)
+    }
+}
+
+impl Held<Piece> for Letters {
+    fn count(&self) -> usize {
+        self.len
+    }
+
+    fn put(&mut self, item: Piece) {
+        if self.len.is_multiple_of(EVERY) {
+            push(&mut self.starts, self.text.len());
+        }
+        let c = match item {
+            Piece::Char(c) => c,
+            marker => {
+                push(&mut self.markers, (self.len, marker));
+                '\0'
+            }
+        };
+        // As `push` does.
+        if self.text.capacity() - self.text.len() < c.len_utf8() {
+            self.text.reserve_exact((self.text.len() / 8).max(16));
+        }
+        self.text.push(c);
+        self.len += 1;
+    }
+
+    fn item(&self, k: usize) -> Piece {
+        self.items(k..k + 1).next().expect("an item that's held")
+    }
+
+    fn items(&self, range: Range<usize>) -> impl Iterator<Item = Piece> + '_ {
+        let from = self.markers.partition_point(|&(k, _)| k < range.start);
+        let mut markers = self.markers[from..].iter().peekable();
+        range.clone().zip(self.text[self.byte(range.start)..].chars()).map(move |(k, c)| match markers.next_if(|m| m.0 == k) {
+            Some(&(_, marker)) => marker,
+            None => Piece::Char(c),
+        })
+    }
 }
 
 /// Comes before a marker in a run's string. U+FDD0: a noncharacter.
@@ -153,6 +227,39 @@ mod tests {
         let mut out = Vec::new();
         Piece::encode_run(pieces, &mut out);
         out
+    }
+
+    /// Held as text, any stretch of any pieces is what a `Vec` of them
+    /// has: NULs and the escape itself, letters of every width, markers.
+    #[test]
+    fn letters_hold_what_a_vec_does() {
+        let of = |n: usize| match n * n % 23 {
+            0 => Piece::Open(Direction::RightToLeft, n as u64),
+            1 | 2 => Piece::Close(n as u64),
+            3 => Piece::Char('\0'),
+            4 => Piece::Char(ESCAPE),
+            6 => Piece::Char('é'),
+            8 => Piece::Char('—'),
+            9 => Piece::Char('😀'),
+            _ => Piece::Char('a'),
+        };
+        for plain in [0, 200] {
+            // All one byte wide to start with, or not.
+            let vec: Vec<Piece> = (0..300).map(|n| if n < plain { Piece::Char('x') } else { of(n) }).collect();
+            let mut held = Letters::default();
+            for (n, &p) in vec.iter().enumerate() {
+                assert_eq!(held.count(), n);
+                held.put(p);
+                assert_eq!(held.item(n), p);
+            }
+            for a in 0..=vec.len() {
+                for b in [a, a + 1, a + 63, a + 64, a + 65, vec.len()] {
+                    if a <= b && b <= vec.len() {
+                        assert!(held.items(a..b).eq(vec[a..b].iter().copied()), "{a}..{b}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

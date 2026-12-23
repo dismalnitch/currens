@@ -33,6 +33,7 @@ use std::fmt;
 use std::ops::Range;
 
 pub use crate::Doc;
+use crate::items::Items;
 use crate::{Accountant, Change, Copied, Follow, Lv, Sequence};
 use meitar::Measure;
 pub use meitar::{Plain, Rope, Unit, Units};
@@ -250,11 +251,11 @@ impl<M: Measure> Applying<'_, M> {
     }
 
     /// Puts `pieces` in at `pos`. Returns the text among them.
-    fn put(&mut self, pos: usize, pieces: &[Piece]) -> String {
+    fn put(&mut self, pos: usize, pieces: impl Iterator<Item = Piece>) -> String {
         let at = self.byte(pos);
         let mut text = String::new();
-        for (i, piece) in pieces.iter().enumerate() {
-            match *piece {
+        for (i, piece) in pieces.enumerate() {
+            match piece {
                 Piece::Char(c) => {
                     self.markers.inserted(pos + i, 1);
                     text.push(c);
@@ -291,9 +292,9 @@ impl<M: Measure> Applying<'_, M> {
 }
 
 impl<M: Measure> Sequence<Piece> for Applying<'_, M> {
-    fn insert(&mut self, pos: usize, items: &[Piece]) {
+    fn insert(&mut self, pos: usize, items: Items<'_, Piece>) {
         let at = self.byte(pos);
-        let text = self.put(pos, items);
+        let text = self.put(pos, items.iter());
         if !text.is_empty() {
             self.edits.push(Edit::Insert { at, text });
         }

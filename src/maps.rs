@@ -18,6 +18,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::items::Element;
 use crate::container::{Container, Reversal};
 use crate::lists::ListState;
 use crate::oplog::{AgentId, Log, Lv, OpLog};
@@ -66,9 +67,10 @@ impl MapState {
 
     /// Takes in the log's writes since last time: the keys they wrote, by
     /// map, in the order they landed.
-    pub fn catch_up<T: Clone>(&mut self, log: Log<'_, T>) -> Vec<(Option<Lv>, String)> {
+    pub fn catch_up<T: Element>(&mut self, log: Log<'_, T>) -> Vec<(Option<Lv>, String)> {
         let mut written = Vec::new();
-        for lv in self.seen..log.len() {
+        // A write is a run of its own.
+        for (lv, ..) in log.run_pieces(self.seen..log.len()) {
             if let Some((map, key, _)) = log.write(lv) {
                 self.take(log, map, key, lv);
                 written.push((map, key.to_string()));
@@ -80,7 +82,7 @@ impl MapState {
 
     /// Takes write `lv` to `key` of `map`: the key's winner if it beats the
     /// one there.
-    fn take<T: Clone>(&mut self, log: Log<'_, T>, map: Option<Lv>, key: &str, lv: Lv) {
+    fn take<T: Element>(&mut self, log: Log<'_, T>, map: Option<Lv>, key: &str, lv: Lv) {
         let keys = self.maps.entry(map).or_default();
         match keys.get_mut(key) {
             Some(e) => {
@@ -97,7 +99,7 @@ impl MapState {
 
     /// Sets `key` in `map` to `value`, at the log's version: as
     /// [`OpLog::add_set`].
-    pub fn set<T: Clone>(&mut self, log: &mut OpLog<T>, map: Option<Lv>, agent: AgentId, key: &str, value: Value) -> Vec<Lv> {
+    pub fn set<T: Element>(&mut self, log: &mut OpLog<T>, map: Option<Lv>, agent: AgentId, key: &str, value: Value) -> Vec<Lv> {
         self.note(log.view(), agent, map, key);
         let parents = log.version().to_vec();
         let v = log.add_set(map, agent, &parents, key, value);
@@ -107,7 +109,7 @@ impl MapState {
 
     /// Removes `key` from `map`, at the log's version: as
     /// [`OpLog::add_remove`].
-    pub fn remove<T: Clone>(&mut self, log: &mut OpLog<T>, map: Option<Lv>, agent: AgentId, key: &str) -> Vec<Lv> {
+    pub fn remove<T: Element>(&mut self, log: &mut OpLog<T>, map: Option<Lv>, agent: AgentId, key: &str) -> Vec<Lv> {
         self.note(log.view(), agent, map, key);
         let parents = log.version().to_vec();
         let v = log.add_remove(map, agent, &parents, key);
@@ -118,7 +120,7 @@ impl MapState {
     /// Notes what `key` of `map` held when the step `agent`'s next write
     /// belongs to began, if it can tell: everything since is the step's
     /// own, and the key's winner now isn't.
-    fn note<T: Clone>(&mut self, log: Log<'_, T>, agent: AgentId, map: Option<Lv>, key: &str) {
+    fn note<T: Element>(&mut self, log: Log<'_, T>, agent: AgentId, map: Option<Lv>, key: &str) {
         self.catch_up(log);
         let (step, _) = ListState::step_of(log, agent, false);
         let id = (step, map, key.to_string());
@@ -152,7 +154,7 @@ impl Container for MapState {
     type Id = Option<Lv>;
     type Changed = (Option<Lv>, String);
 
-    fn catch_up<T: Clone>(&mut self, log: Log<'_, T>) -> Vec<(Option<Lv>, String)> {
+    fn catch_up<T: Element>(&mut self, log: Log<'_, T>) -> Vec<(Option<Lv>, String)> {
         MapState::catch_up(self, log)
     }
 
@@ -160,7 +162,7 @@ impl Container for MapState {
         self.seen
     }
 
-    fn container_of<T: Clone>(log: Log<'_, T>, e: Lv) -> Option<Option<Lv>> {
+    fn container_of<T: Element>(log: Log<'_, T>, e: Lv) -> Option<Option<Lv>> {
         log.write(e).map(|(map, _, _)| map)
     }
 
@@ -173,7 +175,7 @@ impl Container for MapState {
     /// With `kept` (trusted), the winners now and the writes noted
     /// when the step began are read from it, not the history (#113), and the
     /// undo's own step notes what each key it writes held, for its redo.
-    fn reverse<T: Clone>(
+    fn reverse<T: Element>(
         kept: Option<&mut Self>,
         log: &mut OpLog<T>,
         agent: AgentId,
@@ -246,7 +248,7 @@ impl Container for MapState {
         v
     }
 
-    fn check<T: Clone>(&self, log: Log<'_, T>, id: Option<Lv>) {
+    fn check<T: Element>(&self, log: Log<'_, T>, id: Option<Lv>) {
         let kept: BTreeMap<String, Lv> = self.keys(id).map(|(k, w)| (k.to_string(), w.by)).collect();
         assert_eq!(kept, winners(log, id, log.version()), "a kept map differs from the history");
     }
@@ -260,7 +262,7 @@ impl Container for MapState {
 }
 
 /// Each key of `map` written by `version`, with its winning write.
-fn winners<T: Clone>(log: Log<'_, T>, map: Option<Lv>, version: &[Lv]) -> BTreeMap<String, Lv> {
+fn winners<T: Element>(log: Log<'_, T>, map: Option<Lv>, version: &[Lv]) -> BTreeMap<String, Lv> {
     log.map_writes(map, version).into_iter().map(|(k, w)| (k, w.by)).collect()
 }
 

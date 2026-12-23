@@ -12,6 +12,7 @@ use std::ops::Range;
 
 use crate::action::Action;
 use crate::steps::{StepId, Steps};
+use crate::items::push;
 use crate::oplog::{AgentId, Lv, normalize};
 
 /// One agent's consecutive events, each right after the last: the first
@@ -22,7 +23,7 @@ pub(crate) struct Entry {
     pub(crate) seq: u64,
     pub(crate) start: Lv,
     pub(crate) len: usize,
-    pub(crate) parents: Vec<Lv>,
+    pub(crate) parents: Parents,
     /// The first event's Lamport time; each after it is one more.
     pub(crate) lamport: u64,
     /// The container the run edits (#69): the event that made it. `None`
@@ -30,6 +31,32 @@ pub(crate) struct Entry {
     pub(crate) target: Option<Lv>,
     /// Where the run's op is kept (#115).
     pub(crate) slot: Slot,
+}
+
+/// A run's parents, sorted. Nearly every run has one, kept in place.
+#[derive(Clone, Debug)]
+pub(crate) enum Parents {
+    One(Lv),
+    Any(Box<[Lv]>),
+}
+
+impl From<Vec<Lv>> for Parents {
+    fn from(parents: Vec<Lv>) -> Self {
+        match parents[..] {
+            [p] => Parents::One(p),
+            _ => Parents::Any(parents.into()),
+        }
+    }
+}
+
+impl std::ops::Deref for Parents {
+    type Target = [Lv];
+    fn deref(&self) -> &[Lv] {
+        match self {
+            Parents::One(p) => std::slice::from_ref(p),
+            Parents::Any(ps) => ps,
+        }
+    }
 }
 
 /// Where a run's op is kept (#115): in the root's store, beside the root
@@ -65,7 +92,8 @@ pub struct Graph {
     /// In local-version order, covering every event.
     pub(crate) entries: Vec<Entry>,
     /// Per agent, by the seq each stretch starts at: where in this graph
-    /// the agent's events are, as `(first local version, how many)`.
+    /// the agent's events are, as `(first local version, how many)`. As
+    /// long as they can be: one can hold many entries.
     pub(crate) spans: Vec<BTreeMap<u64, (Lv, usize)>>,
     /// The events nothing else came after: the version of everything.
     pub(crate) frontier: Vec<Lv>,
@@ -124,19 +152,18 @@ impl Graph {
         self.frontier.retain(|f| !parents.contains(f));
         self.frontier.push(lv + len - 1);
         self.frontier.sort_unstable();
+        let spans = &mut self.spans[agent.index()];
+        match spans.range_mut(..seq).next_back() {
+            Some((&from, (first, n))) if from + *n as u64 == seq && *first + *n == lv => *n += len,
+            _ => drop(spans.insert(seq, (lv, len))),
+        }
         if extend {
             debug_assert!(self.continues(agent, seq, &parents));
-            let e = self.entries.last_mut().expect("checked by continues");
-            e.len += len;
-            let span = self.spans[agent.index()]
-                .get_mut(&e.seq)
-                .expect("an entry's agent has a span for it");
-            span.1 += len;
+            self.entries.last_mut().expect("checked by continues").len += len;
         } else {
             let lamport = self.lamport_after(&parents);
             // Its container and slot are its op's, which the log sets.
-            self.entries.push(Entry { agent, seq, start: lv, len, parents, lamport, target: None, slot: Slot::Root(0) });
-            self.spans[agent.index()].insert(seq, (lv, len));
+            push(&mut self.entries, Entry { agent, seq, start: lv, len, parents: parents.into(), lamport, target: None, slot: Slot::Root(0) });
         }
         lv
     }
@@ -401,7 +428,7 @@ impl Graph {
                 continue;
             }
             if upto[r] == 0 {
-                stack.extend(&run.parents);
+                stack.extend(run.parents.iter());
             }
             upto[r] = want;
         }
@@ -530,7 +557,7 @@ impl Graph {
             while !seen[x] {
                 seen[x] = true;
                 if x == run.start {
-                    stack.extend(&run.parents);
+                    stack.extend(run.parents.iter());
                     break;
                 }
                 x -= 1;
@@ -587,7 +614,7 @@ impl Graph {
                 all.partition_point(|&e| e <= x),
             );
             dropped[i..j].fill(true);
-            next.extend(&run.parents);
+            next.extend(run.parents.iter());
         }
         all.into_iter()
             .zip(dropped)

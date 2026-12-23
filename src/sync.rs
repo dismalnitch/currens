@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use crate::items::Element;
 use crate::oplog::Lv;
 use crate::oplog::Log;
 
@@ -46,7 +47,7 @@ impl Summary {
     }
 }
 
-impl<'a, T> Log<'a, T> {
+impl<'a, T: Element> Log<'a, T> {
     /// What this log has: how many events of each agent.
     pub(crate) fn summary(&self) -> Summary {
         Summary {

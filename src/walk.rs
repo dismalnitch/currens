@@ -48,6 +48,7 @@ use std::ops::Range;
 use meitar::sumtree::cursor::Bias;
 use meitar::sumtree::{Item, SeekTarget, SumTree, Summary};
 
+use crate::items::{Element, Items};
 use crate::oplog::Log;
 use crate::graves::{Graves, Unknown};
 use crate::ids::{Identities, Ids};
@@ -61,8 +62,8 @@ pub(crate) const UNDERWATER: usize = 1 << 61;
 
 /// A plain change to a document: what the walk produces, in the order to
 /// apply them. A run of typing, or of deleting, comes out as one change.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Change<'a, T> {
+#[derive(Debug, PartialEq)]
+pub enum Change<'a, T: Element> {
     /// `items` go in at `pos`. They're the items of events
     /// `first..first + items.len()`, borrowed from the log. An item always
     /// comes back as its own event, so anything keyed to it, an anchor, say,
@@ -70,7 +71,7 @@ pub enum Change<'a, T> {
     /// than make new ones.
     Insert {
         pos: usize,
-        items: &'a [T],
+        items: Items<'a, T>,
         first: Lv,
     },
     /// The items in `range` go.
@@ -93,12 +94,12 @@ pub enum Change<'a, T> {
     },
 }
 
-impl<T> Clone for Change<'_, T> {
+impl<T: Element> Clone for Change<'_, T> {
     fn clone(&self) -> Self {
         match self {
             Change::Insert { pos, items, first } => Change::Insert {
                 pos: *pos,
-                items,
+                items: *items,
                 first: *first,
             },
             Change::Delete { range } => Change::Delete {
@@ -128,9 +129,9 @@ impl<T> Clone for Change<'_, T> {
 /// [`Accountant`](crate::Accountant)).
 ///
 /// A text buffer counting bytes, say, maps positions to its own offsets.
-pub trait Sequence<T> {
+pub trait Sequence<T: Element> {
     /// `items` go in at `pos`.
-    fn insert(&mut self, pos: usize, items: &[T]);
+    fn insert(&mut self, pos: usize, items: Items<'_, T>);
     /// The items in `range` go.
     fn delete(&mut self, range: Range<usize>);
     /// Mark `op` was discarded, losing to `lost_to`, made at the same time;
@@ -141,9 +142,9 @@ pub trait Sequence<T> {
     }
 }
 
-impl<T: Clone> Sequence<T> for Vec<T> {
-    fn insert(&mut self, pos: usize, items: &[T]) {
-        self.splice(pos..pos, items.iter().cloned());
+impl<T: Element> Sequence<T> for Vec<T> {
+    fn insert(&mut self, pos: usize, items: Items<'_, T>) {
+        self.splice(pos..pos, items.iter());
     }
 
     fn delete(&mut self, range: Range<usize>) {
@@ -151,11 +152,11 @@ impl<T: Clone> Sequence<T> for Vec<T> {
     }
 }
 
-impl<T> Change<'_, T> {
+impl<T: Element> Change<'_, T> {
     /// Applies this change to `doc`.
     pub fn apply(&self, doc: &mut impl Sequence<T>) {
         match self {
-            Change::Insert { pos, items, .. } => doc.insert(*pos, items),
+            Change::Insert { pos, items, .. } => doc.insert(*pos, *items),
             Change::Delete { range } => doc.delete(range.clone()),
             // A mark changes no items.
             Change::Mark { .. } => {}
@@ -170,7 +171,7 @@ impl<T> Change<'_, T> {
 
 /// The walk's output as it's made: each change joins the one before it
 /// when it carries on its run.
-pub(crate) struct Changes<'a, T> {
+pub(crate) struct Changes<'a, T: Element> {
     log: Log<'a, T>,
     pub(crate) out: Vec<Change<'a, T>>,
     /// The identities of the document the changes make, if they're being
@@ -179,7 +180,7 @@ pub(crate) struct Changes<'a, T> {
     pub(crate) learned: Vec<(Lv, Lv)>,
 }
 
-impl<'a, T: Clone> Changes<'a, T> {
+impl<'a, T: Element> Changes<'a, T> {
     pub(crate) fn new(log: Log<'a, T>) -> Self {
         Changes {
             log,
@@ -416,7 +417,7 @@ pub(crate) struct Stats {
     pub checkouts: usize,
 }
 
-struct Walk<'a, T> {
+struct Walk<'a, T: Element> {
     log: Log<'a, T>,
     records: SumTree<Record>,
     /// The prepare version, as its latest events.
@@ -453,7 +454,7 @@ struct Walk<'a, T> {
     marks: HashMap<usize, ((u64, (&'a str, u64)), Lv)>,
 }
 
-impl<'a, T: Clone> Log<'a, T> {
+impl<'a, T: Element> Log<'a, T> {
     /// Lays a [`line`](Self::line)'s events onto `graves`, each as its
     /// author saw it, with the changes they make if `out`. [`Unknown`] if
     /// an undelete's item isn't one `graves` holds as removed by its delete
@@ -557,7 +558,7 @@ impl<'a, T: Clone> Log<'a, T> {
 
 }
 
-impl<'a, T: Clone> Log<'a, T> {
+impl<'a, T: Element> Log<'a, T> {
     /// The changes that bring a document holding version `from` up to
     /// everything in `from` and `to`, in the order to apply them.
     pub fn changes(&self, from: &[Lv], to: &[Lv]) -> Vec<Change<'a, T>> {
@@ -946,7 +947,7 @@ impl<'a, T: Clone> Log<'a, T> {
     }
 }
 
-impl<'a, T: Clone> Walk<'a, T> {
+impl<'a, T: Element> Walk<'a, T> {
     /// A walk whose prepare version is `base`, with the document there as
     /// the placeholder.
     fn new(log: Log<'a, T>, base: Vec<Lv>, base_ids: Option<Ids>) -> Self {
@@ -974,7 +975,7 @@ impl<'a, T: Clone> Walk<'a, T> {
     }
 }
 
-impl<'a, T: Clone> Walk<'a, T> {
+impl<'a, T: Element> Walk<'a, T> {
     fn step(&mut self, lv: Lv, out: Option<&mut Changes<'a, T>>) {
         self.replayed += 1;
         self.stepped += 1;
@@ -1771,7 +1772,7 @@ pub(crate) fn cmp_right(a: Option<&Key>, b: Option<&Key>) -> Ordering {
 }
 
 /// Orders two ids by the log's tie-break, for the reference to share.
-pub(crate) fn tie_break<T>(log: Log<'_, T>, a: Lv, b: Lv) -> Ordering {
+pub(crate) fn tie_break<T: Element>(log: Log<'_, T>, a: Lv, b: Lv) -> Ordering {
     log.order_key(a).cmp(&log.order_key(b))
 }
 

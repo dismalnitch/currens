@@ -18,13 +18,14 @@
 
 use std::collections::HashMap;
 
+use crate::items::Element;
 use crate::oplog::Log;
 use crate::oplog::{Lv, Op};
 use crate::order::{Placed, place};
 use crate::walk::tie_break;
 
 /// One inserted item, for good: deletes only mark it.
-struct Rec<T> {
+struct Rec<T: Element> {
     id: Lv,
     left: Option<Lv>,
     right: Option<Lv>,
@@ -34,7 +35,7 @@ struct Rec<T> {
     value: T,
 }
 
-impl<T> Placed for Rec<T> {
+impl<T: Element> Placed for Rec<T> {
     fn id(&self) -> Lv {
         self.id
     }
@@ -47,7 +48,7 @@ impl<T> Placed for Rec<T> {
 }
 
 /// The document at `version`, the slow way.
-pub fn checkout<T: Clone>(log: Log<'_, T>, version: &[Lv]) -> Vec<T> {
+pub fn checkout<T: Element>(log: Log<'_, T>, version: &[Lv]) -> Vec<T> {
     let state = replay(log);
     let visible = state.visible(&log.closure(version));
     visible.into_iter().map(|i| state.list[i].value.clone()).collect()
@@ -56,13 +57,13 @@ pub fn checkout<T: Clone>(log: Log<'_, T>, version: &[Lv]) -> Vec<T> {
 /// Which insert each item visible at `version` came from, in order: the
 /// identities a replica's [`Identities`](crate::Identities) must hold.
 #[doc(hidden)]
-pub fn identities<T: Clone>(log: Log<'_, T>, version: &[Lv]) -> Vec<Lv> {
+pub fn identities<T: Element>(log: Log<'_, T>, version: &[Lv]) -> Vec<Lv> {
     visible_ids(log, &log.closure(version))
 }
 
 /// Which insert each item visible at `at` (a version, as a set) came
 /// from, in order: their identities.
-pub(crate) fn visible_ids<T: Clone>(log: Log<'_, T>, at: &[bool]) -> Vec<Lv> {
+pub(crate) fn visible_ids<T: Element>(log: Log<'_, T>, at: &[bool]) -> Vec<Lv> {
     let state = replay(log);
     state.visible(at).into_iter().map(|i| state.list[i].id).collect()
 }
@@ -70,7 +71,7 @@ pub(crate) fn visible_ids<T: Clone>(log: Log<'_, T>, at: &[bool]) -> Vec<Lv> {
 /// Each item in `version` whose level isn't 0 there, deleted or not, and
 /// its level: what an outline must hold.
 #[doc(hidden)]
-pub fn levels<T: Clone>(log: Log<'_, T>, version: &[Lv]) -> std::collections::BTreeMap<Lv, u8> {
+pub fn levels<T: Element>(log: Log<'_, T>, version: &[Lv]) -> std::collections::BTreeMap<Lv, u8> {
     let at = log.closure(version);
     let state = replay(log);
     let key = |lv: Lv| (state.lamport[lv], log.order_key(lv));
@@ -89,14 +90,14 @@ pub fn levels<T: Clone>(log: Log<'_, T>, version: &[Lv]) -> std::collections::BT
 }
 
 /// Every item ever inserted, in order.
-struct State<T> {
+struct State<T: Element> {
     list: Vec<Rec<T>>,
     /// Each delete's undeletes.
     undone_by: HashMap<Lv, Vec<Lv>>,
     lamport: Vec<u64>,
 }
 
-impl<T> State<T> {
+impl<T: Element> State<T> {
     fn index_of(&self, id: Lv) -> usize {
         self.list.iter().position(|r| r.id == id).unwrap()
     }
@@ -125,7 +126,7 @@ impl<T> State<T> {
     }
 }
 
-fn replay<T: Clone>(log: Log<'_, T>) -> State<T> {
+fn replay<T: Element>(log: Log<'_, T>) -> State<T> {
     let mut state = State {
         list: Vec::new(),
         undone_by: HashMap::new(),

@@ -2,6 +2,7 @@
 
 use serde_json::{Value, json};
 
+use crate::items::Element;
 use crate::chunk::{ChunkError, Holds};
 use crate::codec::Codec;
 use crate::encode::dump_chunk;
@@ -9,7 +10,7 @@ use crate::state::stored;
 
 /// Every whole chunk in `bytes`, in order, as JSON: what its label says,
 /// and of one of edits, each run spelled out, its items read as `T`.
-pub fn dump<T: Clone + Codec + serde::Serialize>(bytes: &[u8]) -> Result<Value, ChunkError> {
+pub fn dump<T: Element + Codec + serde::Serialize>(bytes: &[u8]) -> Result<Value, ChunkError> {
     let stored = stored(bytes)?;
     let chunks = stored.chunks.iter().map(|raw| {
         let l = &raw.label;

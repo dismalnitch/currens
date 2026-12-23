@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use diamond_types::list::OpLog as Diamond;
 use diamond_types::list::operation::OpKind;
-use currens::{Lv, Op, OpLog, Sequence};
+use currens::{Items, Lv, Op, OpLog, Sequence};
 use meitar::Rope;
 
 const TRACES: [(&str, &str); 7] = [
@@ -92,7 +92,7 @@ fn convert(dt: &Diamond) -> OpLog<char> {
 struct Text(Rope);
 
 impl Sequence<char> for Text {
-    fn insert(&mut self, pos: usize, items: &[char]) {
+    fn insert(&mut self, pos: usize, items: Items<'_, char>) {
         let text: String = items.iter().collect();
         let at = self.0.char_to_offset(pos);
         self.0.insert(at, &text);

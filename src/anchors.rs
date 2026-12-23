@@ -26,6 +26,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
+use crate::items::Element;
 use crate::codec::DecodeError;
 use meitar::sumtree::cursor::Bias;
 use meitar::sumtree::{Item, SeekTarget, SumTree, Summary};
@@ -285,7 +286,7 @@ impl Anchors {
     }
 
     /// A change from a merge or an undo.
-    pub fn apply<T>(&mut self, change: &Change<'_, T>) {
+    pub fn apply<T: Element>(&mut self, change: &Change<'_, T>) {
         match change {
             Change::Insert { pos, items, first } => {
                 self.insert(*pos, items.len());
@@ -308,7 +309,7 @@ impl Anchors {
 
     /// A change from a merge or an undo, as [`apply`](Self::apply), saying
     /// which watched items it deleted, and which ghosts it brought back.
-    pub(crate) fn apply_noting<T>(&mut self, change: &Change<'_, T>) -> (Vec<Lv>, Vec<Lv>) {
+    pub(crate) fn apply_noting<T: Element>(&mut self, change: &Change<'_, T>) -> (Vec<Lv>, Vec<Lv>) {
         match change {
             Change::Insert { pos, items, first } => {
                 self.insert(*pos, items.len());
@@ -608,8 +609,8 @@ mod fallback_tests {
                         let item = ghosts[g.index(ghosts.len())];
                         let pos = p.index(len + 1);
                         // As an undo's insert brings it back: one item, itself.
-                        let items = ['x'];
-                        a.apply(&Change::Insert { pos, items: &items, first: item });
+                        let held = vec!['x'];
+                        a.apply(&Change::Insert { pos, items: crate::items::Items::<char>::new(&held, 0..1), first: item });
                         model.retain(|s| *s != Slot::Ghost(item));
                         let at = slot_of(&model, pos);
                         model.insert(at, Slot::Item(Some(item)));

@@ -23,6 +23,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
+use crate::items::Element;
 use crate::accountant::Accountant;
 use crate::container::{Container, Reversal};
 use crate::{ListState, MapState, TreeState};
@@ -52,7 +53,7 @@ impl Accountant {
     /// [`version`](Self::version) and merged: returns the changes that
     /// bring the document there. `None` if there's nothing to undo.
     /// `agent`'s open step, if any, is ended first.
-    pub fn undo_group<'a, T: Clone>(
+    pub fn undo_group<'a, T: Element>(
         &mut self,
         log: &'a mut OpLog<T>,
         agent: AgentId,
@@ -65,7 +66,7 @@ impl Accountant {
     /// Makes the step [`undo_group`](Self::undo_group) makes, in the log,
     /// without merging it: the version to [`merge`](Self::merge) to next,
     /// before anything else. For looking at its events first.
-    pub fn make_undo<T: Clone>(&mut self, log: &mut OpLog<T>, agent: AgentId) -> Option<Vec<Lv>> {
+    pub fn make_undo<T: Element>(&mut self, log: &mut OpLog<T>, agent: AgentId) -> Option<Vec<Lv>> {
         self.make_undo_in(log, agent, None)
     }
 
@@ -74,7 +75,7 @@ impl Accountant {
     /// whatever was done since under others: that stays, as another
     /// person's would. The undo's own step takes the label of the step it
     /// undoes, so undoing with a label and without can be mixed.
-    pub fn make_undo_in<T: Clone>(
+    pub fn make_undo_in<T: Element>(
         &mut self,
         log: &mut OpLog<T>,
         agent: AgentId,
@@ -88,7 +89,7 @@ impl Accountant {
     /// working them out from the history (currens#113). They take in the
     /// undo's events; the next [`catch_up`](crate::ListState::catch_up)
     /// reports what those changed.
-    pub fn make_undo_kept<T: Clone>(
+    pub fn make_undo_kept<T: Element>(
         &mut self,
         log: &mut OpLog<T>,
         agent: AgentId,
@@ -104,7 +105,7 @@ impl Accountant {
     /// Redoes the step last undone for the person `agent` writes for, if
     /// they did nothing new since: the undo's step reversed, as a step of
     /// its own. `None` if there's nothing to redo.
-    pub fn redo_group<'a, T: Clone>(
+    pub fn redo_group<'a, T: Element>(
         &mut self,
         log: &'a mut OpLog<T>,
         agent: AgentId,
@@ -116,14 +117,14 @@ impl Accountant {
 
     /// Makes the step [`redo_group`](Self::redo_group) makes, without
     /// merging it, as [`make_undo`](Self::make_undo).
-    pub fn make_redo<T: Clone>(&mut self, log: &mut OpLog<T>, agent: AgentId) -> Option<Vec<Lv>> {
+    pub fn make_redo<T: Element>(&mut self, log: &mut OpLog<T>, agent: AgentId) -> Option<Vec<Lv>> {
         self.make_redo_in(log, agent, None)
     }
 
     /// As [`make_redo`](Self::make_redo), among the steps with `label`:
     /// nothing to redo once there's a new step with it, whatever was done
     /// under others.
-    pub fn make_redo_in<T: Clone>(
+    pub fn make_redo_in<T: Element>(
         &mut self,
         log: &mut OpLog<T>,
         agent: AgentId,
@@ -134,7 +135,7 @@ impl Accountant {
 
     /// As [`make_redo_in`](Self::make_redo_in), with `kept` as
     /// [`make_undo_kept`](Self::make_undo_kept) takes it.
-    pub fn make_redo_kept<T: Clone>(
+    pub fn make_redo_kept<T: Element>(
         &mut self,
         log: &mut OpLog<T>,
         agent: AgentId,
@@ -150,7 +151,7 @@ impl Accountant {
     /// Reverses `steps`, the latest first, as one step by `agent`, which is
     /// `kind`: the version after. With nothing to change, the step is an
     /// event that changes nothing, so the history still says it was made.
-    fn reverse_steps<T: Clone>(
+    fn reverse_steps<T: Element>(
         &mut self,
         log: &mut OpLog<T>,
         agent: AgentId,
@@ -189,43 +190,43 @@ impl Accountant {
     /// The step [`make_undo`](Self::make_undo) would undo next for
     /// `agent`'s person, without undoing it: for an undo menu's "Undo Add
     /// highlight" (#84). `agent`'s open step, if any, isn't one yet.
-    pub fn next_undo<T: Clone>(&self, log: Log<'_, T>, agent: AgentId) -> Option<StepId> {
+    pub fn next_undo<T: Element>(&self, log: Log<'_, T>, agent: AgentId) -> Option<StepId> {
         self.next_undo_in(log, agent, None)
     }
 
     /// As [`next_undo`](Self::next_undo), among the steps with `label`.
-    pub fn next_undo_in<T: Clone>(&self, log: Log<'_, T>, agent: AgentId, label: Option<&str>) -> Option<StepId> {
+    pub fn next_undo_in<T: Element>(&self, log: Log<'_, T>, agent: AgentId, label: Option<&str>) -> Option<StepId> {
         log.step_to_undo(agent, label, self.floors.get(agent, label))
     }
 
     /// The step [`make_redo`](Self::make_redo) would redo next for
     /// `agent`'s person: the step an undo undid, not the undo. `None` if
     /// there's nothing to redo, as after a new edit.
-    pub fn next_redo<T: Clone>(&self, log: Log<'_, T>, agent: AgentId) -> Option<StepId> {
+    pub fn next_redo<T: Element>(&self, log: Log<'_, T>, agent: AgentId) -> Option<StepId> {
         self.next_redo_in(log, agent, None)
     }
 
     /// As [`next_redo`](Self::next_redo), among the steps with `label`.
-    pub fn next_redo_in<T: Clone>(&self, log: Log<'_, T>, agent: AgentId, label: Option<&str>) -> Option<StepId> {
+    pub fn next_redo_in<T: Element>(&self, log: Log<'_, T>, agent: AgentId, label: Option<&str>) -> Option<StepId> {
         log.step_to_redo(agent, label, self.floors.get(agent, label)).map(|(step, _)| step)
     }
 
     /// Starts undo by `agent` here: no step so far is undone by it, under
     /// any label. For an app that wants undo to reach back only so far.
-    pub fn start_undo<T: Clone>(&mut self, log: Log<'_, T>, agent: AgentId) {
+    pub fn start_undo<T: Element>(&mut self, log: Log<'_, T>, agent: AgentId) {
         self.start_undo_in(log, agent, None);
     }
 
     /// Starts undo by `agent` in `label` here: none of the steps so far
     /// is undone in it. For a history that holds only what's done after it
     /// starts (an app's page, from when it's shown).
-    pub fn start_undo_in<T: Clone>(&mut self, log: Log<'_, T>, agent: AgentId, label: Option<&str>) {
+    pub fn start_undo_in<T: Element>(&mut self, log: Log<'_, T>, agent: AgentId, label: Option<&str>) {
         self.floors.by.insert((agent, label.map(str::to_string)), log.len());
     }
 
     /// Makes the events that reverse step `seqs` of `of`'s, as `agent`, at
     /// this version, in the step that's open: the version after.
-    fn reverse<T: Clone>(
+    fn reverse<T: Element>(
         &mut self,
         log: &mut OpLog<T>,
         agent: AgentId,
@@ -365,7 +366,7 @@ impl Accountant {
     /// marks put back, its inserts deleted where they show, its deletes
     /// undone. Returns the version after, from `v`.
     #[allow(clippy::too_many_arguments)]
-    fn reverse_in_text<T: Clone>(
+    fn reverse_in_text<T: Element>(
         &self,
         log: &mut OpLog<T>,
         agent: AgentId,
@@ -456,7 +457,7 @@ impl Accountant {
     /// What undoing `evs`, one container's events of a step, takes there:
     /// the positions (as of `now`) to delete again, and the deletes to
     /// undo. Read from `own`, the container's own view.
-    pub(crate) fn list_reversal<U: Clone>(&self, own: Log<'_, U>, now: &[Lv], evs: &[Lv]) -> (Vec<usize>, Vec<Lv>) {
+    pub(crate) fn list_reversal<U: Element>(&self, own: Log<'_, U>, now: &[Lv], evs: &[Lv]) -> (Vec<usize>, Vec<Lv>) {
         let mut books = Accountant::new();
         books.merge(own, now);
         let mut to_delete: BTreeSet<Lv> = BTreeSet::new();
@@ -496,7 +497,7 @@ impl Accountant {
     /// replica's own from the books' version: laid onto the graves, if
     /// they're kept and hold what it brings back (see `graves.rs`), or else
     /// a merge on a copy of the books.
-    fn shown_after<T: Clone>(&self, log: Log<'_, T>, v: &[Lv], items: &BTreeSet<Lv>) -> Vec<(Lv, usize)> {
+    fn shown_after<T: Element>(&self, log: Log<'_, T>, v: &[Lv], items: &BTreeSet<Lv>) -> Vec<(Lv, usize)> {
         if let Some(graves) = &self.identities().graves {
             let (_, mut new) = log.diff(self.version(), v);
             new.sort_unstable();
@@ -515,7 +516,7 @@ impl Accountant {
     /// Of a step's `deletes`, those of items that were there before it:
     /// one the step put in and took out again (`put_in`: a letter typed and
     /// backspaced) stays out when the step is undone.
-    fn not_the_steps_own<T: Clone>(
+    fn not_the_steps_own<T: Element>(
         &self,
         log: Log<'_, T>,
         evs: &[Lv],
@@ -539,7 +540,7 @@ impl Accountant {
     /// chapter makes), are read from one copy of the books, not one each:
     /// the books kept at a recent version if the run's start is one, or
     /// else rebuilt.
-    pub(crate) fn deleted_by_each<T: Clone>(&self, log: Log<'_, T>, ds: &[Lv]) -> Vec<Lv> {
+    pub(crate) fn deleted_by_each<T: Element>(&self, log: Log<'_, T>, ds: &[Lv]) -> Vec<Lv> {
         let mut sorted = ds.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
@@ -575,7 +576,7 @@ impl Accountant {
     }
 
     /// The item delete `d` removed.
-    pub(crate) fn deleted_by<T: Clone>(&self, log: Log<'_, T>, d: Lv) -> Lv {
+    pub(crate) fn deleted_by<T: Element>(&self, log: Log<'_, T>, d: Lv) -> Lv {
         if let Some(item) = self.identities().removed(d) {
             return item;
         }
@@ -591,7 +592,7 @@ impl Accountant {
     /// For the step's marks (each with its parents): each item they marked
     /// whose level is still the step's last for it, and the level it had
     /// before the step.
-    fn old_levels<T: Clone>(
+    fn old_levels<T: Element>(
         &self,
         log: Log<'_, T>,
         events: &[Lv],
@@ -639,7 +640,7 @@ impl Accountant {
 
     /// [`old_levels`](Self::old_levels), by a replay of the step from
     /// books rebuilt at its start.
-    fn old_levels_replayed<T: Clone>(
+    fn old_levels_replayed<T: Element>(
         &self,
         log: Log<'_, T>,
         events: &[Lv],
@@ -689,7 +690,7 @@ enum Unit {
 /// `kept`, if it's trusted for container `id` now: caught up when the undo
 /// began, and nothing of its own landed since. Debug builds check it
 /// against the history.
-fn trusted<'k, C: Container, T: Clone>(kept: Option<&'k mut C>, log: Log<'_, T>, r: &Reversal<'_>, id: C::Id) -> Option<&'k mut C> {
+fn trusted<'k, C: Container, T: Element>(kept: Option<&'k mut C>, log: Log<'_, T>, r: &Reversal<'_>, id: C::Id) -> Option<&'k mut C> {
     let kept = kept.filter(|k| k.seen() >= r.undo && k.trusted(log, id))?;
     if cfg!(debug_assertions) {
         kept.check(log, id);
@@ -713,7 +714,7 @@ pub struct Kept<'a> {
 /// Undoes one container's part of a step, as [`Accountant::list_reversal`]
 /// read it: deletes `at` again, in runs from the end, and undoes
 /// `to_undo`.
-pub(crate) fn reverse_text<T: Clone>(
+pub(crate) fn reverse_text<T: Element>(
     log: &mut OpLog<T>,
     agent: AgentId,
     mut v: Vec<Lv>,

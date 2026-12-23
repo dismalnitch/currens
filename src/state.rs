@@ -38,6 +38,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use crate::items::{Element, Held};
 use crate::accountant::Accountant;
 use crate::chunk::{ChunkError, Holds, Inbox, Label, Span};
 use crate::codec::{Codec, DecodeError, get_bytes, get_str, get_usize, get_varint, put_str, put_usize, put_varint};
@@ -53,7 +54,7 @@ const TREE: u8 = 5;
 
 /// Writes a state's sections, each at most `room` bytes unless one thing in
 /// it is more by itself.
-pub(crate) struct StateWriter<'a, T> {
+pub(crate) struct StateWriter<'a, T: Element> {
     log: Log<'a, T>,
     /// Where each agent is in the label's.
     index: Vec<usize>,
@@ -61,7 +62,7 @@ pub(crate) struct StateWriter<'a, T> {
     pub(crate) sections: Vec<Vec<u8>>,
 }
 
-impl<'a, T> StateWriter<'a, T> {
+impl<'a, T: Element> StateWriter<'a, T> {
     pub(crate) fn new(log: Log<'a, T>, room: usize) -> Self {
         let mut index = vec![usize::MAX; log.agents.len()];
         for (i, a) in log.agents_with_events().enumerate() {
@@ -374,8 +375,8 @@ pub(crate) fn states<'a>(chunks: &[crate::chunk::Raw<'a>]) -> Vec<Stands<'a>> {
 }
 
 /// A text as a state has it, its items and marks by this log's numbers.
-struct Read<T> {
-    items: Vec<T>,
+struct Read<T: Element> {
+    items: T::Held,
     of: usize,
     runs: Vec<Range<Lv>>,
     levels: Vec<(usize, u8)>,
@@ -408,7 +409,7 @@ impl Stands<'_> {
     /// Its texts, each with its books at `version`, the latest of its edits
     /// in `log`, which has all of them.
     #[allow(clippy::type_complexity)]
-    pub(crate) fn texts<T: Clone + Codec>(&self, log: &OpLog<T>) -> Result<Vec<(Option<Lv>, Vec<T>, Accountant)>, DecodeError> {
+    pub(crate) fn texts<T: Element + Codec>(&self, log: &OpLog<T>) -> Result<Vec<(Option<Lv>, T::Held, Accountant)>, DecodeError> {
         let gone = || DecodeError::Invalid("an event this log doesn't have");
         let lasts = self
             .edits()
@@ -455,17 +456,17 @@ impl Stands<'_> {
             }
             let (at, of, n) = (get_usize(input)?, get_usize(input)?, get_usize(input)?);
             let text = texts.entry(c).or_insert_with(|| Read {
-                items: Vec::new(),
+                items: T::Held::default(),
                 of,
                 runs: Vec::new(),
                 levels: Vec::new(),
                 hidden: Vec::new(),
                 removed: Vec::new(),
             });
-            if at != text.items.len() || of != text.of {
+            if at != text.items.count() || of != text.of {
                 return Err(DecodeError::Invalid("a stretch out of its place"));
             }
-            text.items.extend(T::decode_run(n, input)?);
+            T::decode_run(n, input)?.into_iter().for_each(|i| text.items.put(i));
             let mut ends = vec![0u64; agents.len()];
             let mut named = 0;
             for _ in 0..get_usize(input)? {
@@ -503,7 +504,7 @@ impl Stands<'_> {
         texts
             .into_iter()
             .map(|(c, t)| {
-                if t.items.len() != t.of {
+                if t.items.count() != t.of {
                     return Err(DecodeError::Invalid("a text with a stretch missing"));
                 }
                 Ok((c, t.items, Accountant::standing(&version, &t.runs, &t.levels, &t.hidden, t.removed)?))
@@ -747,7 +748,7 @@ pub(crate) fn content(chunks: &[u8]) -> Result<Option<String>, ChunkError> {
 }
 
 /// A log and what else is in an app's stored chunks.
-pub struct Opened<T> {
+pub struct Opened<T: Element> {
     pub log: OpLog<T>,
     /// Holds the chunks that follow what isn't there.
     pub inbox: Inbox,
@@ -767,24 +768,25 @@ pub struct Opened<T> {
 
 /// Opens stored chunks, as a log and its main sequence. No bytes at all are
 /// an empty log.
-pub fn open<T: Clone + Codec>(bytes: &[u8]) -> Result<Opened<T>, ChunkError> {
+pub fn open<T: Element + Codec>(bytes: &[u8]) -> Result<Opened<T>, ChunkError> {
     let loaded = load(bytes)?;
-    let (_, items, books) = loaded.texts.into_iter().find(|t| t.0.is_none()).unwrap_or_default();
+    let (_, items, books): (_, T::Held, _) = loaded.texts.into_iter().find(|t| t.0.is_none()).unwrap_or_default();
+    let items = items.items(0..items.count()).collect();
     let Loaded { log, inbox, good, damaged, refused, .. } = loaded;
     Ok(Opened { log, inbox, items, books, good, damaged, refused })
 }
 
 /// [`Opened`], with every text.
-pub(crate) struct Loaded<T> {
+pub(crate) struct Loaded<T: Element> {
     pub(crate) log: OpLog<T>,
     pub(crate) inbox: Inbox,
-    pub(crate) texts: Vec<(Option<Lv>, Vec<T>, Accountant)>,
+    pub(crate) texts: Vec<(Option<Lv>, T::Held, Accountant)>,
     pub(crate) good: usize,
     pub(crate) damaged: bool,
     pub(crate) refused: usize,
 }
 
-pub(crate) fn load<T: Clone + Codec>(bytes: &[u8]) -> Result<Loaded<T>, ChunkError> {
+pub(crate) fn load<T: Element + Codec>(bytes: &[u8]) -> Result<Loaded<T>, ChunkError> {
     let stored = stored(bytes)?;
     let mut inbox = Inbox::default();
     inbox.check(&stored.chunks)?;

@@ -16,6 +16,7 @@
 //! handing the edit back. Everything from elsewhere is
 //! [`merge`](Accountant::merge)d, and its changes applied.
 
+use crate::items::Element;
 use crate::codec::DecodeError;
 
 use crate::anchors::Anchors;
@@ -139,7 +140,7 @@ impl Accountant {
     /// from their pastes' lineage, and from the deletes they undo. For
     /// saying a move happened (`currens::text`'s `Edit::Moved`): the merge
     /// never needs it.
-    pub fn moves_among<T: Clone>(&self, log: Log<'_, T>, events: std::ops::Range<Lv>) -> Vec<Copied> {
+    pub fn moves_among<T: Element>(&self, log: Log<'_, T>, events: std::ops::Range<Lv>) -> Vec<Copied> {
         let mut runs = log.copied(events.clone());
         let mut undone = Vec::new();
         for (first, len, run) in log.run_pieces(events) {
@@ -218,13 +219,14 @@ impl Accountant {
 
     /// Brings the books up to everything in the current version and `to`,
     /// and returns the changes that bring the document there.
-    pub fn merge<'a, T: Clone>(&mut self, log: Log<'a, T>, to: &[Lv]) -> Vec<Change<'a, T>> {
+    pub fn merge<'a, T: Element>(&mut self, log: Log<'a, T>, to: &[Lv]) -> Vec<Change<'a, T>> {
         let to = log.union(&self.version, to);
         // Moves' copies aren't in a file: rebuilt from the log first.
         if self.moves.stale {
             self.moves.rebuild(log, &self.version);
-            let held = log.closure(&self.version);
-            let refs = text_refs(log, &(0..log.len()).filter(|&lv| held[lv]).collect::<Vec<_>>());
+            // Each span is in one run, and a write is a run of its own.
+            let firsts: Vec<Lv> = log.closure_spans(&self.version).into_iter().map(|s| s.start).collect();
+            let refs = text_refs(log, &firsts);
             self.pin_items(&refs);
         }
         let (_, mut new) = log.diff(&self.version, &to);
@@ -288,7 +290,7 @@ impl Accountant {
     /// books.record(log.view(), &v);
     /// assert_eq!(books.len(), doc.chars().count());
     /// ```
-    pub fn record<T: Clone>(&mut self, log: Log<'_, T>, to: &[Lv]) {
+    pub fn record<T: Element>(&mut self, log: Log<'_, T>, to: &[Lv]) {
         self.merge(log, to);
     }
 
@@ -326,7 +328,7 @@ impl Accountant {
 
 /// The characters that map writes among `events` refer to (#6): what
 /// [`Value::Ref`](crate::Value::Ref) names that the text inserted.
-fn text_refs<T: Clone>(log: Log<'_, T>, events: &[Lv]) -> Vec<Lv> {
+fn text_refs<T: Element>(log: Log<'_, T>, events: &[Lv]) -> Vec<Lv> {
     events
         .iter()
         .filter_map(|&lv| match log.write(lv) {
@@ -339,7 +341,7 @@ fn text_refs<T: Clone>(log: Log<'_, T>, events: &[Lv]) -> Vec<Lv> {
 }
 
 /// The copies pastes and moves made among `events` (sorted), in runs.
-fn copied_among<T: Clone>(log: Log<'_, T>, events: &[Lv]) -> Vec<Copied> {
+fn copied_among<T: Element>(log: Log<'_, T>, events: &[Lv]) -> Vec<Copied> {
     ranges_of(events).into_iter().flat_map(|r| log.copied(r)).collect()
 }
 

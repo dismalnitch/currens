@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 
+use crate::items::Element;
 use crate::oplog::Log;
 use crate::oplog::{Kind, Lv, Op};
 use crate::order::{Placed, place};
@@ -80,7 +81,7 @@ impl Placed for Record {
     }
 }
 
-struct Walk<'a, T> {
+struct Walk<'a, T: Element> {
     log: Log<'a, T>,
     records: Vec<Record>,
     /// The prepare version beyond the base, as a set.
@@ -105,7 +106,7 @@ struct Walk<'a, T> {
     index: RefCell<Option<Rc<Map<usize, usize>>>>,
 }
 
-impl<'a, T: Clone> Log<'a, T> {
+impl<'a, T: Element> Log<'a, T> {
     /// `changes`, by the simple walk: for testing the fast one against.
     #[doc(hidden)]
     pub fn changes_simple(&self, from: &[Lv], to: &[Lv]) -> Vec<Change<'a, T>> {
@@ -171,7 +172,7 @@ impl<'a, T: Clone> Log<'a, T> {
     }
 }
 
-impl<'a, T: Clone> Walk<'a, T> {
+impl<'a, T: Element> Walk<'a, T> {
     /// A walk from `base`, with the document there as the placeholder.
     fn new(log: Log<'a, T>, base: Vec<bool>) -> Self {
         Walk {

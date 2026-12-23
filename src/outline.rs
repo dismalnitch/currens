@@ -30,6 +30,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use crate::items::Element;
 use crate::codec::DecodeError;
 
 use crate::anchors::Anchors;
@@ -172,7 +173,7 @@ impl Default for Outline {
 }
 
 impl Outline {
-    pub(crate) fn apply<T>(&mut self, change: &Change<'_, T>) {
+    pub(crate) fn apply<T: Element>(&mut self, change: &Change<'_, T>) {
         match *change {
             Change::Mark { item, pos, level } => {
                 let was = self.levels.get(&item).copied();

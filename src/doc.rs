@@ -26,6 +26,7 @@ use std::ops::Range;
 
 use meitar::{Measure, Plain};
 
+use crate::items::Held;
 use crate::chunk::{self, ChunkError, Inbox, Span};
 use crate::text::{
     Action, Changes, ContainerKind, Edit, ListId, MapId, Piece, Received, Step, TextError,
@@ -720,7 +721,7 @@ impl<M: Measure> Doc<M> {
         for (c, items, books) in texts {
             let mut text = String::new();
             let mut st = TextState::new();
-            for (pos, piece) in items.into_iter().enumerate() {
+            for (pos, piece) in items.items(0..items.count()).enumerate() {
                 match piece {
                     Piece::Char(c) => text.push(c),
                     marker => st.markers.insert(pos, marker),
@@ -741,7 +742,8 @@ impl<M: Measure> Doc<M> {
     /// state they were opened with, the others from the start.
     fn stand(&mut self) {
         let log = self.log.view();
-        for lv in 0..log.len() {
+        for (lv, ..) in log.run_pieces(0..log.len()) {
+            // A write is a run of its own.
             if let Some((_, _, value)) = log.write(lv) {
                 if let Some(Value::New(ContainerKind::Text)) = value {
                     self.texts.entry(lv).or_insert_with(TextState::new);
