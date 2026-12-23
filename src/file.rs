@@ -3,11 +3,8 @@
 //!
 //! ```text
 //! file     = header, records
-//! header   = "CURRENS" 0x00, format version (byte, 3), CRC-32C of the
-//!            magic and version (4 bytes, LE). A mamre file reads too:
-//!            "MAMRE" 0x00, version 1, no checksum, the same records, its
-//!            texts taking only some of the ops a currens file's do
-//!            (currens#115). (Version 2 was never written.)
+//! header   = "CURRENS" 0x00, format version (byte, 1), CRC-32C of the
+//!            magic and version (4 bytes, LE)
 //! record   = kind (byte), body length, body, CRC-32C of all before it (4 bytes, LE)
 //! kind     = 1 chunk:    events since the last save (see `encode.rs`)
 //!            2 snapshot: the state at a version, to open without replaying
@@ -40,11 +37,7 @@ use crate::ext::{self, SnapshotExt};
 use crate::oplog::OpLog;
 
 const MAGIC: &[u8; 8] = b"CURRENS\0";
-const VERSION: u8 = 3;
-/// The header of a file from before the rename and before every text took
-/// every text op (currens#115): its records read unchanged.
-const MAMRE: &[u8; 6] = b"MAMRE\0";
-const MAMRE_VERSION: u8 = 1;
+const VERSION: u8 = 1;
 const CHUNK: u8 = 1;
 const SNAPSHOT: u8 = 2;
 
@@ -72,8 +65,7 @@ pub struct Loaded<T> {
 /// Why a file couldn't be loaded at all.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadError {
-    /// It doesn't start like a currens file (or a mamre one), or its
-    /// header is damaged.
+    /// It doesn't start like a currens file, or its header is damaged.
     NotAFile,
     /// It's a format version this one can't read.
     Version(u8),
@@ -200,13 +192,6 @@ pub fn last_document<T: Clone + Codec>(bytes: &[u8]) -> Result<Option<Vec<T>>, L
 
 /// Checks a file's header: its version, and where its records start.
 fn header(bytes: &[u8]) -> Result<(u8, usize), LoadError> {
-    if bytes.starts_with(MAMRE) {
-        return match bytes.get(MAMRE.len()) {
-            Some(&MAMRE_VERSION) => Ok((MAMRE_VERSION, MAMRE.len() + 1)),
-            Some(&version) => Err(LoadError::Version(version)),
-            None => Err(LoadError::NotAFile),
-        };
-    }
     let len = MAGIC.len() + 1 + 4;
     if bytes.len() < len || &bytes[..MAGIC.len()] != MAGIC {
         return Err(LoadError::NotAFile);
@@ -349,26 +334,15 @@ mod tests {
         }
     }
 
-    /// A file from before the rename, "MAMRE" and version 1 with no
-    /// header checksum, opens: its records are a currens file's.
+    /// Another version's file is refused, by its number.
     #[test]
-    fn a_mamre_file_reads() {
-        let mut log = OpLog::new();
-        let a = log.agent("alice");
-        let mut books = Accountant::new();
-        let v = log.add_insert(None, a, &[], 0, "hello".chars());
-        books.merge(log.view(), &v);
+    fn another_version_is_refused() {
         let mut file = create();
-        save(&mut file, log.view(), 0, "hello".chars(), &books);
-        let mut old = b"MAMRE\0\x01".to_vec();
-        old.extend_from_slice(&file[create().len()..]);
-        let loaded = load::<char>(&old).unwrap();
-        assert!(!loaded.damaged);
-        assert_eq!(loaded.log.len(), 5);
-        assert_eq!(loaded.snapshot.unwrap().doc.into_iter().collect::<String>(), "hello");
-        // Its version 2 was never written: refused.
-        old[6] = 2;
-        assert_eq!(load::<char>(&old).err(), Some(LoadError::Version(2)));
+        let at = MAGIC.len();
+        file[at] = VERSION + 1;
+        let crc = crc32c(&file[..=at]);
+        file[at + 1..].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(load::<char>(&file).err(), Some(LoadError::Version(VERSION + 1)));
     }
 
     /// The header has a checksum of its own: a damaged version is no
@@ -397,7 +371,7 @@ mod tests {
         let mut file = create();
         save(&mut file, log.view(), 0, "hllo".chars(), &books);
         let shown = dump::<char>(&file).unwrap();
-        assert_eq!(shown["version"], 3);
+        assert_eq!(shown["version"], 1);
         let records = shown["records"].as_array().unwrap();
         assert_eq!(records.len(), 2);
         assert_eq!(records[0]["record"], "chunk");

@@ -202,8 +202,7 @@ pub struct BadMessage;
 /// Why a file couldn't be opened.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpenError {
-    /// It doesn't start like a currens file (or a mamre one), or its
-    /// header is damaged.
+    /// It doesn't start like a currens file, or its header is damaged.
     NotAFile,
     /// It's a format version this one can't read.
     Version(u8),
