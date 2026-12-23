@@ -2,7 +2,7 @@
 //!
 //! The editor decides what a step is, with
 //! [`OpLog::begin_group`]/[`OpLog::end_group`] (a typed word, a paste, a
-//! section move's delete and paste); groups never span writers. Undoing a step
+//! move's delete and paste); groups never span writers. Undoing a step
 //! makes a step of its own that reverses only the step's own effects:
 //! - its inserts are deleted, where they show;
 //! - its deletes are undone: one kind-2 run;

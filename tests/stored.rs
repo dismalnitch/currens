@@ -194,7 +194,7 @@ fn state(log: &OpLog<char>, doc: &[char], books: &Accountant) -> State {
         removed: (0..log.len())
             .filter_map(|lv| ids.removed(lv).map(|item| (lv, item)))
             .collect(),
-        marks: format!("{:?} {:?}", books.sections(), books.headless()),
+        marks: format!("{:?} {:?}", books.marks(), (0..log.len()).map(|i| (i, books.level(i))).filter(|m| m.1 > 0).collect::<Vec<_>>()),
     }
 }
 

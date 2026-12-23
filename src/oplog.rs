@@ -77,8 +77,8 @@ pub enum Op<T> {
     /// undelete of a delete exists, that delete is undone for good; a redo
     /// is a new delete.
     Undelete { target: Lv },
-    /// Marks the item at `pos` as starting a section at `level`; level 0
-    /// unmarks it. The mark is the item's, wherever it goes; the latest
+    /// Marks the item at `pos` with `level`, whatever that means to the
+    /// app; level 0 unmarks it. The mark is the item's, wherever it goes; the latest
     /// mark of an item wins (see `reference.rs`).
     Mark { pos: usize, level: u8 },
     /// Not this text's (#69): an edit of another container, or a write to
@@ -873,8 +873,7 @@ impl<T: Element> OpLog<T> {
         vec![self.push_run(None, agent, seq, normalize(parents.to_vec()), RunOp::Nothing)]
     }
 
-    /// Marks the item at `pos` as starting a section at `level` (0 to
-    /// unmark), in a document at `parents`, as `agent`. Returns the version
+    /// Marks the item at `pos` with `level` (0 to unmark), in a document at `parents`, as `agent`. Returns the version
     /// after.
     pub fn add_mark(&mut self, text: Option<Lv>, agent: AgentId, parents: &[Lv], pos: usize, level: u8) -> Vec<Lv> {
         let seq = self.next_seq[agent.0 as usize];

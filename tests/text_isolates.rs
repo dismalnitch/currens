@@ -407,25 +407,24 @@ fn a_file_keeps_them() {
 }
 
 #[test]
-fn anchors_and_sections_count_text_not_markers() {
+fn anchors_and_marks_count_text_not_markers() {
     let mut t = text("abc אבג def\nnext");
     let before = t.content_mut().anchor(11).unwrap();
     mark(&mut t, "אבג", Rtl);
     let after = t.content_mut().anchor(11).unwrap();
-    let (section, _) = t.content_mut().mark_section(15, 1).unwrap();
+    let _ = t.content_mut().mark(15, 1).unwrap();
     assert_eq!(
         (t.content().unwrap().position(&before), t.content().unwrap().position(&after)),
         (Some(11), Some(11))
     );
-    assert_eq!(t.content().unwrap().sections()[0].at, 15);
-    assert_eq!(t.content().unwrap().section_range(section), Some(15..19));
+    assert_eq!(t.content().unwrap().marks()[0].at, 15);
     let _ = t.content_mut().insert(0, "xx").unwrap();
     assert_eq!(
         (t.content().unwrap().position(&before), t.content().unwrap().position(&after)),
         (Some(13), Some(13))
     );
     assert_eq!(
-        (t.content().unwrap().sections()[0].at, t.content().map_or(Vec::new(), |c| c.isolates())[0].range.clone()),
+        (t.content().unwrap().marks()[0].at, t.content().map_or(Vec::new(), |c| c.isolates())[0].range.clone()),
         (17, 6..12)
     );
 }
@@ -543,7 +542,7 @@ fn apply(editor: &mut String, edits: &[Edit]) {
             Edit::Moved { from, to } => {
                 assert!(*from <= editor.len() && to.end <= editor.len());
             }
-            Edit::Section { .. } | Edit::Isolates | Edit::Lost { .. } => {}
+            Edit::Mark { .. } | Edit::Isolates | Edit::Lost { .. } => {}
         }
     }
 }

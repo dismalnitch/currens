@@ -5,7 +5,7 @@
 //! insert and delete items. It never holds CRDT state. The
 //! accountant keeps the books instead: the version the document is at, who
 //! each item is ([`Identities`]), the watched items ([`Anchors`]), and the
-//! outline (which items start sections: see `outline.rs`). [`merge`](Accountant::merge) brings
+//! marks on items (see `marks.rs`). [`merge`](Accountant::merge) brings
 //! them all up to a new version and hands back the [`Change`]s that bring
 //! the document there too. That's the whole contract: changes out, books
 //! kept.
@@ -23,7 +23,7 @@ use crate::anchors::Anchors;
 use crate::oplog::Log;
 use crate::ids::Identities;
 use crate::oplog::{Copied, Lv};
-use crate::outline::{Ambiguity, Next, Outline, Policies, Policy, Section};
+use crate::marks::{Mark, Marks};
 use crate::recent::Recent;
 use crate::walk::Change;
 
@@ -32,7 +32,7 @@ pub struct Accountant {
     version: Vec<Lv>,
     ids: Identities,
     anchors: Anchors,
-    outline: Outline,
+    marks: Marks,
     /// The books at the latest versions, for a merge to start from.
     pub(crate) recent: Recent,
     /// Where undo starts here, if not at the beginning (see `undo.rs`).
@@ -74,7 +74,7 @@ impl Accountant {
             version: Vec::new(),
             ids: Identities::with_window(window),
             anchors: Anchors::new(0),
-            outline: Outline::default(),
+            marks: Marks::default(),
             recent: Recent::default(),
             floors: Default::default(),
             moves: Default::default(),
@@ -163,43 +163,10 @@ impl Accountant {
         runs
     }
 
-    /// The sections the document shows, in order: each marked item, where
-    /// it is (or, its heading deleted, was), its level, and how it starts.
-    pub fn sections(&self) -> Vec<Section> {
-        self.outline.sections()
-    }
-
-    /// The section `item` starts: from it to the next section at its level
-    /// or above, or the end. `None` if it starts none now. Moving a section
-    /// is moving this range.
-    pub fn section_range(&self, item: Lv) -> Option<std::ops::Range<usize>> {
-        self.outline.range(item)
-    }
-
-    /// What's been reported since the last time this was called: each
-    /// heading deleted, and each such ambiguity resolved (see
-    /// [`Ambiguity`]). [`merge`](Self::merge) and [`record`](Self::record)
-    /// both report, in the order of the changes that caused them.
-    pub fn take_ambiguities(&mut self) -> Vec<Ambiguity> {
-        self.outline.take_reports()
-    }
-
-    /// The sections whose heading is deleted, and which this replica keeps
-    /// a place for (whatever the policy shows): the open ambiguities.
-    pub fn headless(&self) -> Vec<Lv> {
-        self.outline.headless()
-    }
-
-    /// What the outline makes of a section whose heading is deleted, for
-    /// each case. The replica's own setting: it isn't saved with the books,
-    /// and replicas needn't agree.
-    pub fn policies(&self) -> Policies {
-        self.outline.policies
-    }
-
-    /// Sets what the outline makes of a deleted heading followed by `next`.
-    pub fn set_policy(&mut self, next: Next, policy: Policy) {
-        self.outline.policies.set(next, policy);
+    /// The marks the document shows, in order: each marked item that isn't
+    /// deleted, where it is, and its level.
+    pub fn marks(&self) -> Vec<Mark> {
+        self.marks.shown()
     }
 
     /// Pins `items`, characters a map's value refers to (#6): the ends of
@@ -212,9 +179,9 @@ impl Accountant {
         }
     }
 
-    /// The level of the section `item` starts: 0 if none.
+    /// The level of the mark on `item`: 0 if it has none.
     pub fn level(&self, item: Lv) -> u8 {
-        self.outline.level(item)
+        self.marks.level(item)
     }
 
     /// Brings the books up to everything in the current version and `to`,
@@ -259,10 +226,10 @@ impl Accountant {
             if let Change::Mark { item, .. } = *change
                 && let Some(mark) = marks.next()
             {
-                self.marked.insert(mark, (item, self.outline.level(item)));
+                self.marked.insert(mark, (item, self.marks.level(item)));
             }
             self.anchors.apply(change);
-            self.outline.apply(change);
+            self.marks.apply(change);
         }
         self.moves.take_in(&copied, &mut self.anchors, &self.ids);
         self.pin_items(&refs);
@@ -294,11 +261,10 @@ impl Accountant {
         self.merge(log, to);
     }
 
-    /// The outline's marks, for the document's state: see
-    /// [`Outline::marks`].
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn marks(&self) -> (Vec<(usize, u8)>, Vec<(Lv, u8, Option<usize>)>) {
-        self.outline.marks()
+    /// The marked items that are deleted, and their levels, for the
+    /// document's state.
+    pub(crate) fn hidden_marks(&self) -> Vec<(Lv, u8)> {
+        self.marks.hidden()
     }
 
     /// The books of a document at `version`, as its state says: who its
@@ -307,18 +273,18 @@ impl Accountant {
         version: &[Lv],
         runs: &[std::ops::Range<Lv>],
         shown: &[(usize, u8)],
-        hidden: &[(Lv, u8, Option<usize>)],
+        hidden: &[(Lv, u8)],
         removed: Vec<(Lv, Lv)>,
     ) -> Result<Self, DecodeError> {
         let ids = Identities::standing(runs, removed);
-        let outline = Outline::standing(&ids, shown, hidden)?;
+        let marks = Marks::standing(&ids, shown, hidden)?;
         let mut recent = Recent::default();
         recent.keep(version, &ids.ids);
         Ok(Accountant {
             version: version.to_vec(),
             anchors: Anchors::new(ids.len()),
             ids,
-            outline,
+            marks,
             recent,
             moves: crate::follow::Moves::stale(),
             ..Accountant::default()

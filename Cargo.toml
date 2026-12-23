@@ -44,7 +44,7 @@ name = "text_reconcile"
 harness = false
 
 [[bench]]
-name = "text_sections"
+name = "text_moves"
 harness = false
 
 # The property tests check every operation against slow models; unoptimized,

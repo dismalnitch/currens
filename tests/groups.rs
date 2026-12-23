@@ -138,13 +138,13 @@ fn a_paste_over_a_selection_is_one_step() {
 }
 
 #[test]
-fn a_two_event_section_move_is_one_step() {
+fn a_two_event_move_is_one_step() {
     let mut log = OpLog::new();
     let mut w = Writer::new(&mut log, "w");
     log.begin_group(w.me);
     w.type_at(&mut log, 0, "AaaBbbCcc");
     log.end_group(w.me);
-    // Turning a section: two moves, seen as one step.
+    // Turning a stretch round: two moves, seen as one step.
     log.begin_group(w.me);
     w.move_range(&mut log, 3..6, 9);
     w.move_range(&mut log, 0..3, 9);

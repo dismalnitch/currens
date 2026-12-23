@@ -1,6 +1,6 @@
 //! Edits made outside currens (#35): reconciling a text with what another
 //! tool made of it keeps the characters that didn't change, with their
-//! anchors and sections.
+//! anchors and marks.
 
 use currens::text::{Edit, Doc};
 use proptest::prelude::*;
@@ -18,7 +18,7 @@ fn edits_at_the_ends_keep_the_middle() {
     let a = t.content_mut().anchor(at).unwrap();
     let middle = t.content().unwrap().to_string().find("Middle").unwrap();
     let (sec, _) = t
-        .content_mut().mark_section(middle, 1)
+        .content_mut().mark(middle, 1)
         .unwrap();
     let _ = t.content_mut().reconcile("A new first line\nIntro\nMiddle para\nEnd, changed\n");
     assert_eq!(
@@ -26,10 +26,10 @@ fn edits_at_the_ends_keep_the_middle() {
         "A new first line\nIntro\nMiddle para\nEnd, changed\n"
     );
     assert_eq!(t.content().unwrap().position(&a), Some(t.content().unwrap().to_string().find("para").unwrap()));
-    let sections = t.content().unwrap().sections();
-    assert_eq!(sections.len(), 1);
-    assert_eq!(sections[0].id, sec);
-    assert_eq!(sections[0].at, t.content().unwrap().to_string().find("Middle").unwrap());
+    let marks = t.content().unwrap().marks();
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0].id, sec);
+    assert_eq!(marks[0].at, t.content().unwrap().to_string().find("Middle").unwrap());
 }
 
 #[test]
@@ -37,7 +37,7 @@ fn a_moved_paragraph_keeps_who_it_is() {
     let mut t = text("One.\nTwo, which moves.\nThree.\nFour.\n");
     let at = t.content().unwrap().to_string().find("Two").unwrap();
     let (two, _) = t
-        .content_mut().mark_section(at, 1)
+        .content_mut().mark(at, 1)
         .unwrap();
     let at = t.content().unwrap().to_string().find("moves").unwrap();
     let a = t.content_mut().anchor(at).unwrap();
@@ -49,8 +49,8 @@ fn a_moved_paragraph_keeps_who_it_is() {
         matches!(&edits[..], [Edit::Delete { range }, Edit::Insert { text, .. }, Edit::Moved { to, .. }] if range.len() == text.len() && to.len() == text.len()),
         "{edits:?}"
     );
-    assert_eq!(t.content().unwrap().sections()[0].id, two);
-    assert_eq!(t.content().unwrap().sections()[0].at, t.content().unwrap().to_string().find("Two").unwrap());
+    assert_eq!(t.content().unwrap().marks()[0].id, two);
+    assert_eq!(t.content().unwrap().marks()[0].at, t.content().unwrap().to_string().find("Two").unwrap());
     assert_eq!(t.content().unwrap().position(&a), Some(t.content().unwrap().to_string().find("moves").unwrap()));
 }
 
@@ -90,18 +90,16 @@ fn a_typo_fixed_inside_a_paragraph_keeps_the_rest() {
 #[test]
 fn a_whole_file_replaced_keeps_nothing() {
     let mut t = text("all of\nthis\n");
-    let (sec, _) = t.content_mut().mark_section(0, 1).unwrap();
+    let _ = t.content_mut().mark(0, 1).unwrap();
     let _ = t.content_mut().reconcile("something\nelse entirely\n");
     assert_eq!(t.content().unwrap().to_string(), "something\nelse entirely\n");
-    // No heading is kept. Its section stays, headless, at its place (#19).
-    let left: Vec<_> = t.content().unwrap().sections().into_iter().filter(|s| s.id == sec).collect();
-    assert!(left.iter().all(|s| s.start != currens::Start::Heading), "{left:?}");
+    assert!(t.content().unwrap().marks().is_empty());
 }
 
 #[test]
 fn reopening_a_file_edited_elsewhere() {
     let mut t = text("# Title\nfirst paragraph\nsecond paragraph\n");
-    let (title, _) = t.content_mut().mark_section(0, 1).unwrap();
+    let (title, _) = t.content_mut().mark(0, 1).unwrap();
     let mut file = Vec::new();
     t.save(&mut file);
     // Another tool edits the plain text.
@@ -109,7 +107,7 @@ fn reopening_a_file_edited_elsewhere() {
     let mut back = Doc::open("me", &file).unwrap();
     let _ = back.content_mut().reconcile(edited);
     assert_eq!(back.content().unwrap().to_string(), edited);
-    assert_eq!(back.content().unwrap().sections()[0].id, title);
+    assert_eq!(back.content().unwrap().marks()[0].id, title);
 }
 
 // ---- Any edits ----

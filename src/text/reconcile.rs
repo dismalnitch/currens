@@ -1,7 +1,7 @@
 //! Edits made outside currens (#35): a file changed by another tool, or text
 //! that comes back from one, arrives with no ids. Matching its content
 //! against the text keeps the ids of what didn't change, so anchors,
-//! sections and history stay on it; the rest becomes ordinary edits.
+//! marks and history stay on it; the rest becomes ordinary edits.
 //!
 //! The matching is patience diff's (Bram Cohen's):
 //! - lines that appear exactly once on each side are the same lines; of

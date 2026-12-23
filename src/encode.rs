@@ -1979,7 +1979,7 @@ fn get_op<T: Element + Codec>(input: &mut &[u8]) -> Result<(Option<usize>, RawOp
         MARK => RawOp::Mark {
             pos: get_usize(input)?,
             level: u8::try_from(get_usize(input)?)
-                .map_err(|_| DecodeError::Invalid("a section level past 255"))?,
+                .map_err(|_| DecodeError::Invalid("a mark's level past 255"))?,
         },
         COPY => {
             let pos = get_usize(input)?;

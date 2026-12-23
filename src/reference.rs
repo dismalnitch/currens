@@ -11,7 +11,7 @@
 //! # Marks
 //!
 //! A mark names an item, by position at its own version as a delete does,
-//! and gives it a level: it starts a section at that level, or (0) not.
+//! and gives it a level, or (0) takes its mark off.
 //! An item's level at a version is that of the latest of its marks there,
 //! in Lamport time, then the order concurrent inserts use. It's the item's,
 //! and stays while it's deleted.
@@ -69,7 +69,7 @@ pub(crate) fn visible_ids<T: Element>(log: Log<'_, T>, at: &[bool]) -> Vec<Lv> {
 }
 
 /// Each item in `version` whose level isn't 0 there, deleted or not, and
-/// its level: what an outline must hold.
+/// its level: what the marks must hold.
 #[doc(hidden)]
 pub fn levels<T: Element>(log: Log<'_, T>, version: &[Lv]) -> std::collections::BTreeMap<Lv, u8> {
     let at = log.closure(version);

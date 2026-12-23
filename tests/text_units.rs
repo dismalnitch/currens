@@ -83,17 +83,12 @@ fn check(text: TextRef<Units>) -> Result<(), TestCaseError> {
                 );
             }
         }
-        // Ranges, and each section of the outline.
+        // Ranges.
         for (i, &a) in bs.iter().enumerate() {
             for &b in &bs[i..] {
                 let want = starts.iter().filter(|&&p| a <= p && p < b).count();
                 prop_assert_eq!(text.count_in(a..b, unit).unwrap(), want);
             }
-        }
-        for (id, got) in text.section_counts(unit) {
-            let range = text.section_range(id).unwrap();
-            let want = starts.iter().filter(|&&p| range.contains(&p)).count();
-            prop_assert_eq!(got, want, "{:?} in section {:?} of {:?}", unit, range, s);
         }
     }
     Ok(())
@@ -182,7 +177,7 @@ proptest! {
                     let bs = boundaries(&rs[r].content().map_or(String::new(), |c| c.to_string()));
                     if bs.len() > 1 {
                         let at = *p.get(&bs[..bs.len() - 1]);
-                        let _ = rs[r].content_mut().mark_section(at, level).unwrap();
+                        let _ = rs[r].content_mut().mark(at, level).unwrap();
                     }
                     r
                 }
@@ -206,14 +201,13 @@ fn a_chapter_word_count() {
         "One\nthe first words. More here.\nTwo\nsecond chapter, four words\n",
     )
     .unwrap();
-    let (one, _) = t.content_mut().mark_section(0, 1).unwrap();
-    let two_at = t.content().map_or(String::new(), |c| c.to_string()).find("Two").unwrap();
-    let (two, _) = t.content_mut().mark_section(two_at, 1).unwrap();
-    assert_eq!(t.content().unwrap().section_count(one, Unit::Word), Some(6));
-    assert_eq!(t.content().unwrap().section_count(two, Unit::Word), Some(5));
+    // A chapter is a range to the app: from its start to the next one's.
+    let (text, c) = (t.content().unwrap().to_string(), t.content().unwrap());
+    let (one, two) = (0..text.find("Two").unwrap(), text.find("Two").unwrap()..text.len());
+    assert_eq!(c.count_in(one.clone(), Unit::Word), Ok(6));
+    assert_eq!(c.count_in(two, Unit::Word), Ok(5));
     // A sentence runs across a single newline: "One / the first words."
-    assert_eq!(t.content().unwrap().section_count(one, Unit::Sentence), Some(2));
-    assert_eq!(t.content().unwrap().section_counts(Unit::Word), vec![(one, 6), (two, 5)]);
+    assert_eq!(c.count_in(one, Unit::Sentence), Ok(2));
     // "The 2nd sentence after here", and the start of this paragraph.
     let here = t.content().map_or(String::new(), |c| c.to_string()).find("first").unwrap();
     let more = t.content().map_or(String::new(), |c| c.to_string()).find("More").unwrap();

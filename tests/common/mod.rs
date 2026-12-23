@@ -4,8 +4,8 @@
 // These read the document after each edit, not what the edit reports.
 #![allow(unused_must_use)]
 
-use currens::{Accountant, OpLog, Start, chunk};
-use currens::text::{Direction, Doc, Held, Kind, ListId, MapId, Parent, TextId, TreeId, Value};
+use currens::{Accountant, OpLog, chunk};
+use currens::text::{Direction, Doc, Held, ListId, MapId, Parent, TextId, TreeId, Value};
 
 pub fn text(d: &Doc) -> String {
     d.content().map_or_else(String::new, |c| c.to_string())
@@ -53,11 +53,9 @@ pub fn all_nodes(d: &Doc) -> Vec<(MapId, usize)> {
 pub fn all(d: &Doc) -> String {
     let mut out = format!("{:?}\n", text(d));
     if let Some(c) = d.content() {
-        // Only headings that show: where a deleted one was is each
-        // replica's own (see `outline.rs`).
-        let kinds: Vec<_> = c.sections().iter().filter(|s| s.start == Start::Heading).map(|s| (s.at, s.level)).collect();
+        let marks: Vec<_> = c.marks().iter().map(|m| (m.at, m.level)).collect();
         let isolates: Vec<_> = c.isolates().into_iter().map(|i| (i.range, i.direction)).collect();
-        out += &format!("{kinds:?} {isolates:?}\n");
+        out += &format!("{marks:?} {isolates:?}\n");
     }
     out += &format!("k {:?}\n", d.get(MapId::ROOT, "k"));
     if let Some(l) = list(d) {
@@ -104,7 +102,7 @@ pub fn edit(d: &mut Doc, what: u8, x: usize, y: usize, z: i64) {
                 drop(d.content_mut().move_text(a..b, to));
             }
         }
-        5 if len > 0 => drop(d.content_mut().set_kind(a.min(len - 1), Kind::of((y % 4) as u8))),
+        5 if len > 0 => drop(d.content_mut().mark(a.min(len - 1), (y % 4) as u8)),
         6 if a < b => drop(d.content_mut().mark_isolate(a..b, Direction::RightToLeft)),
         7 | 8 => drop(d.set(MapId::ROOT, "k", Value::Int(z))),
         9 => drop(d.remove(MapId::ROOT, "k")),

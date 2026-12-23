@@ -1,5 +1,5 @@
 //! currens::text, as an editor uses it: local edits in bytes, replicas
-//! talking in messages, anchors, sections, files.
+//! talking in messages, anchors, marks, files.
 //!
 //! Each replica here has an "editor": a plain `String` kept up to date
 //! only from the edits the replica hands back, as an editor's layout
@@ -42,7 +42,7 @@ fn apply(s: &mut String, edit: &Edit) {
             s.replace_range(range.clone(), "");
         }
         Edit::Moved { from, to } => hint_fits(s, *from, to),
-        Edit::Section { .. } | Edit::Isolates | Edit::Lost { .. } => {}
+        Edit::Mark { .. } | Edit::Isolates | Edit::Lost { .. } => {}
     }
 }
 
@@ -134,20 +134,20 @@ fn crossing_moves_keep_both() {
     assert!(heard_a.is_empty() && heard_b.is_empty(), "nothing lost");
 }
 
-/// A section mark that loses to a later one made at the same time is
+/// A mark that loses to a later one made at the same time is
 /// heard as lost too, at its character.
 #[test]
-fn a_dropped_section_mark_says_where_it_is() {
+fn a_dropped_mark_says_where_it_is() {
     let (mut a, mut b) = (Replica::new("a"), Replica::new("b"));
     let e = a.text.content_mut().insert(0, "Title\nText").unwrap();
     a.apply(e.content);
     sync(&mut a, &mut b);
-    let (_, e) = a.text.content_mut().mark_section(0, 1).unwrap();
+    let (_, e) = a.text.content_mut().mark(0, 1).unwrap();
     a.apply(e.content);
-    let (_, e) = b.text.content_mut().mark_section(0, 2).unwrap();
+    let (_, e) = b.text.content_mut().mark(0, 2).unwrap();
     b.apply(e.content);
     let (heard_a, heard_b) = sync_hearing(&mut a, &mut b);
-    assert_eq!(a.text.content().unwrap().sections(), b.text.content().unwrap().sections());
+    assert_eq!(a.text.content().unwrap().marks(), b.text.content().unwrap().marks());
     let all: Vec<_> = heard_a.iter().chain(&heard_b).collect();
     assert!(!all.is_empty(), "someone hears the loss");
     for heard in all {
@@ -288,37 +288,34 @@ fn anchors_stay_put() {
 }
 
 #[test]
-fn sections_are_marks() {
+fn a_marks_id_is_the_same_after_another_writers_move() {
     let (mut a, mut b) = (Replica::new("a"), Replica::new("b"));
     let e = a.text.content_mut().insert(0, "Intro\nbody\nMore\nend\n").unwrap();
     a.apply(e.content);
-    let (intro, e) = a.text.content_mut().mark_section(0, 1).unwrap();
+    let (intro, e) = a.text.content_mut().mark(0, 1).unwrap();
     a.apply(e.content);
-    let (more, e) = a.text.content_mut().mark_section(11, 1).unwrap();
+    let (more, e) = a.text.content_mut().mark(11, 2).unwrap();
     a.apply(e.content);
-    assert_eq!(a.text.content().unwrap().section_range(intro), Some(0..11));
-    assert_eq!(a.text.content().unwrap().section_range(more), Some(11..20));
     sync(&mut a, &mut b);
-    let levels: Vec<(usize, u8)> = b.text.content().unwrap().sections().iter().map(|s| (s.at, s.level)).collect();
-    assert_eq!(levels, vec![(0, 1), (11, 1)]);
-    // b moves "More" to the top; a's ids still name the same sections.
-    let more_there = b.text.content().unwrap().sections()[1].id;
-    let e = b.text.content_mut().move_section(more_there, 0).unwrap();
+    let marks: Vec<(usize, u8)> = b.text.content().unwrap().marks().iter().map(|m| (m.at, m.level)).collect();
+    assert_eq!(marks, [(0, 1), (11, 2)]);
+    // b moves "More" to the top; a's ids still name the same marks.
+    let e = b.text.content_mut().move_text(11..20, 0).unwrap();
     b.apply(e.content);
     sync(&mut a, &mut b);
     assert_eq!(a.text.content().unwrap().to_string(), "More\nend\nIntro\nbody\n");
-    assert_eq!(a.text.content().unwrap().section_range(more), Some(0..9));
-    assert_eq!(a.text.content().unwrap().section_range(intro), Some(9..20));
+    let marks: Vec<_> = a.text.content().unwrap().marks().iter().map(|m| (m.id, m.at, m.level)).collect();
+    assert_eq!(marks, [(more, 0, 2), (intro, 9, 1)]);
 }
 
-/// A section marked elsewhere arrives as an edit.
+/// A mark made elsewhere arrives as an edit.
 #[test]
-fn a_remote_section_arrives_as_an_edit() {
+fn a_remote_mark_arrives_as_an_edit() {
     let (mut a, mut b) = (Replica::new("a"), Replica::new("b"));
     let e = a.text.content_mut().insert(0, "Title\ntext").unwrap();
     a.apply(e.content);
     sync(&mut a, &mut b);
-    let _ = a.text.content_mut().mark_section(0, 2).unwrap();
+    let _ = a.text.content_mut().mark(0, 2).unwrap();
     let got = b
         .text
         .receive(&a.text.receive(&b.text.hello()).unwrap().reply[0])
@@ -326,7 +323,7 @@ fn a_remote_section_arrives_as_an_edit() {
     assert!(
         got.changes.content.iter().any(|e| matches!(
             e,
-            Edit::Section {
+            Edit::Mark {
                 at: Some(0),
                 level: 2,
                 ..
@@ -358,15 +355,15 @@ fn files_keep_everything() {
     a.text.save(&mut file);
     let e = a.text.content_mut().replace(0..5, "second").unwrap();
     a.apply(e.content);
-    let (title, _) = a.text.content_mut().mark_section(0, 1).unwrap();
+    let (title, _) = a.text.content_mut().mark(0, 1).unwrap();
     a.text.save(&mut file);
-    // Opened again, on another day: the text, its sections, its history.
+    // Opened again, on another day: the text, its marks, its history.
     let mut again = Replica::new("a");
     again.text = Doc::open("a", &file).unwrap();
     again.editor = again.text.content().unwrap().to_string();
     assert_eq!(again.text.content().unwrap().to_string(), "second draft");
-    assert_eq!(again.text.content().unwrap().sections().len(), 1);
-    assert_eq!(again.text.content().unwrap().section_range(title), Some(0..12));
+    let marks = again.text.content().unwrap().marks();
+    assert_eq!(marks, [currens::text::Mark { id: title, at: 0, level: 1 }]);
     // And it syncs, with all of it.
     sync(&mut again, &mut b);
     assert_eq!(b.text.content().unwrap().to_string(), "second draft");
@@ -452,7 +449,7 @@ fn cases(default: u32) -> u32 {
         .unwrap_or(default)
 }
 
-/// [`acts`] with the moves taken out: plain text, section marks and the
+/// [`acts`] with the moves taken out: plain text, marks and the
 /// bad network, so a failure here can't be the moves' (#61).
 fn acts_without_moves() -> impl Strategy<Value = Vec<Act>> {
     acts().prop_map(|acts| {
@@ -501,7 +498,7 @@ fn converge<I: Pick>(acts: Vec<Act<I>>) -> Result<(), TestCaseError> {
                 let bs = boundaries(&rs[r].editor);
                 if bs.len() > 1 {
                     let at = bs[p.pick(bs.len() - 1)];
-                    let (_, e) = rs[r].text.content_mut().mark_section(at, level).unwrap();
+                    let (_, e) = rs[r].text.content_mut().mark(at, level).unwrap();
                     rs[r].apply(e.content);
                 }
             }
@@ -544,22 +541,9 @@ fn converge<I: Pick>(acts: Vec<Act<I>>) -> Result<(), TestCaseError> {
     let texts: Vec<String> = rs.iter().map(|r| r.text.content().map_or(String::new(), |c| c.to_string())).collect();
     prop_assert_eq!(&texts[0], &texts[1]);
     prop_assert_eq!(&texts[1], &texts[2]);
-    let sections: Vec<Vec<(usize, u8)>> = rs
-        .iter()
-        // Headless sections (#19) are each replica's own: one that never
-        // showed a heading before it went keeps no place for it.
-        .map(|r| {
-            r.text
-                .content()
-                .map_or(Vec::new(), |c| c.sections())
-                .iter()
-                .filter(|s| s.start == currens::Start::Heading)
-                .map(|s| (s.at, s.level))
-                .collect()
-        })
-        .collect();
-    prop_assert_eq!(&sections[0], &sections[1]);
-    prop_assert_eq!(&sections[1], &sections[2]);
+    let marks = |r: &Replica| -> Vec<(usize, u8)> { r.text.content().map_or(Vec::new(), |c| c.marks()).iter().map(|m| (m.at, m.level)).collect() };
+    prop_assert_eq!(marks(&rs[0]), marks(&rs[1]));
+    prop_assert_eq!(marks(&rs[1]), marks(&rs[2]));
     Ok(())
 }
 
@@ -687,17 +671,17 @@ fn an_early_message_asks_again() {
     assert_eq!(b.text.content().unwrap().to_string(), "one two");
 }
 
-/// The editor's outline, kept only from the edits, agrees with the text's.
+/// The editor's own list of marks, kept only from the edits, agrees with the text's.
 #[test]
-fn section_edits_keep_an_outline() {
+fn mark_edits_keep_a_list() {
     use std::collections::BTreeMap;
     let (mut a, mut b) = (Replica::new("a"), Replica::new("b"));
     let e = a.text.content_mut().insert(0, "A\nB\nC\n").unwrap();
     a.apply(e.content);
     sync(&mut a, &mut b);
-    let mut outline: BTreeMap<currens::text::SectionId, u8> = BTreeMap::new();
+    let mut list: BTreeMap<currens::text::MarkId, u8> = BTreeMap::new();
     for (at, level) in [(0, 1), (2, 2), (4, 1), (2, 0)] {
-        let (_, edits) = a.text.content_mut().mark_section(at, level).unwrap();
+        let (_, edits) = a.text.content_mut().mark(at, level).unwrap();
         a.apply(edits.content);
     }
     let got = b
@@ -705,17 +689,17 @@ fn section_edits_keep_an_outline() {
         .receive(&a.text.receive(&b.text.hello()).unwrap().reply[0])
         .unwrap();
     for e in &got.changes.content {
-        if let Edit::Section { section, level, .. } = e {
+        if let Edit::Mark { mark, level, .. } = e {
             if *level == 0 {
-                outline.remove(section);
+                list.remove(mark);
             } else {
-                outline.insert(*section, *level);
+                list.insert(*mark, *level);
             }
         }
     }
     b.apply(got.changes.content);
-    let want: BTreeMap<_, _> = b.text.content().unwrap().sections().iter().map(|s| (s.id, s.level)).collect();
-    assert_eq!(outline, want);
+    let want: BTreeMap<_, _> = b.text.content().unwrap().marks().iter().map(|s| (s.id, s.level)).collect();
+    assert_eq!(list, want);
     assert_eq!(want.len(), 2);
 }
 

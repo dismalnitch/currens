@@ -76,9 +76,9 @@ pub enum Change<'a, T: Element> {
     },
     /// The items in `range` go.
     Delete { range: Range<usize> },
-    /// Item `item` now starts a section at `level` (0: no section). It's at
+    /// Item `item` is now marked with `level` (0: not marked). It's at
     /// `pos`, if it shows. The document's items don't change: this is for
-    /// whatever keeps its outline (see [`Accountant`](crate::Accountant)).
+    /// whatever keeps its marks (see [`Accountant`](crate::Accountant)).
     Mark {
         item: Lv,
         pos: Option<usize>,
@@ -226,7 +226,7 @@ impl<'a, T: Element> Changes<'a, T> {
         });
     }
 
-    /// Item `item`, at `pos` if it shows, starts a section at `level`.
+    /// Item `item`, at `pos` if it shows, is marked with `level`.
     pub(crate) fn mark(&mut self, item: Lv, pos: Option<usize>, level: u8) {
         self.out.push(Change::Mark { item, pos, level });
     }

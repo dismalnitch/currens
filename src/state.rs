@@ -15,12 +15,12 @@
 //! event     = agent (an index into the label's), seq
 //! body of
 //!   1 text    = container, at, of how many items, count, items as a run,
-//!               who they are, headings, headings that don't show
+//!               who they are, marks, marks on deleted items
 //!     who     = count, then each run: agent, seq (less where that agent's
 //!               run before ended), length
-//!     headings = count, then each: how far past the one before, level
-//!     ...that don't show = count, then each: event, level, where it was
-//!               (0: not known; or the place, plus 1)
+//!     marks   = count, then each: how far past the one before, level
+//!     marks on deleted items (all with the last stretch) = count, then
+//!               each: event, level
 //!   2 removed = container, count, then each run of deletes and the items
 //!               they removed: event, how many times 2 (plus 1 if the items
 //!               run backwards), event. Only the latest: for undo
@@ -116,7 +116,7 @@ impl<'a, T: Element> StateWriter<'a, T> {
     /// The content (`c` is `None`) or a text: its items, and its books.
     pub(crate) fn text<I: Clone + Codec>(&mut self, c: Option<Lv>, items: impl IntoIterator<Item = I>, books: &Accountant) {
         let len = books.len();
-        let (levels, hidden) = books.marks();
+        let (marks, hidden) = (books.marks(), books.hidden_marks());
         let mut items = items.into_iter();
         // Those not written yet, from `from` on.
         let (mut held, mut from): (Vec<I>, usize) = (Vec::new(), 0);
@@ -131,25 +131,20 @@ impl<'a, T: Element> StateWriter<'a, T> {
             put_usize(out, range.len());
             I::encode_run(&held[..range.len()], out);
             w.put_who(out, books.identities().runs_in(range.clone()));
-            let (a, b) = (levels.partition_point(|l| l.0 < range.start), levels.partition_point(|l| l.0 < range.end));
+            let (a, b) = (marks.partition_point(|m| m.pos < range.start), marks.partition_point(|m| m.pos < range.end));
             put_usize(out, b - a);
             let mut last = range.start;
-            for &(pos, level) in &levels[a..b] {
-                put_usize(out, pos - last);
-                out.push(level);
-                last = pos;
+            for m in &marks[a..b] {
+                put_usize(out, m.pos - last);
+                out.push(m.level);
+                last = m.pos;
             }
-            // Each hidden one with the stretch its place is in; those at the
-            // end, or with no place known, with the last.
-            let here = |at: Option<usize>| match at {
-                Some(at) if at < len => range.contains(&at),
-                _ => range.end == len,
-            };
-            put_usize(out, hidden.iter().filter(|h| here(h.2)).count());
-            for &(item, level, at) in hidden.iter().filter(|h| here(h.2)) {
+            // Those on deleted items are nowhere in it: with the last.
+            let hidden = if range.end == len { &hidden[..] } else { &[] };
+            put_usize(out, hidden.len());
+            for &(item, level) in hidden {
                 w.put_event(out, item);
                 out.push(level);
-                put_usize(out, at.map_or(0, |at| at + 1));
             }
         });
         let removed = self.removed_runs(books);
@@ -380,7 +375,7 @@ struct Read<T: Element> {
     of: usize,
     runs: Vec<Range<Lv>>,
     levels: Vec<(usize, u8)>,
-    hidden: Vec<(Lv, u8, Option<usize>)>,
+    hidden: Vec<(Lv, u8)>,
     removed: Vec<(Lv, Lv)>,
 }
 
@@ -494,8 +489,7 @@ impl Stands<'_> {
                 text.levels.push((pos, u8::decode(input)?));
             }
             for _ in 0..get_usize(input)? {
-                let (item, level, place) = (event(input)?, u8::decode(input)?, get_usize(input)?);
-                text.hidden.push((item, level, place.checked_sub(1)));
+                text.hidden.push((event(input)?, u8::decode(input)?));
             }
             if !input.is_empty() {
                 return Err(DecodeError::Invalid("bytes after a stretch"));
@@ -540,8 +534,8 @@ pub enum Shown {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShownText {
     pub text: String,
-    /// Where each heading's paragraph starts, in bytes, and its level.
-    pub headings: Vec<(usize, u8)>,
+    /// Where each marked character is, in bytes, and its mark's level.
+    pub marks: Vec<(usize, u8)>,
 }
 
 /// A document as it stood when its app stored it, read with none of its
@@ -647,17 +641,17 @@ impl Snapshot {
                     for _ in 0..get_usize(input)? {
                         (get_usize(input)?, i64::decode(input)?, get_varint(input)?);
                     }
-                    let mut heads = Vec::new();
+                    let mut marks = Vec::new();
                     let mut at: usize = 0;
                     for _ in 0..get_usize(input)? {
                         at = at.checked_add(get_usize(input)?).ok_or(DecodeError::Overflow)?;
-                        heads.push((at, u8::decode(input)?));
+                        marks.push((at, u8::decode(input)?));
                     }
                     let text = out.texts.entry(c.clone()).or_default();
-                    let mut heads = heads.into_iter().peekable();
+                    let mut marks = marks.into_iter().peekable();
                     for (i, piece) in items.into_iter().enumerate() {
-                        if let Some((_, level)) = heads.next_if(|h| h.0 == i) {
-                            text.headings.push((text.text.len(), level));
+                        if let Some((_, level)) = marks.next_if(|m| m.0 == i) {
+                            text.marks.push((text.text.len(), level));
                         }
                         if let crate::text::Piece::Char(ch) = piece {
                             text.text.push(ch);

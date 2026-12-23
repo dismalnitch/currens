@@ -45,10 +45,11 @@ fn main() {
     // hello brings it over.
     let draft = "Chapter one\nIt was a dark night.\nChapter two\nThe end.\n";
     let _ = ana.content_mut().insert(0, draft).unwrap();
-    let (one, _) = ana.content_mut().mark_section(0, 1).unwrap();
-    let (two, _) = ana
-        .content_mut().mark_section(draft.find("Chapter two").unwrap(), 1)
-        .unwrap();
+    // A mark is a number on a character, for the app to give a meaning to:
+    // here, 1 is where a chapter starts.
+    let two_at = draft.find("Chapter two").unwrap();
+    let (one, _) = ana.content_mut().mark(0, 1).unwrap();
+    let (two, _) = ana.content_mut().mark(two_at, 1).unwrap();
     println!("ana writes two chapters; they meet:");
     talk(&mut ana, &mut bo);
 
@@ -56,8 +57,8 @@ fn main() {
     // chapters and Ana adds a word.
     let dark = draft.find("dark").unwrap() + "dark".len();
     let caret = ana.content_mut().anchor(dark).unwrap();
-    let two_there = bo.content().unwrap().sections()[1].id;
-    let moved = bo.content_mut().move_section(two_there, 0).unwrap();
+    let two_there = bo.content().unwrap().marks()[1].at;
+    let moved = bo.content_mut().move_text(two_there..draft.len(), 0).unwrap();
     let typed = ana.content_mut().insert(dark, " and stormy").unwrap();
     println!("\nbo swaps the chapters while ana types; each sends what it made:");
     send(moved, &mut ana, "a");
@@ -74,11 +75,8 @@ fn main() {
     println!("\nboth now read:\n{}", ana.content().unwrap());
     assert_eq!(ana.content().unwrap().to_string(), bo.content().unwrap().to_string());
     println!("ana's caret is at byte {:?}", ana.content().unwrap().position(&caret));
-    println!(
-        "chapter one runs {:?}, chapter two {:?}",
-        ana.content().unwrap().section_range(one),
-        ana.content().unwrap().section_range(two)
-    );
+    let at = |id| ana.content().unwrap().marks().iter().find(|m| m.id == id).map(|m| m.at);
+    println!("chapter one starts at {:?}, chapter two at {:?}", at(one), at(two));
 
     let mut file = Vec::new();
     ana.save(&mut file);

@@ -1,10 +1,10 @@
 //! Moves as a delete and a paste (#68): the moved text is new
-//! characters, and what's on the old ones (carets, sections, paragraph
+//! characters, and what's on the old ones (carets, marks,
 //! kinds) follows them by the paste's lineage, here and on every other
 //! replica. Undo brings back the originals, and with them where everything
 //! was.
 
-use currens::text::{Edit, Kind, Doc};
+use currens::text::{Edit, Doc};
 
 struct Replica {
     text: Doc,
@@ -31,7 +31,7 @@ impl Replica {
                     assert!(from <= self.editor.len(), "from {from}");
                     self.moved.push((from, self.editor[to].to_string()));
                 }
-                Edit::Section { .. } | Edit::Isolates | Edit::Lost { .. } => {}
+                Edit::Mark { .. } | Edit::Isolates | Edit::Lost { .. } => {}
             }
         }
         assert_eq!(self.editor, self.text.content().map_or(String::new(), |c| c.to_string()), "the edits are the text's");
@@ -167,18 +167,6 @@ fn text_both_moved_is_hinted_once_on_each() {
 }
 
 #[test]
-fn a_moved_section_is_hinted() {
-    let mut a = Replica::new("a");
-    a.type_(0, "Title\nbody\nEnd\n");
-    let (end, e) = a.text.content_mut().mark_section(11, 1).unwrap();
-    a.apply(e.content);
-    let e = a.text.content_mut().move_section(end, 0).unwrap();
-    a.apply(e.content);
-    assert_eq!(a.editor, "End\nTitle\nbody\n");
-    assert_eq!(a.moved, [(15, "End\n".to_string())]);
-}
-
-#[test]
 fn a_caret_in_moved_text_goes_with_it() {
     let (mut a, mut b) = (Replica::new("a"), Replica::new("b"));
     a.type_(0, "one two three");
@@ -266,50 +254,68 @@ fn text_both_moved_shows_twice_and_a_caret_on_it_stays_out() {
     assert_eq!(a.text.content().unwrap().position(&caret), Some(6));
 }
 
+/// The text's marks, each with the line its character starts.
+fn marks(t: &Doc) -> Vec<(currens::text::MarkId, u8, String)> {
+    let text = t.content().unwrap().to_string();
+    let line = |at: usize| text[at..].trim_start().lines().next().unwrap_or("").to_string();
+    t.content().unwrap().marks().iter().map(|m| (m.id, m.level, line(m.at))).collect()
+}
+
 #[test]
-fn a_moved_section_keeps_its_id_and_its_kind() {
+fn moved_marks_keep_their_ids_and_levels() {
     let (mut a, mut b) = (Replica::new("a"), Replica::new("b"));
     a.type_(0, "\nIntro\nbody\nLater\nmore\n");
-    let (intro, e) = a.text.content_mut().set_kind(1, Kind::Heading(1)).unwrap();
-    a.apply(e.content);
-    let (later, e) = a.text.content_mut().set_kind(12, Kind::Heading(1)).unwrap();
-    a.apply(e.content);
-    let (quote, e) = a.text.content_mut().set_kind(18, Kind::Quote).unwrap();
-    a.apply(e.content);
-    sync(&mut a, &mut b);
-    // "Later" runs from the break before it to the end.
-    assert_eq!(a.text.content().unwrap().section_range(later), Some(11..23));
-    let e = a.text.content_mut().move_section(later, 0).unwrap();
-    a.apply(e.content);
-    sync(&mut a, &mut b);
-    for r in [&a, &b] {
-        assert_eq!(r.editor, "\nLater\nmore\n\nIntro\nbody");
-        assert_eq!(r.text.content().unwrap().section_range(later), Some(0..12));
-        assert_eq!(r.text.content().unwrap().section_range(intro), Some(12..23));
-        assert_eq!(r.text.content().unwrap().kind_at(r.editor.find("more").unwrap()), Kind::Quote);
-        assert_eq!(r.text.content().unwrap().kind_at(r.editor.find("Later").unwrap()), Kind::Heading(1));
-        let ids: Vec<_> = r.text.content().unwrap().sections().iter().map(|s| s.id).collect();
-        assert!(ids.contains(&later) && ids.contains(&intro) && ids.contains(&quote));
+    let mut ids = Vec::new();
+    for (at, level) in [(0, 1), (11, 2), (17, 16)] {
+        let (id, e) = a.text.content_mut().mark(at, level).unwrap();
+        a.apply(e.content);
+        ids.push(id);
     }
+    let (intro, later, more) = ((ids[0], 1, "Intro".to_string()), (ids[1], 2, "Later".to_string()), (ids[2], 16, "more".to_string()));
+    sync(&mut a, &mut b);
+    a.move_text(11..23, 0);
+    sync(&mut a, &mut b);
+    assert_eq!(a.editor, "\nLater\nmore\n\nIntro\nbody");
+    assert_eq!(b.editor, a.editor);
+    assert_eq!(marks(&a.text), [later.clone(), more.clone(), intro.clone()]);
     // And back.
     a.undo();
     assert_eq!(a.editor, "\nIntro\nbody\nLater\nmore\n");
-    assert_eq!(a.text.content().unwrap().section_range(later), Some(11..23));
-    assert_eq!(a.text.content().unwrap().kind_at(a.editor.find("more").unwrap()), Kind::Quote);
+    assert_eq!(marks(&a.text), [intro, later, more]);
+}
+
+/// Marked text two writers move at once shows twice, and so does its mark:
+/// each with an id of its own, one of them the first one's.
+#[test]
+fn a_mark_moved_by_two_at_once_is_two_marks() {
+    let (mut a, mut b) = (Replica::new("a"), Replica::new("b"));
+    a.type_(0, "one two three");
+    let (id, e) = a.text.content_mut().mark(4, 1).unwrap();
+    a.apply(e.content);
+    sync(&mut a, &mut b);
+    a.move_text(4..8, 0);
+    b.move_text(4..8, 13);
+    sync(&mut a, &mut b);
+    assert_eq!(a.editor, "two one threetwo ");
+    for r in [&a, &b] {
+        let marks = r.text.content().unwrap().marks();
+        assert_eq!(marks.iter().map(|m| (m.at, m.level)).collect::<Vec<_>>(), [(0, 1), (13, 1)]);
+        assert_ne!(marks[0].id, marks[1].id);
+    }
+    assert_eq!(a.text.content().unwrap().marks()[0].id, id);
 }
 
 #[test]
 fn a_move_survives_a_save() {
     let mut a = Replica::new("a");
     a.type_(0, "Title\nbody\nEnd\n");
-    let (end, e) = a.text.content_mut().mark_section(11, 1).unwrap();
+    let (_, e) = a.text.content_mut().mark(11, 1).unwrap();
     a.apply(e.content);
-    let e = a.text.content_mut().move_section(end, 0).unwrap();
-    a.apply(e.content);
+    a.move_text(11..15, 0);
     let mut file = Vec::new();
     a.text.save(&mut file);
     let again = Doc::open("a", &file).unwrap();
     assert_eq!(again.content().unwrap().to_string(), a.text.content().unwrap().to_string());
-    assert_eq!(again.content().unwrap().section_range(end), a.text.content().unwrap().section_range(end));
-    assert_eq!(again.content().unwrap().sections().len(), a.text.content().unwrap().sections().len());
+    assert_eq!(marks(&again), marks(&a.text));
+    assert_eq!(marks(&again).len(), 1);
 }

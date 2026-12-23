@@ -4,8 +4,8 @@
 #![allow(unused_must_use)]
 
 use currens::chunk::{self, Holds, Span, label, labels};
-use currens::text::{Doc, Held, Kind, ListId, MapId, Parent, TreeId, Value};
-use currens::{Name, OpenedDoc, Shown, Snapshot, Start};
+use currens::text::{Doc, Held, ListId, MapId, Parent, TreeId, Value};
+use currens::{Name, OpenedDoc, Shown, Snapshot};
 use proptest::prelude::*;
 
 mod common;
@@ -51,14 +51,14 @@ fn one(d: &mut Doc, what: u8, x: usize, y: usize, z: i64) {
         18 => drop(d.undo()),
         19 => drop(d.redo()),
         20 => {
-            // A heading in the side text, or its deletion.
+            // A mark in the side text, or its character's deletion.
             let t = side(d).unwrap();
             let len = d.text(t).unwrap().len();
             let mut t = d.text_mut(t).unwrap();
             if len == 0 || y.is_multiple_of(3) {
                 t.insert(x % (len + 1), "a\nb");
             } else if y.is_multiple_of(2) {
-                t.set_kind(x % len, Kind::Heading(1));
+                t.mark(x % len, 1);
             } else {
                 t.delete(x % len..(x % len + 3).min(len));
             }
@@ -67,9 +67,9 @@ fn one(d: &mut Doc, what: u8, x: usize, y: usize, z: i64) {
     }
 }
 
-/// Every section of the content and the side text, headless ones too.
-fn sections(d: &Doc) -> String {
-    let of = |t: currens::text::TextRef<'_>| t.sections().iter().map(|s| (s.at, s.level, s.start)).collect::<Vec<_>>();
+/// Every mark of the content and the side text.
+fn marks(d: &Doc) -> String {
+    let of = |t: currens::text::TextRef<'_>| t.marks().iter().map(|m| (m.at, m.level)).collect::<Vec<_>>();
     format!("{:?} {:?}", d.content().map(of), side(d).and_then(|t| d.text(t)).map(of))
 }
 
@@ -79,8 +79,8 @@ fn held(d: &Doc, h: Held) -> String {
         Held::Value(v) => format!("{v:?}"),
         Held::Text(t) => {
             let t = d.text(t).unwrap();
-            let heads: Vec<_> = t.sections().iter().filter(|s| s.start == Start::Heading).map(|s| (s.at, s.level)).collect();
-            format!("text {:?} {heads:?}", t.to_string())
+            let marks: Vec<_> = t.marks().iter().map(|m| (m.at, m.level)).collect();
+            format!("text {:?} {marks:?}", t.to_string())
         }
         Held::Map(m) => map(d, m),
         Held::List(l) => list(d, l),
@@ -108,7 +108,7 @@ fn shown(s: &Snapshot, v: &Shown) -> String {
         Shown::Value(v) => format!("{v:?}"),
         Shown::Text(t) => {
             let t = s.text(t).unwrap();
-            format!("text {:?} {:?}", t.text, t.headings)
+            format!("text {:?} {:?}", t.text, t.marks)
         }
         Shown::Map(m) => shown_map(s, Some(m)),
         Shown::List(l) => format!("list {:?}", s.list(l).unwrap().iter().map(|(_, v)| shown(s, v)).collect::<Vec<_>>()),
@@ -167,8 +167,7 @@ proptest! {
         prop_assert_eq!((good, damaged, refused), (file.len(), false, 0));
         prop_assert_eq!(all(&back), all(&a));
         prop_assert!(back.needs().is_empty());
-        // As from its history alone, but for where deleted headings were,
-        // which is each replica's own.
+        // As from its history alone.
         let plain = Doc::open("x", &a.since(&[]).unwrap().concat()).unwrap();
         prop_assert_eq!(all(&plain), all(&a));
         for (_, what, x, y, z) in then {
@@ -178,17 +177,23 @@ proptest! {
         }
     }
 
-    /// With nothing after its state, deleted headings are where they were
-    /// too.
+    /// The marks of deleted characters are in a state too: they're back when
+    /// an undo brings the characters back.
     #[test]
-    fn a_state_has_every_section(acts in acts(50), limit in limit()) {
+    fn a_state_has_every_mark(acts in acts(50), limit in limit()) {
         let (mut a, _) = made(&acts);
         a.set_chunk_limit(limit);
         let mut file = Vec::new();
         a.save(&mut file);
-        let back = Doc::open_to_append("x", &file).unwrap();
+        let back = Doc::open_to_append("ana@phone", &file).unwrap();
         prop_assert_eq!(back.refused, 0);
-        prop_assert_eq!(sections(&back.doc), sections(&a));
+        let mut back = back.doc;
+        prop_assert_eq!(marks(&back), marks(&a));
+        for _ in 0..acts.len() {
+            drop(a.undo());
+            drop(back.undo());
+            prop_assert_eq!(marks(&back), marks(&a));
+        }
     }
 }
 
@@ -323,4 +328,24 @@ fn more_writers_than_a_chunk_can_name() {
     assert_eq!(all(&a), all(&b));
     assert!(a.since(&b.hello()).unwrap().is_empty());
     assert_eq!(Doc::open("x", &stored.concat()).unwrap().get(MapId::ROOT, "k"), a.get(MapId::ROOT, "k"));
+}
+
+/// A state in many stretches says a deleted character's mark once.
+#[test]
+fn a_long_text_keeps_its_hidden_marks() {
+    let mut a = Doc::new("a");
+    let long: String = (0..5000).map(|i| char::from(b'a' + (i * i % 23) as u8)).collect();
+    a.content_mut().insert(0, &long);
+    a.content_mut().mark(10, 1);
+    a.content_mut().mark(4000, 2);
+    a.content_mut().delete(10..11);
+    a.set_chunk_limit(400);
+    assert!(a.state().len() > 3);
+    let mut file = Vec::new();
+    a.save(&mut file);
+    let OpenedDoc { doc: mut back, refused, .. } = Doc::open_to_append("a", &file).unwrap();
+    assert_eq!(refused, 0);
+    assert_eq!(marks(&back), "Some([(3999, 2)]) None");
+    back.undo().unwrap();
+    assert_eq!(marks(&back), "Some([(10, 1), (4000, 2)]) None");
 }

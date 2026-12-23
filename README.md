@@ -6,7 +6,7 @@ One package:
 
 - `currens`: the engine and its containers;
 - `currens::Doc`: a document, one writer's replica of one log: its content, its other texts, maps, lists and trees, with one sync, one undo and one file;
-- `currens::text`: the texts, each kept in step with a rope, with units, anchors and sections.
+- `currens::text`: the texts, each kept in step with a rope, with units, anchors and marks.
 
 The sum tree and the rope it stands on are [meitar](https://github.com/dismalnitch/meitar), pinned by tag in `Cargo.toml`. Their history up to the split is here too.
 
@@ -40,8 +40,7 @@ read, `doc.content_mut()` / `doc.text_mut(id)` a `TextMut` to edit (and
 |---|---|
 | Reading | `rope()`, `len()`, `slice(range)`, `to_string()` |
 | Local edits | `insert`, `delete`, `replace`, `move_text`, all in bytes; each returns the `Changes` it made |
-| Sections | `mark_section(at, level)` → `SectionId`; `sections()`, `section_range(id)`, `move_section(id, to)`. A section is a mark on a character, not syntax in the text |
-| Paragraphs | `set_kind(at, kind)`, `kind_at(at)`, `paragraphs()` → `Paragraph { starts, range, kind, id }`. A paragraph's `Kind` (`Text`, `Heading(level)`, `Quote`, `Code`, `Equation`, `Embed`) is a section mark on the line break that starts it, so an empty paragraph has one, a break typed at a heading's end starts plain text, and a heading's section moves with its own break. Text before the first break takes no kind (`TextError::NoBreak`): start a document with a break. An `Embed` paragraph is an object set as a block (#54): the editor pins what it is (a figure, a table) to its break, and its text is its caption |
+| Marks | `mark(at, level)` → `MarkId` (0 takes it off); `marks()` → `Mark { id, at, level }`. A number on a character, which goes where the character goes, through edits, moves, merges and undo; it isn't listed while the character is deleted. What the number means is the app's to say: a heading's level, a paragraph's kind |
 | Anchors | `anchor(at)` → `Anchor`; `position(&anchor)`; `release(anchor)`. Carets and selections that stay put through every merge |
 | Isolates | `mark_isolate(range, direction)` → `IsolateId` (on an isolate's own range: sets its direction); `isolates()` → `Isolate { id, range, direction, parent }`; `insert_in(at, text, id)`; `remove_isolate(id)`; `lost_isolates()`. Stretches set in a direction of their own (Hebrew in English, an English word in the Hebrew). Markers in the history, not in the text: saved, sent and merged, and text goes inside or outside one by which side of a marker it's put. Text moved out of one keeps its direction. An editor decides what's an isolate |
 
@@ -58,11 +57,11 @@ The document's own:
 text's `Edit`s, then the maps' keys, the lists and the trees. `Edit` is
 what the editor's layout needs, in order, each in the text as it was just
 before: `Insert { at, text }`, `Delete { range }`,
-`Section { section, at, level }`, `Isolates` (they changed; the text didn't), and `Lost { ranges }` (a section mark discarded for one made at the same time, and where its text is now).
+`Mark { mark, at, level }`, `Isolates` (they changed; the text didn't), and `Lost { ranges }` (a mark discarded for one made at the same time, and where its text is now).
 
 A move is a `Delete` and then an `Insert` of the same text (#68), local or
-from another replica. What's on the text goes with it: anchors, sections
-(keeping their ids) and paragraph kinds, by a record of where the new text
+from another replica. What's on the text goes with it: anchors and marks
+(keeping their ids), by a record of where the new text
 came from, so the editor can mark, diff or link moved text. Typing inside
 the range at the same moment stays where the text was, and text two
 writers moved at once shows twice.
