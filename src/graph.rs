@@ -307,6 +307,16 @@ impl Graph {
         out
     }
 
+    /// How many of writer `name`'s events are here.
+    pub(crate) fn known(&self, name: &str) -> u64 {
+        self.agent_by_name(name).map_or(0, |a| self.next_seq[a.index()])
+    }
+
+    /// The agents with events here.
+    pub(crate) fn agents_with_events(&self) -> impl Iterator<Item = AgentId> + '_ {
+        (0..self.agents.len()).filter(|&a| self.next_seq[a] > 0).map(|a| AgentId(a as u32))
+    }
+
     /// The agent with this name, if this log has one.
     pub fn agent_by_name(&self, name: &str) -> Option<AgentId> {
         self.by_name.get(name).copied()

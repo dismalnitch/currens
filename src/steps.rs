@@ -22,11 +22,13 @@
 //! step says it. A step is next to undo if no later one undid it, or redid
 //! it (a redo's step stands for the one it brought back). A step is next
 //! to redo if a later one undid it, and nothing redid it or was newly done
-//! since.
+//! since. If the walk comes to a step that isn't here, there's nothing to
+//! undo until it is: [`Doc::needs`](crate::Doc::needs) asks for it.
 
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ops::Range;
 
+use crate::chunk::Span;
 use crate::graph::Graph;
 use crate::oplog::{AgentId, Lv};
 
@@ -86,6 +88,8 @@ pub(crate) struct Steps {
     heads: HashMap<Chain, Vec<StepId>>,
     /// Steps named as before by one that's here, and not here yet.
     awaited: HashSet<(StepId, Option<LabelId>)>,
+    /// Steps the app can't get: by agent, where they end.
+    lost: Vec<(AgentId, Range<u64>)>,
     /// Per agent, the labels its next steps take, by the seq each starts
     /// at: this replica's, until a step ends.
     labelling: Vec<std::collections::BTreeMap<u64, Option<LabelId>>>,
@@ -157,6 +161,8 @@ struct Walk<'a> {
     label: Option<LabelId>,
     waiting: BinaryHeap<Waiting<'a>>,
     seen: HashSet<StepId>,
+    /// Whether it came to a step that isn't here yet, and may be the next.
+    blocked: bool,
     /// Whether it has forked: until it has, each step saw every one still
     /// to come.
     forked: bool,
@@ -164,15 +170,17 @@ struct Walk<'a> {
 
 impl<'a> Walk<'a> {
     fn new(graph: &'a Graph, label: Option<LabelId>, from: &[StepId]) -> Self {
-        let mut walk = Walk { graph, label, waiting: BinaryHeap::new(), seen: HashSet::new(), forked: false };
+        let mut walk = Walk { graph, label, waiting: BinaryHeap::new(), seen: HashSet::new(), blocked: false, forked: false };
         walk.wait_for(from);
         walk
     }
 
     fn wait_for(&mut self, steps: &[StepId]) {
         for &s in steps {
-            // One not here yet ends its branch: it's named by one that is.
-            if self.graph.has_step(s) && self.seen.insert(s) {
+            if !self.graph.has_step(s) {
+                let lost = &self.graph.steps.lost;
+                self.blocked |= !lost.iter().any(|(a, ends)| *a == s.agent && ends.contains(&s.end));
+            } else if self.seen.insert(s) {
                 let (lamport, (name, _)) = self.graph.stamp(self.graph.end_of(s));
                 self.waiting.push((lamport, name, s.end, s));
             }
@@ -180,9 +188,13 @@ impl<'a> Walk<'a> {
         self.forked |= self.waiting.len() > 1;
     }
 
-    /// The next step. Those before it are visited only if
-    /// [`past`](Self::past) says so.
+    /// The next step: none if one that isn't here yet might come before
+    /// it. Those before it are visited only if [`past`](Self::past) says
+    /// so.
     fn next(&mut self) -> Option<StepId> {
+        if self.blocked {
+            return None;
+        }
         self.waiting.pop().map(|w| w.3)
     }
 
@@ -193,6 +205,21 @@ impl<'a> Walk<'a> {
 }
 
 impl Graph {
+    /// The last events of steps that others name as before them, whose ends
+    /// aren't here: a step's end can come after its events, and be lost.
+    pub(crate) fn steps_awaited(&self) -> impl Iterator<Item = Span> + '_ {
+        let of = |s: &StepId| Span::new(self.agent_name(s.agent), s.end..s.end + 1);
+        self.steps.awaited.iter().map(move |(s, _)| of(s))
+    }
+
+    /// Notes that the end of the step at `end` can't be got: undo stops
+    /// there, rather than waiting for it.
+    pub(crate) fn without_steps(&mut self, span: &Span) {
+        if let Some(agent) = self.agent_by_name(&span.writer) {
+            self.steps.lost.push((agent, span.from..span.to));
+        }
+    }
+
     /// Whether step `s` is here.
     pub(crate) fn has_step(&self, s: StepId) -> bool {
         self.step_ends[s.agent.index()].contains(&s.end)
@@ -388,7 +415,7 @@ impl Graph {
             }
             walk.past(s);
         }
-        found
+        found.filter(|_| !walk.blocked)
     }
 
     /// Whether step `later` came after `s`, along the same chain.

@@ -3,6 +3,7 @@
 //! latest, so the later of two moves at once wins, and an undo of a move
 //! wins over a move made since.
 
+use currens::chunk::{self, Inbox};
 use currens::{Accountant, AgentId, ContainerKind, Lv, OpLog, Value};
 use proptest::prelude::*;
 
@@ -117,13 +118,13 @@ impl Replica {
 
     /// What `other` has that this one doesn't, as a chunk of just that.
     fn pull_from(&mut self, other: &Replica) {
-        let missing = other.log.view().missing(&self.log.view().summary());
-        if missing.is_empty() {
+        let (mine, _) = chunk::label(&self.log.view().known_chunk(&[])).unwrap();
+        let new = other.log.view().chunks_since(&[], Some(&mine), chunk::LIMIT);
+        if new.is_empty() {
             return;
         }
-        let mut bytes = Vec::new();
-        other.log.view().encode_events(&missing, &mut bytes);
-        self.log.decode_chunk(&bytes).expect("a chunk decodes");
+        let got = Inbox::default().receive(&mut self.log, &new.concat()).expect("good chunks");
+        assert_eq!((got.held, got.refused), (0, 0));
         self.caught_up();
     }
 }

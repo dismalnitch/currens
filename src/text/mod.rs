@@ -129,7 +129,7 @@ pub struct Step {
     pub action: Option<Action>,
 }
 
-/// What came of a message.
+/// What came of some chunks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[must_use = "it says what changed, to redraw, and holds the reply to send back"]
 pub struct Received {
@@ -138,6 +138,9 @@ pub struct Received {
     /// What changed: in the text, and anywhere else in the document. Its
     /// `send` is `None`: nothing was made here.
     pub changes: Changes,
+    /// How many chunks were whole but don't hold what they say, and were
+    /// dropped: something that makes chunks is at fault.
+    pub refused: usize,
 }
 
 /// Why an edit couldn't be made. Nothing changes.
@@ -192,11 +195,6 @@ pub enum TextError {
     NotAHeadingLevel(u8),
 }
 
-/// Why a message couldn't be read: damaged, or not one of ours. Nothing
-/// changes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BadMessage;
-
 /// Why a file couldn't be opened.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpenError {
@@ -243,14 +241,6 @@ impl fmt::Display for TextError {
 }
 
 impl std::error::Error for TextError {}
-
-impl fmt::Display for BadMessage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "a damaged or foreign message")
-    }
-}
-
-impl std::error::Error for BadMessage {}
 
 impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

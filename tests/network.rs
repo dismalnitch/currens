@@ -1,7 +1,7 @@
 //! Peers syncing over a bad network: messages dropped, duplicated, delayed
-//! and delivered in any order, plus garbage. Each peer only ever sends its
-//! summary, or a chunk of what another is missing; a chunk that arrives
-//! before what it needs fails whole and comes again later.
+//! and delivered in any order, plus garbage. Each peer only ever says which
+//! edits it has, or sends chunks of what another is missing; a chunk that
+//! arrives before what it follows is held until that comes.
 //!
 //! After every step, each peer's document is checked against the
 //! reference's checkout of its version, and its identities against the
@@ -9,7 +9,7 @@
 //! until nothing new), every peer must have the same events and the same
 //! document.
 
-use currens::sync::Message;
+use currens::chunk::Inbox;
 use currens::{Identities, Lv, Op, OpLog, reference};
 use proptest::prelude::*;
 
@@ -75,6 +75,9 @@ struct Peer {
     log: OpLog<char>,
     doc: Vec<char>,
     ids: Identities,
+    inbox: Inbox,
+    /// The most bytes a chunk of its has: each peer's own.
+    limit: usize,
 }
 
 impl Peer {
@@ -92,6 +95,12 @@ fn lineage(log: &OpLog<char>) -> std::collections::BTreeSet<((String, u64), (Str
     (0..log.len())
         .filter_map(|lv| log.view().source(lv).map(|s| (name(lv), name(s))))
         .collect()
+}
+
+/// How many of each writer's events a log has.
+fn had(log: &OpLog<char>) -> std::collections::BTreeSet<currens::chunk::Span> {
+    let known = log.view().known_chunk(&[]);
+    currens::chunk::label(&known).unwrap().0.edits.into_iter().collect()
 }
 
 fn frac(len: usize, f: u16) -> usize {
@@ -122,34 +131,24 @@ fn verify(peer: &Peer) -> Result<(), String> {
     Ok(())
 }
 
-/// Delivers `msg` to peer `to` from peer `from`: answers a summary, applies
-/// a chunk. Returns the reply, if any.
-fn deliver(peers: &mut [Peer], from: usize, to: usize, msg: &Msg) -> Option<(usize, usize, Msg)> {
+/// Delivers `msg` to peer `to` from peer `from`: answers one that says what
+/// `from` has, takes in one of edits. Returns the replies.
+fn deliver(peers: &mut [Peer], from: usize, to: usize, msg: &Msg) -> Vec<(usize, usize, Msg)> {
     let peer = &mut peers[to];
+    let (before, len) = (peer.version(), peer.log.len());
     // Damaged on the way: refused, and nothing changes.
-    let Ok(msg) = Message::decode(msg) else {
-        return None;
+    let Ok(arrived) = peer.inbox.receive(&mut peer.log, msg) else {
+        assert_eq!(peer.log.len(), len, "a refused chunk adds nothing");
+        return Vec::new();
     };
-    match msg {
-        Message::Summary(theirs) => {
-            let missing = peer.log.view().missing(&theirs);
-            if missing.is_empty() {
-                return None;
-            }
-            let mut chunk = Vec::new();
-            peer.log.view().encode_events(&missing, &mut chunk);
-            Some((to, from, Message::Events(chunk).encode()))
-        }
-        Message::Events(chunk) => {
-            let before = peer.version();
-            let len = peer.log.len();
-            match peer.log.decode_chunk(&chunk) {
-                Ok(_) => catch_up(peer, &before),
-                Err(_) => assert_eq!(peer.log.len(), len, "a refused chunk adds nothing"),
-            }
-            None
-        }
-    }
+    assert_eq!(arrived.refused, 0);
+    catch_up(peer, &before);
+    arrived
+        .known
+        .iter()
+        .flat_map(|theirs| peer.log.view().chunks_since(&[], Some(theirs), peer.limit))
+        .map(|chunk| (to, from, chunk))
+        .collect()
 }
 
 fn run(n: usize, acts: &[Act]) -> Result<(), String> {
@@ -159,6 +158,8 @@ fn run(n: usize, acts: &[Act]) -> Result<(), String> {
             log: OpLog::new(),
             doc: Vec::new(),
             ids: Identities::new(),
+            inbox: Inbox::default(),
+            limit: 150 << (2 * i),
         })
         .collect();
     // In flight: (from, to, message).
@@ -227,16 +228,17 @@ fn run(n: usize, acts: &[Act]) -> Result<(), String> {
             }
             Act::Gossip { p, to } => {
                 if p != to {
-                    queue.push((p, to, Message::Summary(peers[p].log.view().summary()).encode()));
+                    queue.push((p, to, peers[p].log.view().known_chunk(&[])));
                 }
                 vec![]
             }
             Act::Push { p, to, k } => {
                 let log = &peers[p].log;
                 if p != to && !log.is_empty() {
-                    let mut chunk = Vec::new();
-                    log.view().encode_chunk(log.len().saturating_sub(k)..log.len(), &mut chunk);
-                    queue.push((p, to, Message::Events(chunk).encode()));
+                    let latest = log.len().saturating_sub(k)..log.len();
+                    for chunk in log.view().chunks(&[], &[latest], peers[p].limit) {
+                        queue.push((p, to, chunk));
+                    }
                 }
                 vec![]
             }
@@ -245,9 +247,8 @@ fn run(n: usize, acts: &[Act]) -> Result<(), String> {
                     vec![]
                 } else {
                     let (from, to, msg) = queue.remove(frac(queue.len() - 1, pick));
-                    if let Some(reply) = deliver(&mut peers, from, to, &msg) {
-                        queue.push(reply);
-                    }
+                    let replies = deliver(&mut peers, from, to, &msg);
+                    queue.extend(replies);
                     vec![to]
                 }
             }
@@ -295,23 +296,21 @@ fn run(n: usize, acts: &[Act]) -> Result<(), String> {
     // The network heals: every message in flight arrives, then everyone
     // gossips with everyone until nothing new moves.
     for (from, to, msg) in std::mem::take(&mut queue) {
-        if let Some(reply) = deliver(&mut peers, from, to, &msg) {
-            queue.push(reply);
-        }
+        let replies = deliver(&mut peers, from, to, &msg);
+        queue.extend(replies);
     }
     for round in 0.. {
         let before: Vec<usize> = peers.iter().map(|p| p.log.len()).collect();
         for (p, peer) in peers.iter().enumerate() {
             for to in 0..n {
                 if p != to {
-                    queue.push((p, to, Message::Summary(peer.log.view().summary()).encode()));
+                    queue.push((p, to, peer.log.view().known_chunk(&[])));
                 }
             }
         }
         while let Some((from, to, msg)) = queue.pop() {
-            if let Some(reply) = deliver(&mut peers, from, to, &msg) {
-                queue.push(reply);
-            }
+            let replies = deliver(&mut peers, from, to, &msg);
+            queue.extend(replies);
         }
         let after: Vec<usize> = peers.iter().map(|p| p.log.len()).collect();
         if after == before {
@@ -323,7 +322,10 @@ fn run(n: usize, acts: &[Act]) -> Result<(), String> {
     }
     for peer in &peers {
         verify(peer).map_err(|e| format!("healed: {e}"))?;
-        if peer.log.view().summary() != peers[0].log.view().summary() {
+        if !peer.inbox.needs(peer.log.view()).is_empty() || peer.inbox.is_waiting() {
+            return Err(format!("{} still waits for something", peer.name));
+        }
+        if had(&peer.log) != had(&peers[0].log) {
             return Err(format!(
                 "{} has different events from {}",
                 peer.name, peers[0].name
@@ -392,56 +394,4 @@ fn a_gap_in_an_agents_events_is_refused() {
     let mut other: OpLog<char> = OpLog::new();
     assert!(other.decode_chunk(&chunk).is_err());
     assert!(other.is_empty());
-}
-
-proptest! {
-    /// What `missing` gives is exactly what the other side lacks: every
-    /// event at or past its count of that agent, and nothing else.
-    #[test]
-    fn missing_is_exact(acts in acts(3), cut in prop::collection::vec(any::<u16>(), 3)) {
-        // A log with several agents' events, from a run of the network.
-        let mut log: OpLog<char> = OpLog::new();
-        let names = ["p0", "p1", "p2"];
-        let mut versions: Vec<Vec<Lv>> = vec![Vec::new(); 3];
-        for act in &acts {
-            if let Act::Insert { p, at, n } = *act {
-                let agent = log.agent(names[p]);
-                let v = log.union(&versions[p], &[]);
-                let len = log.view().checkout(&v).len();
-                versions[p] = log.add_insert(None, agent, &v, frac(len, at), (0..n).map(|_| 'x'));
-            }
-        }
-        // Another replica's summary: a prefix of each agent's events.
-        let mine = log.view().summary();
-        let mut kept = Vec::new();
-        for (k, name) in names.iter().enumerate() {
-            let have = mine.count(name);
-            let take = (have as u128 * cut[k] as u128 / u16::MAX as u128) as u64;
-            kept.push((*name, take));
-        }
-        let theirs = summary_of(&kept);
-        let spans = log.view().missing(&theirs);
-        let sent: Vec<Lv> = spans.iter().flat_map(|s| s.clone()).collect();
-        let want: Vec<Lv> = (0..log.len())
-            .filter(|&lv| {
-                let e = log.view().event(lv);
-                e.seq >= theirs.count(log.agent_name(e.agent))
-            })
-            .collect();
-        prop_assert_eq!(sent, want);
-    }
-}
-
-/// A summary saying how many events of each agent: built by decoding, the
-/// way one arrives.
-fn summary_of(counts: &[(&str, u64)]) -> currens::sync::Summary {
-    use currens::codec::{Codec, put_str, put_usize, put_varint};
-    let mut bytes = Vec::new();
-    let counts: Vec<_> = counts.iter().filter(|(_, n)| *n > 0).collect();
-    put_usize(&mut bytes, counts.len());
-    for (name, n) in counts {
-        put_str(&mut bytes, name);
-        put_varint(&mut bytes, *n);
-    }
-    currens::sync::Summary::decode(&mut &bytes[..]).unwrap()
 }

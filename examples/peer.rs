@@ -4,7 +4,7 @@
 //! moving a stretch), a few milliseconds apart, keeping its document and
 //! books as a real replica does: local edits made on the document and
 //! [`record`](Accountant::record)ed, the other side's [`merge`](Accountant::merge)d
-//! and applied. All the while each sends its summary, and answers the
+//! and applied. All the while each says which edits it has, and answers the
 //! other's with what it's missing.
 //!
 //! When both are done and have the same events, each checks its document
@@ -26,7 +26,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use currens::sync::{Message, Summary};
+use currens::chunk::{self, Inbox, Label};
 use currens::{Accountant, OpLog, reference};
 
 /// What goes on the wire: a sync message; "I'm done typing"; and, once
@@ -115,7 +115,8 @@ fn main() {
     let mut merge_time = Duration::ZERO;
     let mut worst = Duration::ZERO;
     let (mut window_time, mut window_merges) = (Duration::ZERO, 0);
-    let mut theirs: Option<Summary> = None;
+    let mut theirs: Option<Label> = None;
+    let mut inbox = Inbox::default();
     let mut their_done = false;
     let mut sent_done = false;
     let mut their_hash: Option<u64> = None;
@@ -174,7 +175,7 @@ fn main() {
 
         // Tell the other side what we have, every few milliseconds.
         if last_summary.elapsed() >= Duration::from_millis(5) {
-            send(&mut out, SYNC, &Message::Summary(log.view().summary()).encode());
+            send(&mut out, SYNC, &log.view().known_chunk(&[]));
             last_summary = Instant::now();
         }
 
@@ -184,7 +185,7 @@ fn main() {
             send(&mut out, DONE, &[]);
             sent_done = true;
         }
-        if sent_done && their_done && !sent_hash && theirs.as_ref() == Some(&log.view().summary()) {
+        if sent_done && their_done && !sent_hash && theirs == chunk::label(&log.view().known_chunk(&[])).ok().map(|(l, _)| l) {
             send(&mut out, HASH, &hash(&doc).to_le_bytes());
             sent_hash = true;
         }
@@ -213,33 +214,26 @@ fn main() {
             their_hash = Some(u64::from_le_bytes(body[..8].try_into().unwrap()));
             continue;
         }
-        match Message::decode(&body).expect("a damaged message over TCP") {
-            Message::Summary(s) => {
-                let missing = log.view().missing(&s);
-                theirs = Some(s);
-                if !missing.is_empty() {
-                    let mut chunk = Vec::new();
-                    log.view().encode_events(&missing, &mut chunk);
-                    send(&mut out, SYNC, &Message::Events(chunk).encode());
-                }
+        let before = log.len();
+        let arrived = inbox.receive(&mut log, &body).expect("damaged over TCP");
+        for label in arrived.known {
+            for chunk in log.view().chunks_since(&[], Some(&label), chunk::LIMIT) {
+                send(&mut out, SYNC, &chunk);
             }
-            Message::Events(chunk) => {
-                chunks += 1;
-                if log.decode_chunk(&chunk).is_err() {
-                    // Arrived before what it needs: it comes again.
-                    continue;
-                }
-                let t = Instant::now();
-                let v = log.version().to_vec();
-                let changes = books.merge(log.view(), &v);
-                for change in changes {
-                    change.apply(&mut doc);
-                }
-                let took = t.elapsed();
-                merge_time += took;
-                worst = worst.max(took);
-                merges += 1;
+            theirs = Some(label);
+        }
+        if log.len() > before {
+            chunks += 1;
+            let t = Instant::now();
+            let v = log.version().to_vec();
+            let changes = books.merge(log.view(), &v);
+            for change in changes {
+                change.apply(&mut doc);
             }
+            let took = t.elapsed();
+            merge_time += took;
+            worst = worst.max(took);
+            merges += 1;
         }
     }
 

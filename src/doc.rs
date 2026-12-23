@@ -25,9 +25,9 @@ use std::ops::Range;
 
 use meitar::{Measure, Plain};
 
-use crate::sync::Message;
+use crate::chunk::{self, ChunkError, Inbox, Span};
 use crate::text::{
-    Action, BadMessage, Changes, ContainerKind, Edit, ListId, MapId, OpenError, Piece, Received, Step, TextError,
+    Action, Changes, ContainerKind, Edit, ListId, MapId, OpenError, Piece, Received, Step, TextError,
     TextId, TextMut, TextRef, TextState, TreeId, Value,
 };
 use crate::oplog::Kind;
@@ -49,6 +49,10 @@ pub struct Doc<M: Measure = Plain> {
     /// Whether the document has a file it appends to ([`Doc::append`]):
     /// it was opened from one, or has started one.
     in_file: bool,
+    /// The document's id, and the chunks that came before what they follow.
+    inbox: Inbox,
+    /// The most bytes a chunk it gives out has.
+    limit: usize,
     /// Where the history was when the editor's outermost group began.
     group_from: Lv,
     /// The content: the text with no container. Its books are the
@@ -141,6 +145,8 @@ impl<M: Measure> Doc<M> {
             me,
             saved: 0,
             in_file: false,
+            inbox: Inbox::default(),
+            limit: chunk::LIMIT,
             group_from: 0,
             content: TextState::new(),
             has_content: false,
@@ -246,11 +252,9 @@ impl<M: Measure> Doc<M> {
         Ok((r, self.settle(fresh, None, true)))
     }
 
-    /// Events `events` as a message.
+    /// Events `events` as chunks, end to end.
     pub(crate) fn message(&self, events: Range<Lv>) -> Vec<u8> {
-        let mut chunk = Vec::new();
-        self.log.view().encode_chunk(events, &mut chunk);
-        Message::Events(chunk).encode()
+        self.log.view().chunks(self.id(), &[events], self.limit).concat()
     }
 
     /// Brings every container up to the log, for events from `fresh` on,
@@ -555,41 +559,99 @@ impl<M: Measure> Doc<M> {
         self.content.books.start_undo_in(self.log.view(), self.me, Some(label));
     }
 
-    /// A message saying what this replica has: send it to another, and it
-    /// answers with what this one is missing (and asks for what it is).
-    pub fn hello(&self) -> Vec<u8> {
-        Message::Summary(self.log.view().summary()).encode()
+    /// The document's id, as the app gave it ([`set_id`](Self::set_id)) or
+    /// the first chunk with one said: empty if neither has.
+    pub fn id(&self) -> &[u8] {
+        self.inbox.document()
     }
 
-    /// Takes a message from another replica: brings the document up to
-    /// date with what it has, and says what to send back and what changed.
-    /// A message that comes too early (before something it builds on)
-    /// changes nothing, and asks again.
-    pub fn receive(&mut self, message: &[u8]) -> Result<Received, BadMessage> {
-        let message = Message::decode(message).map_err(|_| BadMessage)?;
+    /// Gives the document an id: any bytes, the app's own. Every chunk it
+    /// gives out says it, and it takes in none that says another. Give it
+    /// before anything's given out. Whether it had none, or this one.
+    pub fn set_id(&mut self, id: &[u8]) -> bool {
+        if self.id().is_empty() {
+            self.inbox = Inbox::new(id);
+        }
+        self.id() == id
+    }
+
+    /// Asks for chunks of at most `bytes` bytes, for storage or a network
+    /// that takes no more: [`chunk::LIMIT`] otherwise, and at most. One
+    /// that has to be bigger than a very small limit is.
+    pub fn set_chunk_limit(&mut self, bytes: usize) {
+        self.limit = bytes.min(chunk::LIMIT);
+    }
+
+    /// Which edits this replica has, as a chunk: send it to another, and it
+    /// answers with what this one is missing (and asks for what it is). Or
+    /// keep it, as the point to give out what's new [since](Self::since).
+    pub fn hello(&self) -> Vec<u8> {
+        self.log.view().known_chunk(self.id())
+    }
+
+    /// Everything that's happened since `point`, a [`hello`](Self::hello)
+    /// of this replica's or another's, as chunks: all of it, if `point` is
+    /// empty.
+    pub fn since(&self, point: &[u8]) -> Result<Vec<Vec<u8>>, ChunkError> {
+        let point = if point.is_empty() {
+            None
+        } else {
+            let (label, _) = chunk::label(point)?;
+            if label.holds != chunk::Holds::Known {
+                return Err(ChunkError::Malformed);
+            }
+            if !chunk::is_of(&mut self.id().to_vec(), &label) {
+                return Err(ChunkError::WrongDocument);
+            }
+            Some(label)
+        };
+        Ok(self.log.view().chunks_since(self.id(), point.as_ref(), self.limit))
+    }
+
+    /// Takes in chunks, one or any number placed end to end, from another
+    /// replica or the app's storage, in any order: brings the document up
+    /// to date with them, and says what to send back and what changed. One
+    /// that comes before what it follows changes nothing yet: it's
+    /// [held](Self::unmerged), and what it [needs](Self::needs) asked for.
+    /// An error means nothing was taken in.
+    pub fn receive(&mut self, chunks: &[u8]) -> Result<Received, ChunkError> {
         let mut out = Received::default();
-        match message {
-            Message::Summary(theirs) => {
-                let missing = self.log.view().missing(&theirs);
-                if !missing.is_empty() {
-                    let mut chunk = Vec::new();
-                    self.log.view().encode_events(&missing, &mut chunk);
-                    out.reply.push(Message::Events(chunk).encode());
-                }
-                if !self.log.view().summary().covers(&theirs) {
-                    out.reply.push(self.hello());
-                }
-            }
-            Message::Events(chunk) => {
-                let fresh = self.log.len();
-                if self.log.decode_chunk(&chunk).is_err() {
-                    out.reply.push(self.hello());
-                    return Ok(out);
-                }
-                out.changes = self.settle(fresh, None, false);
-            }
+        let fresh = self.log.len();
+        let arrived = self.inbox.receive(&mut self.log, chunks)?;
+        out.refused = arrived.refused;
+        out.changes = self.settle(fresh, None, false);
+        let mut ask = arrived.held > 0 && self.inbox.is_waiting();
+        for theirs in &arrived.known {
+            out.reply.extend(self.log.view().chunks_since(self.id(), Some(theirs), self.limit));
+            ask |= !self.log.view().summary().covers(&theirs.summary());
+        }
+        if ask {
+            out.reply.push(self.hello());
         }
         Ok(out)
+    }
+
+    /// The edits this document needs and doesn't have: those that chunks
+    /// already here follow, and the ends of steps undo would come to. Get
+    /// them however suits, and [`receive`](Self::receive) them: from
+    /// storage, [`chunk::answering`] picks the chunks. More than was asked
+    /// for is fine. If they can't be had, say so
+    /// ([`cant_get`](Self::cant_get)).
+    pub fn needs(&self) -> Vec<Span> {
+        self.inbox.needs(self.log.view())
+    }
+
+    /// Says that `edits` can't be had: they're not asked for again. Edits
+    /// that follow them stay [unmerged](Self::unmerged), and are merged if
+    /// they come after all.
+    pub fn cant_get(&mut self, edits: &[Span]) {
+        self.inbox.cant_get(&mut self.log, edits);
+    }
+
+    /// Edits that are here but not in the document, as what they follow
+    /// isn't: they're merged when it comes.
+    pub fn unmerged(&self) -> Vec<Span> {
+        self.inbox.held()
     }
 
     /// Appends a save to `file` (begin with an empty `Vec`): whatever

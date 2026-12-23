@@ -5,7 +5,8 @@
 //! only from the edits the replica hands back, as an editor's layout
 //! would be. It must always read as the text does.
 
-use currens::text::{Anchor, BadMessage, Edit, Doc, TextError};
+use currens::chunk::ChunkError;
+use currens::text::{Anchor, Edit, Doc, TextError};
 use proptest::prelude::*;
 
 /// A replica and its editor's copy of the text.
@@ -343,8 +344,8 @@ fn a_bad_message_changes_nothing() {
     a.apply(e.content);
     let mut m = a.text.hello();
     m[2] ^= 0xff;
-    assert_eq!(a.text.receive(&m), Err(BadMessage));
-    assert_eq!(a.text.receive(b"nonsense"), Err(BadMessage));
+    assert_eq!(a.text.receive(&m), Err(ChunkError::NotAChunk));
+    assert_eq!(a.text.receive(b"nonsense"), Err(ChunkError::NotAChunk));
     assert_eq!(a.text.content().unwrap().to_string(), "hi");
 }
 

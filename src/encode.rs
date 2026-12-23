@@ -117,6 +117,7 @@ use crate::codec::{
 };
 
 use crate::oplog::Log;
+use crate::chunk::Had;
 use crate::fast::{FastMap, FastSet};
 use crate::steps::{StepId, StepKind, StepNote};
 use crate::oplog::{AgentId, Kind, Lv, Op, OpLog, RunOp, normalize};
@@ -141,7 +142,7 @@ const BACKSPACE: u64 = 12;
 // | step                    | writes              | reads               |
 // |-------------------------|---------------------|---------------------|
 // | the whole chunk         | `encode_events`     | `parse_chunk`       |
-// | users and agents        | `put_agents`        | `get_agents`        |
+// | users and agents        | `put_agents`        | `get_names`         |
 // | one run                 | `Writer::put_run`   | `get_run`           |
 // | a run's seq             | `Seqs::put`         | `Seqs::get`         |
 // | one reference           | `Writer::put_ref`   | `get_ref`           |
@@ -258,6 +259,30 @@ type Piece = (usize, Range<Lv>);
 struct AgentTable {
     agents: Vec<AgentId>,
     index: FastMap<AgentId, usize>,
+    /// How many of each agent's events what the chunk refers to outside
+    /// it takes.
+    follows: FastMap<AgentId, u64>,
+}
+
+/// Who a chunk names: its agents, and the user each writes for, if known.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Names {
+    pub(crate) names: Vec<String>,
+    pub(crate) users: Vec<Option<String>>,
+}
+
+/// A chunk of events in parts, for the label before its contents (see
+/// `chunk.rs`).
+pub(crate) struct Parts {
+    /// The users and agents, written.
+    pub(crate) names: Vec<u8>,
+    /// Which of each agent's events there are.
+    pub(crate) edits: Vec<Had>,
+    /// How many of each agent's events must be there first, beside its own
+    /// before those.
+    pub(crate) follows: Vec<(usize, u64)>,
+    /// All the rest: the runs, containers and steps.
+    pub(crate) contents: Vec<u8>,
 }
 
 impl AgentTable {
@@ -331,9 +356,15 @@ impl<T: Clone + Codec> OpLog<T> {
     /// Everything is checked first: if the chunk is malformed, or refers
     /// to events this log doesn't have, nothing is added.
     pub fn decode_chunk(&mut self, mut bytes: &[u8]) -> Result<usize, DecodeError> {
-        let input = &mut bytes;
-        let Parsed { names, users, runs, table, labels, steps } = parse_chunk::<T>(input)?;
-        let mut planner = Planner::new(self.view(), &names, table);
+        let names = get_names(&mut bytes)?;
+        self.decode_contents(&names, bytes)
+    }
+
+    /// [`decode_chunk`](Self::decode_chunk), what comes after its names.
+    pub(crate) fn decode_contents(&mut self, names: &Names, contents: &[u8]) -> Result<usize, DecodeError> {
+        let Names { names, users } = names;
+        let Parsed { runs, table, labels, steps } = parse_contents::<T>(contents, names.len())?;
+        let mut planner = Planner::new(self.view(), names, table);
         let mut planned = Vec::new();
         for run in runs {
             planned.extend(planner.plan_run(run)?);
@@ -346,10 +377,10 @@ impl<T: Clone + Codec> OpLog<T> {
         }
         let next = planner.next;
         let added = next - self.len();
-        self.apply(&names, planned);
+        self.apply(names, planned);
         debug_assert_eq!(self.len(), next, "planned numbering");
         // Who each writes for first: it says whose steps they are.
-        for (name, user) in names.iter().zip(&users) {
+        for (name, user) in names.iter().zip(users) {
             if let Some(user) = user {
                 let id = self.agent(name);
                 self.set_user(id, user);
@@ -440,6 +471,13 @@ impl<'a, T: Clone + Codec> Log<'a, T> {
     /// number. For one span, the same bytes as
     /// [`encode_chunk`](Self::encode_chunk).
     pub fn encode_events(&self, spans: &[Range<Lv>], out: &mut Vec<u8>) {
+        let parts = self.encode_parts(spans);
+        out.extend_from_slice(&parts.names);
+        out.extend_from_slice(&parts.contents);
+    }
+
+    /// [`encode_events`](Self::encode_events), in parts.
+    pub(crate) fn encode_parts(&self, spans: &[Range<Lv>]) -> Parts {
         let spans = Spans::new(spans, self.len());
         let pieces = self.pieces(&spans);
         let mut agents = self.chunk_agents(&pieces, &spans);
@@ -460,7 +498,10 @@ impl<'a, T: Clone + Codec> Log<'a, T> {
                 containers.name(c);
             }
         }
-        self.put_agents(out, &agents.agents);
+        let mut names = Vec::new();
+        self.put_agents(&mut names, &agents.agents);
+        let mut contents = Vec::new();
+        let out = &mut contents;
         put_usize(out, pieces.len());
         let writer = Writer {
             log: self.view(),
@@ -483,6 +524,27 @@ impl<'a, T: Clone + Codec> Log<'a, T> {
         if !steps.is_empty() {
             self.put_steps(out, &steps, &agents);
         }
+        // Each agent's events are in order, so its pieces join up unless
+        // some between them were left out.
+        let mut edits: Vec<Had> = Vec::new();
+        for (r, range) in &pieces {
+            let run = self.run(*r);
+            let agent = agents.index[&run.agent];
+            let from = run.seq + (range.start - run.start) as u64;
+            let n = range.len() as u64;
+            let ended = self.step_ends[run.agent.index()].contains(&(from + n - 1));
+            match edits.iter_mut().rev().find(|e| e.0 == agent) {
+                Some(e) if e.1 + e.2 == from => (e.2, e.3) = (e.2 + n, ended),
+                _ => edits.push((agent, from, n, ended)),
+            }
+        }
+        let first = |agent: usize| edits.iter().find(|e| e.0 == agent).map_or(0, |e| e.1);
+        let follows = agents.agents.iter().enumerate().filter_map(|(i, a)| {
+            let n = *agents.follows.get(a)?;
+            (n > first(i)).then_some((i, n))
+        });
+        let follows = follows.collect();
+        Parts { names, edits, follows, contents }
     }
 
     /// The step ends of the chunk's events (and the one just before each
@@ -661,7 +723,10 @@ impl<'a, T: Clone + Codec> Log<'a, T> {
             agents.name(run.agent);
             let mut outside = |lv: Lv| {
                 if spans.index(lv).is_none() {
-                    agents.name(self.run_of(lv).agent);
+                    let run = self.run_of(lv);
+                    agents.name(run.agent);
+                    let n = agents.follows.entry(run.agent).or_default();
+                    *n = (*n).max(run.seq + (lv - run.start) as u64 + 1);
                 }
             };
             for p in self.piece_parents(*r, range.start) {
@@ -715,7 +780,7 @@ impl<'a, T: Clone + Codec> Log<'a, T> {
     }
 
     /// Writes the users, then the agents: each name, and its user.
-    fn put_agents(&self, out: &mut Vec<u8>, agents: &[AgentId]) {
+    pub(crate) fn put_agents(&self, out: &mut Vec<u8>, agents: &[AgentId]) {
         let mut users: Vec<&str> = Vec::new();
         for user in agents.iter().filter_map(|&a| self.user(a)) {
             if !users.contains(&user) {
@@ -1488,9 +1553,6 @@ impl<'a, T: Clone> Planner<'a, T> {
 
 /// A chunk as read.
 struct Parsed<T> {
-    /// Its agents' names, and the user each writes for.
-    names: Vec<String>,
-    users: Vec<Option<String>>,
     runs: Vec<RawRun<T>>,
     table: Vec<TableRef>,
     labels: Vec<String>,
@@ -1532,10 +1594,10 @@ enum TableRef {
     Before { agent: usize, seq: u64 },
 }
 
-/// Reads a chunk's agents and runs. Mirrors
-/// [`encode_events`](OpLog::encode_events).
-fn parse_chunk<T: Codec>(input: &mut &[u8]) -> Result<Parsed<T>, DecodeError> {
-    let (names, users) = get_agents(input)?;
+/// Reads a chunk's runs, containers and steps: all but its names, of which
+/// there are `agents`. Mirrors [`Log::encode_parts`].
+fn parse_contents<T: Codec>(mut contents: &[u8], agents: usize) -> Result<Parsed<T>, DecodeError> {
+    let input = &mut contents;
     let n = get_usize(input)?;
     let mut runs = Vec::with_capacity(n.min(input.len()));
     let mut seqs = Seqs::default();
@@ -1547,11 +1609,11 @@ fn parse_chunk<T: Codec>(input: &mut &[u8]) -> Result<Parsed<T>, DecodeError> {
     } else {
         Vec::new()
     };
-    let (labels, steps) = if input.is_empty() { Default::default() } else { get_steps(input, names.len())? };
+    let (labels, steps) = if input.is_empty() { Default::default() } else { get_steps(input, agents)? };
     if !input.is_empty() {
         return Err(DecodeError::Invalid("bytes after the chunk"));
     }
-    Ok(Parsed { names, users, runs, table, labels, steps })
+    Ok(Parsed { runs, table, labels, steps })
 }
 
 /// Reads the container table (#69). Mirrors [`Writer::put_table_ref`].
@@ -1611,7 +1673,8 @@ pub(crate) fn dump_chunk<T: Codec + serde::Serialize>(
     mut body: &[u8],
 ) -> Result<serde_json::Value, DecodeError> {
     use serde_json::{Value, json};
-    let Parsed { names, users, runs, table, labels, steps } = parse_chunk::<T>(&mut body)?;
+    let Names { names, users } = get_names(&mut body)?;
+    let Parsed { runs, table, labels, steps } = parse_contents::<T>(body, names.len())?;
     let name = |agent: usize| {
         names
             .get(agent)
@@ -1832,7 +1895,7 @@ fn get_steps(input: &mut &[u8], agents: usize) -> Result<RawSteps, DecodeError> 
 
 /// Reads the users and the agents: the names, and each one's user. Mirrors
 /// [`Log::put_agents`].
-fn get_agents(input: &mut &[u8]) -> Result<(Vec<String>, Vec<Option<String>>), DecodeError> {
+pub(crate) fn get_names(input: &mut &[u8]) -> Result<Names, DecodeError> {
     let known = (0..get_usize(input)?)
         .map(|_| Ok(get_str(input)?.to_string()))
         .collect::<Result<Vec<_>, DecodeError>>()?;
@@ -1846,7 +1909,7 @@ fn get_agents(input: &mut &[u8]) -> Result<(Vec<String>, Vec<Option<String>>), D
             u => Some(known.get(u - 1).ok_or(DecodeError::Invalid("a user the chunk doesn't have"))?.clone()),
         });
     }
-    Ok((names, users))
+    Ok(Names { names, users })
 }
 
 /// Reads one run. Mirrors [`Writer::put_run`].
