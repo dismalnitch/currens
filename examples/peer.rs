@@ -27,7 +27,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use currens::sync::{Message, Summary};
-use currens::{Accountant, OpLog, copies};
+use currens::{Accountant, OpLog, reference};
 
 /// What goes on the wire: a sync message; "I'm done typing"; and, once
 /// both are done and have the same events, the document's hash.
@@ -136,7 +136,10 @@ fn main() {
                     to = from;
                 }
                 if to != from && to != from + n {
-                    let v = log.add_move(None, me, books.version(), from..from + n, to);
+                    let items: Vec<_> = (from..from + n).map(|p| books.identities().item(p)).collect();
+                    let at = if to > from { to - n } else { to };
+                    let v = log.add_delete(None, me, books.version(), from..from + n);
+                    let v = log.add_paste(None, me, &v, at, &items);
                     for change in books.merge(log.view(), &v) {
                         change.apply(&mut doc);
                     }
@@ -247,7 +250,7 @@ fn main() {
     let fresh = log.view().checkout(&v) == doc;
     // The reference is slow (cubic): only when asked, with REF=1.
     let t = Instant::now();
-    let refd = std::env::var("REF").is_err() || copies::checkout(log.view(), &v) == doc;
+    let refd = std::env::var("REF").is_err() || reference::checkout(log.view(), &v) == doc;
     let ref_time = t.elapsed();
     println!(
         "{name}: {made} edits ({moves} moves), {} events in the log, {} chars in the document",

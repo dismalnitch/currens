@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use currens::copies;
+use currens::reference;
 use currens::{Accountant, AgentId, Change, Lv, Op, OpLog};
 use proptest::prelude::*;
 
@@ -51,8 +51,13 @@ impl Writer {
         self.merge(log, &v);
     }
 
+    /// Moves `range` to `to`, as the editor does: deletes it, and pastes
+    /// it there.
     fn move_range(&mut self, log: &mut OpLog<char>, range: std::ops::Range<usize>, to: usize) {
-        let v = log.add_move(None, self.me, self.books.version(), range, to);
+        let items: Vec<Lv> = range.clone().map(|p| self.books.identities().item(p)).collect();
+        let at = if to > range.start { to - range.len() } else { to };
+        let v = log.add_delete(None, self.me, self.books.version(), range);
+        let v = log.add_paste(None, self.me, &v, at, &items);
         self.merge(log, &v);
     }
 
@@ -104,7 +109,7 @@ fn a_typed_word_is_one_step() {
     assert_eq!(w.text(), "Hello world");
     assert!(!w.redo(&mut log));
     // And the reference agrees with the replica throughout.
-    assert_eq!(copies::checkout(log.view(), w.books.version()), w.doc);
+    assert_eq!(reference::checkout(log.view(), w.books.version()), w.doc);
 }
 
 #[test]
@@ -124,7 +129,7 @@ fn a_paste_over_a_selection_is_one_step() {
     assert!(w.undo(&mut log));
     assert_eq!(w.text(), "the big dog");
     // The same "big": its own items, back.
-    let ids = copies::identities(log.view(), w.books.version());
+    let ids = reference::identities(log.view(), w.books.version());
     assert_eq!(&ids[4..7], &[4, 5, 6]);
     assert!(w.redo(&mut log));
     assert_eq!(w.text(), "the small dog");
@@ -149,7 +154,7 @@ fn a_two_event_section_move_is_one_step() {
     assert_eq!(w.text(), "AaaBbbCcc");
     assert!(w.redo(&mut log));
     assert_eq!(w.text(), "CccBbbAaa");
-    assert_eq!(copies::checkout(log.view(), w.books.version()), w.doc);
+    assert_eq!(reference::checkout(log.view(), w.books.version()), w.doc);
 }
 
 #[test]
@@ -159,12 +164,8 @@ fn a_step_that_undoes_itself_inside_reverses_to_nothing() {
     log.begin_group(w.me);
     w.type_at(&mut log, 0, "abcdef");
     log.end_group(w.me);
-    // A move and its undo, a delete and its undelete: one step.
+    // A delete and its undelete: one step.
     log.begin_group(w.me);
-    w.move_range(&mut log, 0..2, 6);
-    let m = log.version()[0];
-    let v = log.add_undo(w.me, w.books.version(), [m]);
-    w.merge(&log, &v);
     w.delete(&mut log, 1..2);
     let d = log.version()[0];
     let v = log.add_undo(w.me, w.books.version(), [d]);
@@ -254,7 +255,7 @@ fn the_timeline_steps_a_group_at_a_time() {
     let timeline = log.timeline();
     let texts: Vec<String> = timeline
         .iter()
-        .map(|v| copies::checkout(log.view(), v).into_iter().collect())
+        .map(|v| reference::checkout(log.view(), v).into_iter().collect())
         .collect();
     // Steps in the order of their last events: B's "xy" (typed before
     // A's "de") comes first, though B ended it later. B typed it without
@@ -372,7 +373,7 @@ fn describe(log: &OpLog<char>) -> String {
 
 /// The items live at `v`.
 fn live(log: &OpLog<char>, v: &[Lv]) -> BTreeSet<Lv> {
-    copies::identities(log.view(), v).into_iter().collect()
+    reference::identities(log.view(), v).into_iter().collect()
 }
 
 proptest! {
@@ -440,12 +441,12 @@ proptest! {
                         prop_assert_eq!(e.agent, me);
                         match e.op {
                             Op::Delete { pos } => {
-                                touched.insert(copies::identities(log.view(), &e.parents)[pos]);
+                                touched.insert(reference::identities(log.view(), &e.parents)[pos]);
                             }
                             Op::Undelete { target } => {
                                 let d = log.view().event(target);
                                 let Op::Delete { pos } = d.op else { unreachable!() };
-                                touched.insert(copies::identities(log.view(), &d.parents)[pos]);
+                                touched.insert(reference::identities(log.view(), &d.parents)[pos]);
                             }
                             _ => {}
                         }
@@ -462,7 +463,7 @@ proptest! {
             }
             for w in &ws {
                 let v = w.books.version();
-                prop_assert_eq!(&w.doc, &copies::checkout(log.view(), v), "{} at {:?}\n{}", log.agent_name(w.me), v, describe(&log));
+                prop_assert_eq!(&w.doc, &reference::checkout(log.view(), v), "{} at {:?}\n{}", log.agent_name(w.me), v, describe(&log));
             }
         }
         let all = log.version().to_vec();

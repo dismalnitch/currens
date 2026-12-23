@@ -460,8 +460,7 @@ impl<M: Measure> Doc<M> {
     /// Undoes this writer's latest step that isn't undone, in every
     /// container it touched: what changed, or `None` if there's nothing to
     /// undo. Only the step's own effects are reversed: what other writers
-    /// did at the same time stays. Moved text goes back where it came from
-    /// (#30). The undo is a step of its own, in the history and sent to
+    /// did at the same time stays. Moved text goes back where it came from. The undo is a step of its own, in the history and sent to
     /// others like any edit.
     ///
     /// The undo and redo stacks are this replica's and aren't saved: after

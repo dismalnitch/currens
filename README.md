@@ -65,8 +65,7 @@ from another replica. What's on the text goes with it: anchors, sections
 (keeping their ids) and paragraph kinds, by a record of where the new text
 came from, so the editor can mark, diff or link moved text. Typing inside
 the range at the same moment stays where the text was, and text two
-writers moved at once shows twice. Range moves that keep identity are
-research (`--features range-moves`).
+writers moved at once shows twice.
 
 ### Wiring it into an editor
 

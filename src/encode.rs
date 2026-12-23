@@ -18,9 +18,7 @@
 //! op        = 0 insert:   pos, count, items (as a run: text is one UTF-8 string)
 //!             1 delete:   pos, count          (each removes the item at pos)
 //!             2 undo:     count, then each target, a ref: a delete
-//!                         (undone for good), a move, or an undo of a
-//!                         move (a redo) (#30), that its event saw (#9)
-//!             3 move:     pos, count, to   (one event: moves don't run)
+//!                         (undone for good) that its event saw (#9)
 //!             4 mark:     pos, level       (one event)
 //!             5 copy:     pos, count, then sources until their counts
 //!                         add up to count, each a ref and a count: a
@@ -53,6 +51,13 @@
 //!                         only with a list target. A new map among them
 //!                         (tag 9, kind 1) is a tree's node (#71), made by
 //!                         its insert; no other new container
+//!             10 tree:    flags, [node], [parent], key: a tree's move
+//!                         (#115), one event per run. Flags: 1 if it moves
+//!                         a node the tree has (a ref; else it makes one),
+//!                         plus 2 times where to: 0 the root, 1 under
+//!                         another node (a ref), 2 the trash. The key, its
+//!                         place among its siblings, is its digits' count,
+//!                         then each
 //!             (other kinds are reserved for other kinds of event)
 //! containers = only if a run has a target (#69): count, then each the
 //!             event that made the container, as a table ref
@@ -98,10 +103,8 @@
 //!
 //! Decoding checks everything before adding anything: every reference
 //! names an event this log has or the chunk brings, earlier than the event
-//! referring to it; an undo's target is a delete, a move, or an undo of a
-//! move. (Older readers refuse an undo of anything but a delete, so they
-//! refuse chunks that undo moves cleanly.) Events the log
-//! already has are skipped, so a chunk can be applied twice. Checking that
+//! referring to it; an undo's target is a delete. Events the log already
+//! has are skipped, so a chunk can be applied twice. Checking that
 //! an event's position fits its document is left to the walk (adversarial
 //! peers are M4's later work).
 
@@ -123,7 +126,6 @@ use crate::value::{ContainerKind, Value};
 const INSERT: u64 = 0;
 const DELETE: u64 = 1;
 const UNDO: u64 = 2;
-const MOVE: u64 = 3;
 const MARK: u64 = 4;
 const COPY: u64 = 5;
 const ASIDE: u64 = 6;
@@ -159,7 +161,6 @@ enum RawOp<T> {
     Insert { pos: usize, items: Vec<T> },
     Delete { pos: usize, len: usize },
     Undo { targets: Vec<Ref> },
-    Move { pos: usize, len: usize, to: usize },
     Mark { pos: usize, level: u8 },
     /// Sources as (the first, how many of its agent's from there).
     Copy { pos: usize, len: usize, sources: Vec<(Ref, usize)> },
@@ -201,8 +202,7 @@ impl<T> RawRun<T> {
             RawOp::Values { values, .. } => values.len(),
             RawOp::Delete { len, .. } | RawOp::Copy { len, .. } => *len,
             RawOp::Undo { targets } => targets.len(),
-            RawOp::Move { .. }
-            | RawOp::Mark { .. }
+            RawOp::Mark { .. }
             | RawOp::Aside(_)
             | RawOp::Set { .. }
             | RawOp::Remove { .. }
@@ -618,7 +618,6 @@ impl<'a, T: Clone + Codec> Log<'a, T> {
                         outside(t);
                     }
                 }
-                RunOp::Undo { target } => outside(target),
                 RunOp::Insert { .. } => {
                     for (source, _) in self.copy_sources(range.clone()) {
                         outside(source);
@@ -640,7 +639,6 @@ impl<'a, T: Clone + Codec> Log<'a, T> {
                             outside(t);
                         }
                     }
-                    RunOp::Undo { target } => outside(target),
                     _ => {}
                 },
                 RunOp::Set { value: Value::Ref(lv), .. } => outside(lv),
@@ -843,11 +841,6 @@ impl<T: Clone + Codec> Writer<'_, T> {
                     self.put_ref(out, undone + k, first);
                 }
             }
-            RunOp::Undo { target: undone } => {
-                self.put_tag(out, UNDO, target);
-                put_usize(out, 1);
-                self.put_ref(out, *undone, first);
-            }
             RunOp::Aside(aside) => {
                 self.put_tag(out, ASIDE, target);
                 ext::put_json(out, &self.aside_json(aside));
@@ -881,12 +874,6 @@ impl<T: Clone + Codec> Writer<'_, T> {
                 }
             }
             RunOp::List | RunOp::Foreign => unreachable!("a placeholder is never written"),
-            RunOp::Move { pos, len, to } => {
-                self.put_tag(out, MOVE, target);
-                put_usize(out, *pos);
-                put_usize(out, *len);
-                put_usize(out, *to);
-            }
             RunOp::Mark { pos, level } => {
                 self.put_tag(out, MARK, target);
                 put_usize(out, *pos);
@@ -1138,7 +1125,6 @@ impl<'a, T: Clone> Planner<'a, T> {
                         RawOp::Insert { .. }
                             | RawOp::Delete { .. }
                             | RawOp::Undo { .. }
-                            | RawOp::Move { .. }
                             | RawOp::Mark { .. }
                             | RawOp::Copy { .. }
                             | RawOp::Aside(_)
@@ -1174,7 +1160,7 @@ impl<'a, T: Clone> Planner<'a, T> {
             let targets: Vec<Lv> = ops
                 .iter()
                 .map(|op| match *op {
-                    Op::Undelete { target } | Op::Undo { target } => target,
+                    Op::Undelete { target } => target,
                     _ => unreachable!("an undo's op"),
                 })
                 .collect();
@@ -1297,10 +1283,6 @@ impl<'a, T: Clone> Planner<'a, T> {
             RawOp::Delete { pos, .. } => {
                 self.new_kinds.extend(std::iter::repeat_n(Kind::Delete, n));
                 PlannedOp::Run(RunOp::Delete { pos, len: n })
-            }
-            RawOp::Move { pos, len, to } => {
-                self.new_kinds.push(Kind::Move);
-                PlannedOp::Run(RunOp::Move { pos, len, to })
             }
             RawOp::Mark { pos, level } => {
                 self.new_kinds.push(Kind::Mark);
@@ -1437,17 +1419,11 @@ impl<'a, T: Clone> Planner<'a, T> {
                         return Err(DecodeError::Invalid("an undo of something in another container"));
                     }
                     let target = undone;
-                    let (op, kind) = match self.kind(target) {
-                        Some(Kind::Delete) => (Op::Undelete { target }, Kind::Undelete),
-                        Some(Kind::Move | Kind::Undo) => (Op::Undo { target }, Kind::Undo),
-                        _ => {
-                            return Err(DecodeError::Invalid(
-                                "an undo of something not a delete, a move or an undo of a move",
-                            ));
-                        }
-                    };
-                    self.new_kinds.push(kind);
-                    ops.push(op);
+                    if self.kind(target) != Some(Kind::Delete) {
+                        return Err(DecodeError::Invalid("an undo of something not a delete"));
+                    }
+                    self.new_kinds.push(Kind::Undelete);
+                    ops.push(Op::Undelete { target });
                 }
                 PlannedOp::Undos(ops)
             }
@@ -1705,7 +1681,6 @@ pub(crate) fn dump_chunk<T: Codec + serde::Serialize>(
             RawOp::Undo { targets } => json!({"undo": {
                 "targets": targets.iter().map(spell).collect::<Result<Vec<_>, _>>()?
             }}),
-            RawOp::Move { pos, len, to } => json!({"move": {"pos": pos, "count": len, "to": to}}),
             RawOp::Mark { pos, level } => json!({"mark": {"pos": pos, "level": level}}),
             RawOp::Copy { pos, len, sources } => {
                 let sources = sources
@@ -1873,11 +1848,6 @@ fn get_op<T: Codec>(input: &mut &[u8]) -> Result<(Option<usize>, RawOp<T>), Deco
         },
         UNDO => RawOp::Undo {
             targets: get_refs(input)?,
-        },
-        MOVE => RawOp::Move {
-            pos: get_usize(input)?,
-            len: get_usize(input)?,
-            to: get_usize(input)?,
         },
         MARK => RawOp::Mark {
             pos: get_usize(input)?,
@@ -2095,32 +2065,6 @@ mod tests {
 }
 
 #[cfg(test)]
-mod move_tests {
-    use crate::oplog::OpLog;
-
-    /// A chunk holding a move reads back as the same events.
-    #[test]
-    fn a_move_round_trips() {
-        let mut log = OpLog::<char>::new();
-        let a = log.agent("a");
-        let v = log.add_insert(None, a, &[], 0, "abcdef".chars());
-        let v = log.add_move(None, a, &v, 1..3, 5);
-        log.add_insert(None, a, &v, 0, "x".chars());
-        let mut bytes = Vec::new();
-        log.view().encode_chunk(0..log.len(), &mut bytes);
-        let mut back = OpLog::<char>::new();
-        assert_eq!(back.decode_chunk(&bytes), Ok(log.len()));
-        for lv in 0..log.len() {
-            assert_eq!(
-                format!("{:?}", back.view().event(lv)),
-                format!("{:?}", log.view().event(lv))
-            );
-        }
-        assert_eq!(back.view().checkout(back.version()), log.view().checkout(log.version()));
-    }
-}
-
-#[cfg(test)]
 mod golden {
     use crate::oplog::{Log, Lv, OpLog};
 
@@ -2135,7 +2079,7 @@ mod golden {
         let vb = log.add_insert(None, b, &v, 11, "!?".chars());
         let vb = log.add_mark(None, b, &vb, 0, 2);
         let both = log.union(&va, &vb);
-        let v = log.add_move(None, a, &both, 0..3, 7);
+        let v = log.add_delete(None, a, &both, 0..3);
         let dels: Vec<Lv> = (11..14).collect();
         let v = log.add_undelete(b, &v, dels);
         let v = log.add_insert(None, b, &v, 1, "é".chars());
@@ -2167,7 +2111,7 @@ mod golden {
     }
 
     #[rustfmt::skip]
-    const ALL: &[u8] = &[0, 2, 5, 97, 108, 105, 99, 101, 3, 98, 111, 98, 8, 0, 0, 0, 0, 0, 11, 11, 104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100, 0, 0, 1, 2, 2, 2, 3, 1, 0, 1, 8, 0, 11, 2, 2, 33, 63, 1, 0, 1, 2, 8, 0, 2, 0, 0, 2, 8, 2, 6, 0, 3, 7, 1, 0, 1, 2, 4, 3, 14, 12, 10, 1, 0, 1, 2, 0, 1, 1, 2, 195, 169, 0, 0, 1, 2, 2, 0, 1];
+    const ALL: &[u8] = &[0, 2, 5, 97, 108, 105, 99, 101, 3, 98, 111, 98, 8, 0, 0, 0, 0, 0, 11, 11, 104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100, 0, 0, 1, 2, 2, 2, 3, 1, 0, 1, 8, 0, 11, 2, 2, 33, 63, 1, 0, 1, 2, 8, 0, 2, 0, 0, 2, 8, 2, 2, 0, 3, 1, 0, 1, 2, 4, 3, 18, 16, 14, 1, 0, 1, 2, 0, 1, 1, 2, 195, 169, 0, 0, 1, 2, 2, 0, 1];
     #[rustfmt::skip]
-    const GAPS: &[u8] = &[0, 2, 5, 97, 108, 105, 99, 101, 3, 98, 111, 98, 5, 0, 6, 1, 1, 2, 0, 3, 6, 6, 108, 111, 32, 119, 111, 114, 0, 6, 1, 1, 11, 2, 2, 2, 1, 0, 1, 1, 10, 0, 11, 1, 1, 33, 1, 10, 1, 3, 5, 0, 1, 1, 2, 195, 169, 0, 2, 1, 2, 2, 0, 1];
+    const GAPS: &[u8] = &[0, 2, 5, 97, 108, 105, 99, 101, 3, 98, 111, 98, 5, 0, 6, 1, 1, 2, 0, 3, 6, 6, 108, 111, 32, 119, 111, 114, 0, 6, 1, 1, 11, 2, 2, 2, 1, 0, 1, 1, 10, 0, 11, 1, 1, 33, 1, 10, 1, 3, 5, 0, 1, 1, 2, 195, 169, 0, 6, 1, 2, 2, 0, 1];
 }

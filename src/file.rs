@@ -11,7 +11,7 @@
 //!            (other kinds are skipped, so they can be added)
 //! snapshot = document (count, items as a run), then its accountant's
 //!            books: version (count, then events), identities, anchors,
-//!            outline, moved blocks; then [extension]: what it carries
+//!            outline; then [extension]: what it carries
 //!            beside the books, as JSON (see `ext.rs`), only when there's
 //!            something in it
 //! ```

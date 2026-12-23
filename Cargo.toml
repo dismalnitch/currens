@@ -10,15 +10,8 @@ publish = false
 
 [features]
 # For timing when speed is the focus, not correctness: debug builds skip
-# their slow self-checks (the fast window run beside the simple walk's,
-# step by step, and the layouts it checks against a drawing). Release
-# builds never run them anyway.
+# their slow self-checks. Release builds never run them anyway.
 perf = []
-# Range moves with identity (#20): research, off the path to shipping since
-# #68 (a move is a delete and a paste of what it deleted). The engine
-# still reads them, from older histories; their own tests (moves, copies,
-# undo_moves), which keep finding divergences (#61), run only with this.
-range-moves = []
 
 [dependencies]
 # The sum tree and the rope: github.com/dismalnitch/meitar, pinned by tag.
@@ -39,11 +32,6 @@ unicode-bidi = "0.3.18"
 # benchmark_data/fetch.sh.
 [[bench]]
 name = "traces"
-harness = false
-
-# What moves cost: a synthetic book, against the same with no moves.
-[[bench]]
-name = "moves"
 harness = false
 
 # What a text's units, reconciling and sections cost.

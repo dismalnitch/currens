@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use currens::{Accountant, AgentId, Change, Comment, CommentState, Lv, OpLog, copies};
+use currens::{Accountant, AgentId, Change, Comment, CommentState, Lv, OpLog, reference};
 use proptest::prelude::*;
 
 struct Writer {
@@ -80,17 +80,6 @@ fn an_undo_of_the_delete_brings_it_back_exactly() {
     assert_eq!(w.books.comment(c).map(|c| c.span), Some(4..7));
     let ids_after: Vec<Lv> = (0..w.doc.len()).map(|p| w.item(p)).collect();
     assert_eq!(ids_after, ids_before, "the same items, as themselves");
-}
-
-#[test]
-fn a_comment_goes_with_a_moved_section() {
-    let (mut log, mut w, c) = big();
-    // "big " to the end.
-    let v = log.add_move(None, w.me, w.books.version(), 4..8, 11);
-    w.merge(&log, &v);
-    assert_eq!(w.doc.iter().collect::<String>(), "the dogbig ");
-    let span = w.books.comment(c).unwrap().span;
-    assert_eq!(w.text(span), "big");
 }
 
 #[test]
@@ -192,12 +181,6 @@ fn resolving_and_undoing_by_step() {
 enum Act {
     Type(usize, prop::sample::Index, char),
     Delete(usize, prop::sample::Index),
-    Move(
-        usize,
-        prop::sample::Index,
-        prop::sample::Index,
-        prop::sample::Index,
-    ),
     Comment(usize, prop::sample::Index, prop::sample::Index),
     /// Deletes a comment's whole span, and types in its place.
     Replace(usize, prop::sample::Index, u8),
@@ -211,7 +194,6 @@ fn acts() -> impl Strategy<Value = Vec<Act>> {
     let act = prop_oneof![
         4 => (0..3usize, i(), prop::char::range('a', 'e')).prop_map(|(w, p, c)| Act::Type(w, p, c)),
         2 => (0..3usize, i()).prop_map(|(w, p)| Act::Delete(w, p)),
-        1 => (0..3usize, i(), i(), i()).prop_map(|(w, a, b, t)| Act::Move(w, a, b, t)),
         2 => (0..3usize, i(), i()).prop_map(|(w, a, b)| Act::Comment(w, a, b)),
         2 => (0..3usize, i(), 1u8..4).prop_map(|(w, k, n)| Act::Replace(w, k, n)),
         1 => (0..3usize, i(), prop::char::range('x', 'z')).prop_map(|(w, k, c)| Act::Body(w, k, c)),
@@ -232,7 +214,7 @@ proptest! {
         for act in acts {
             let w = match act {
                 Act::Sync(_, b) => b,
-                Act::Type(w, ..) | Act::Delete(w, ..) | Act::Move(w, ..) | Act::Comment(w, ..)
+                Act::Type(w, ..) | Act::Delete(w, ..) | Act::Comment(w, ..)
                 | Act::Replace(w, ..) | Act::Body(w, ..) | Act::Undo(w) => w,
             };
             let me = ws[w].me;
@@ -250,15 +232,6 @@ proptest! {
                     let at = p.index(len);
                     let v = log.add_delete(None, me, ws[w].books.version(), at..at + 1);
                     ws[w].merge(&log, &v);
-                }
-                Act::Move(_, a, b, t) if len > 0 => {
-                    let (a, b) = (a.index(len), b.index(len));
-                    let (a, b) = (a.min(b), a.max(b) + 1);
-                    let to = t.index(len + 1);
-                    if to <= a || to >= b {
-                        let v = log.add_move(None, me, ws[w].books.version(), a..b, to);
-                        ws[w].merge(&log, &v);
-                    }
                 }
                 Act::Comment(_, a, b) if len > 0 => {
                     let (a, b) = (a.index(len), b.index(len));
@@ -313,7 +286,7 @@ proptest! {
                 log.end_group(me);
             }
             let at = ws[w].books.version().to_vec();
-            prop_assert_eq!(&ws[w].doc, &copies::checkout(log.view(), &at));
+            prop_assert_eq!(&ws[w].doc, &reference::checkout(log.view(), &at));
             for c in ws[w].books.comments() {
                 prop_assert!(c.span.end <= ws[w].doc.len());
             }
@@ -324,7 +297,7 @@ proptest! {
         for w in &mut ws {
             w.merge(&log, &all);
         }
-        let ids: BTreeSet<Lv> = copies::identities(log.view(), &all).into_iter().collect();
+        let ids: BTreeSet<Lv> = reference::identities(log.view(), &all).into_iter().collect();
         let shown = |w: &Writer| -> Vec<Comment> {
             w.books
                 .comments()

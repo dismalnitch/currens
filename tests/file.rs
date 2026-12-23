@@ -165,9 +165,7 @@ fn events(log: &OpLog<char>) -> Events {
                 Op::Insert { pos, item } => format!("ins {pos} {item}"),
                 Op::Delete { pos } => format!("del {pos}"),
                 Op::Undelete { target } => format!("undel {:?}", stable(target)),
-                Op::Move { pos, len, to } => format!("move {pos} {len} {to}"),
                 Op::Mark { pos, level } => format!("mark {pos} {level}"),
-                Op::Undo { target } => format!("undo {:?}", stable(target)),
                 Op::Aside(a) => format!("aside {a:?}"),
                 Op::Elsewhere => "elsewhere".to_string(),
             };

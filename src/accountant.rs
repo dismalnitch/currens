@@ -2,11 +2,10 @@
 //! side, so merges stay cheap and nothing loses track of itself.
 //!
 //! The document is the replica's own: a `Vec`, a rope, anything that can
-//! insert, delete and move items. It never holds CRDT state. The
+//! insert and delete items. It never holds CRDT state. The
 //! accountant keeps the books instead: the version the document is at, who
-//! each item is ([`Identities`]), the watched items ([`Anchors`]), the
-//! outline (which items start sections: see `outline.rs`), and the moved
-//! blocks (see `blocks.rs`). [`merge`](Accountant::merge) brings
+//! each item is ([`Identities`]), the watched items ([`Anchors`]), and the
+//! outline (which items start sections: see `outline.rs`). [`merge`](Accountant::merge) brings
 //! them all up to a new version and hands back the [`Change`]s that bring
 //! the document there too. That's the whole contract: changes out, books
 //! kept.
@@ -21,7 +20,6 @@ use crate::codec::{DecodeError, get_usize, put_usize};
 
 use crate::anchors::Anchors;
 use crate::oplog::Log;
-use crate::blocks::Blocks;
 use crate::ext::{Ghost, SnapshotExt};
 use crate::ids::Identities;
 use crate::follow::{Pin, Touched};
@@ -36,7 +34,6 @@ pub struct Accountant {
     ids: Identities,
     anchors: Anchors,
     outline: Outline,
-    blocks: Blocks,
     /// The books at the latest versions, for a merge to start from.
     pub(crate) recent: Recent,
     /// Each local writer's undo and redo stacks (see `undo.rs`): this
@@ -84,7 +81,6 @@ impl Accountant {
             ids: Identities::with_window(window),
             anchors: Anchors::new(0),
             outline: Outline::default(),
-            blocks: Blocks::default(),
             recent: Recent::default(),
             history: Default::default(),
             ranges: Default::default(),
@@ -183,20 +179,9 @@ impl Accountant {
 
     /// The section `item` starts: from it to the next section at its level
     /// or above, or the end. `None` if it starts none now. Moving a section
-    /// is moving this range: [`OpLog::add_move`], then [`merge`](Self::merge).
+    /// is moving this range.
     pub fn section_range(&self, item: Lv) -> Option<std::ops::Range<usize>> {
         self.outline.range(item)
-    }
-
-    /// The moved blocks the document shows, sorted: each active move with
-    /// something visible in it, and the positions it covers. For tests.
-    #[doc(hidden)]
-    pub fn moved_blocks(&self) -> Vec<(Lv, std::ops::Range<usize>, bool, bool)> {
-        self.blocks
-            .sorted()
-            .into_iter()
-            .map(|b| (b.lv, b.span, b.hidden.head, b.hidden.tail))
-            .collect()
     }
 
     /// What's been reported since the last time this was called: each
@@ -448,8 +433,6 @@ impl Accountant {
             &to,
             line.as_deref(),
             &mut self.ids,
-            &mut self.blocks,
-            &self.recent,
         );
         // Along a line, each mark makes one change, in order: noted, with
         // the level its item had just before.
@@ -484,7 +467,7 @@ impl Accountant {
         self.pin_ends(log, &new);
         self.pin_items(&refs);
         self.version = to;
-        self.recent.keep(&self.version, &self.ids.ids, &self.blocks);
+        self.recent.keep(&self.version, &self.ids.ids);
         out
     }
 
@@ -512,7 +495,7 @@ impl Accountant {
     }
 
     /// Appends the books' bytes: the version, the identities, the anchors,
-    /// the outline, the blocks.
+    /// the outline.
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         put_usize(out, self.version.len());
         for &lv in &self.version {
@@ -521,7 +504,6 @@ impl Accountant {
         self.ids.encode(out);
         self.anchors.encode(out);
         self.outline.encode(out);
-        self.blocks.encode(out);
     }
 
     /// What the books carry beside their bytes: side data, written as
@@ -559,15 +541,13 @@ impl Accountant {
         let ids = Identities::decode(input, events)?;
         let anchors = Anchors::decode(input, events)?;
         let outline = Outline::decode(input, events)?;
-        let blocks = Blocks::decode(input, events, ids.len())?;
         let mut recent = Recent::default();
-        recent.keep(&version, &ids.ids, &blocks);
+        recent.keep(&version, &ids.ids);
         Ok(Accountant {
             version,
             ids,
             anchors,
             outline,
-            blocks,
             recent,
             history: Default::default(),
             ranges: crate::ranges::Ranges::stale(),
@@ -632,13 +612,13 @@ mod tests {
     use super::*;
     use crate::OpLog;
 
-    /// The books, moved blocks and all, read back as saved.
+    /// The books read back as saved.
     #[test]
     fn the_books_round_trip() {
         let mut log = OpLog::<char>::new();
         let a = log.agent("a");
         let v = log.add_insert(None, a, &[], 0, "abcdef".chars());
-        let v = log.add_move(None, a, &v, 1..3, 5);
+        let v = log.add_delete(None, a, &v, 1..3);
         let mut books = Accountant::new();
         books.merge(log.view(), &v);
         books.watch(2);

@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use currens::{Accountant, AgentId, AuthorRange, Change, Lv, OpLog, copies, ranges};
+use currens::{Accountant, AgentId, AuthorRange, Change, Lv, OpLog, reference, ranges};
 use proptest::prelude::*;
 
 struct Writer {
@@ -78,20 +78,6 @@ fn a_range_follows_its_text() {
     let v = log.set_range(w.me, w.books.version(), id, None);
     w.merge(&log, &v);
     assert_eq!(w.books.range(id), None);
-}
-
-#[test]
-fn a_range_follows_a_moved_section() {
-    let mut log = OpLog::new();
-    let mut w = Writer::new(&mut log, "w");
-    typed(&mut log, &mut w, "AaaBbbCcc");
-    let v = log.add_range(None, w.me, w.books.version(), w.item(4), w.item(5), "needs work");
-    let id = v[0];
-    w.merge(&log, &v);
-    let v = log.add_move(None, w.me, w.books.version(), 3..6, 9);
-    w.merge(&log, &v);
-    assert_eq!(w.doc.iter().collect::<String>(), "AaaCccBbb");
-    assert_eq!(w.books.range(id).map(|r| r.span), Some(7..9));
 }
 
 #[test]
@@ -241,12 +227,6 @@ fn a_range_naming_what_it_cant_is_refused() {
 enum Act {
     Type(usize, prop::sample::Index, char),
     Delete(usize, prop::sample::Index),
-    Move(
-        usize,
-        prop::sample::Index,
-        prop::sample::Index,
-        prop::sample::Index,
-    ),
     Add(usize, prop::sample::Index, prop::sample::Index, u8),
     Set(usize, prop::sample::Index, Option<u8>),
     Undo(usize),
@@ -258,7 +238,6 @@ fn acts() -> impl Strategy<Value = Vec<Act>> {
     let act = prop_oneof![
         4 => (0..3usize, i(), prop::char::range('a', 'e')).prop_map(|(w, p, c)| Act::Type(w, p, c)),
         2 => (0..3usize, i()).prop_map(|(w, p)| Act::Delete(w, p)),
-        1 => (0..3usize, i(), i(), i()).prop_map(|(w, a, b, t)| Act::Move(w, a, b, t)),
         2 => (0..3usize, i(), i(), 0u8..3).prop_map(|(w, a, b, t)| Act::Add(w, a, b, t)),
         2 => (0..3usize, i(), prop::option::of(0u8..3)).prop_map(|(w, k, t)| Act::Set(w, k, t)),
         1 => (0..3usize).prop_map(Act::Undo),
@@ -273,7 +252,7 @@ fn acts() -> impl Strategy<Value = Vec<Act>> {
 type Shown = (Lv, Option<(String, std::ops::Range<usize>)>);
 
 fn naive(log: &OpLog<char>, version: &[Lv]) -> Vec<Shown> {
-    let ids = copies::identities(log.view(), version);
+    let ids = reference::identities(log.view(), version);
     let pos = |item: Lv| ids.iter().position(|&i| i == item);
     ranges::reference(log.view(), version)
         .into_iter()
@@ -293,7 +272,7 @@ proptest! {
         let mut ws: Vec<Writer> = ["a", "b", "c"].iter().map(|n| Writer::new(&mut log, n)).collect();
         for act in acts {
             let w = match act {
-                Act::Type(w, ..) | Act::Delete(w, ..) | Act::Move(w, ..) | Act::Add(w, ..) | Act::Set(w, ..) | Act::Undo(w) => w,
+                Act::Type(w, ..) | Act::Delete(w, ..) | Act::Add(w, ..) | Act::Set(w, ..) | Act::Undo(w) => w,
                 Act::Sync(_, b) => b,
             };
             let me = ws[w].me;
@@ -311,15 +290,6 @@ proptest! {
                     let at = p.index(len);
                     let v = log.add_delete(None, me, &v, at..at + 1);
                     ws[w].merge(&log, &v);
-                }
-                Act::Move(_, a, b, t) if len > 0 => {
-                    let (a, b) = (a.index(len), b.index(len));
-                    let (a, b) = (a.min(b), a.max(b) + 1);
-                    let to = t.index(len + 1);
-                    if to <= a || to >= b {
-                        let v = log.add_move(None, me, &v, a..b, to);
-                        ws[w].merge(&log, &v);
-                    }
                 }
                 Act::Add(_, a, b, t) if len > 0 => {
                     let (a, b) = (a.index(len), b.index(len));
@@ -355,7 +325,7 @@ proptest! {
             }
             // The replica that acted, against where its ranges' ends are.
             let at = ws[w].books.version().to_vec();
-            prop_assert_eq!(&ws[w].doc, &copies::checkout(log.view(), &at));
+            prop_assert_eq!(&ws[w].doc, &reference::checkout(log.view(), &at));
             for (id, want) in naive(&log, &at) {
                 let got = ws[w].books.range(id).map(|r| (r.tag, r.span));
                 prop_assert_eq!(got, want, "range {} at {:?}", id, at);

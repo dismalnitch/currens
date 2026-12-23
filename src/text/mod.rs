@@ -74,9 +74,7 @@ pub enum Edit {
     /// [`TextRef::isolates`] what they are now.
     Isolates,
     /// A section mark that was discarded: it lost to one made at the same
-    /// time (or did nothing from the start). A range move from a history
-    /// made before moves were a delete and an insert (#68) can be lost too. Where its
-    /// text is now, as the text is at this point in the edits: none if
+    /// time. Where its text is now, as the text is at this point in the edits: none if
     /// it's all been deleted. The text doesn't change.
     Lost { ranges: Vec<Range<usize>> },
     /// A hint, safe to ignore: the text at `to` was just moved there from
@@ -339,36 +337,9 @@ impl<M: Measure> Sequence<Piece> for Applying<'_, M> {
         }
     }
 
-    fn move_range(&mut self, range: Range<usize>, to: usize) {
-        let bytes = self.byte(range.start)..self.byte(range.end);
-        let to_byte = self.byte(to);
-        let moved = self.take(range.clone());
-        let at = if to > range.start {
-            to - range.len()
-        } else {
-            to
-        };
-        let text = self.put(at, &moved);
-        // Markers alone moving, or text moving only past markers, leaves
-        // the text as it was. Otherwise it's a delete and an insert, as a
-        // move made now is (#68): this is a range move from a history made
-        // before them.
-        if bytes.is_empty() || (bytes.start..=bytes.end).contains(&to_byte) {
-            self.isolates = true;
-        } else {
-            let at = if to_byte > bytes.start {
-                to_byte - bytes.len()
-            } else {
-                to_byte
-            };
-            self.edits.push(Edit::Delete { range: bytes });
-            self.edits.push(Edit::Insert { at, text });
-        }
-    }
-
-    /// A move or mark discarded: where its text is now, in bytes. Only
+    /// A mark discarded: where its text is now, in bytes. Only
     /// markers there is no text; everything deleted, no ranges.
-    fn lost(&mut self, _op: Lv, _lost_to: Option<Lv>, ranges: &[Range<usize>]) {
+    fn lost(&mut self, _op: Lv, _lost_to: Lv, ranges: &[Range<usize>]) {
         let ranges = ranges
             .iter()
             .map(|r| self.byte(r.start)..self.byte(r.end))

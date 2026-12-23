@@ -21,8 +21,7 @@
 //! A move is a delete and a paste of what it deleted, in one undo step
 //! (#68): the paste's lineage names what each copy carries on, and what's
 //! watched on the old items follows the new ones
-//! ([`Accountant::follow`]). Range moves that keep identity
-//! ([`OpLog::add_move`]) are research, off the path to shipping.
+//! ([`Accountant::follow`]).
 //!
 //! A document's log holds more than its text (#69): a root map beside the
 //! root text, and containers made by writing a new one to a map, each a
@@ -74,11 +73,6 @@ mod comments;
 mod doc;
 pub mod codec;
 pub mod container;
-// Kept in the books' format until it's cleaned out (#20): always empty.
-#[allow(dead_code)]
-mod blocks;
-#[doc(hidden)]
-pub mod copies;
 mod encode;
 mod ext;
 mod fast;
@@ -93,7 +87,6 @@ mod lists;
 mod live;
 mod map;
 mod maps;
-mod merge;
 mod oplog;
 mod order;
 mod pmap;
@@ -101,11 +94,6 @@ mod outline;
 pub mod ranges;
 mod recent;
 pub mod reference;
-#[doc(hidden)]
-pub mod runs;
-// Its moves (portals) retire with #20: it stays the oracle for merges
-// without moves.
-#[allow(dead_code)]
 mod simple;
 mod trees;
 pub mod sync;

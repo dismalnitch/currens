@@ -2,18 +2,16 @@
 //!
 //! The editor decides what a step is, with
 //! [`OpLog::begin_group`]/[`OpLog::end_group`] (a typed word, a paste, a
-//! section move's two events); groups never span writers. Undoing a step
+//! section move's delete and paste); groups never span writers. Undoing a step
 //! makes a step of its own that reverses only the step's own effects:
 //! - its inserts are deleted, where they show;
-//! - its deletes are undone, and its moves (or undos of moves) undone in
-//!   turn (#30): one kind-2 run;
+//! - its deletes are undone: one kind-2 run;
 //! - an undelete in it is reversed by a new delete (deletes stay undone
 //!   for good);
 //! - its marks go back to the levels their items had before it, where the
 //!   step's mark is still the latest.
 //!
-//! What cancels out inside the step (a delete it also undid, a move it
-//! also undid) is left alone. Concurrent edits by others inside what it
+//! What cancels out inside the step (a delete it also undid) is left alone. Concurrent edits by others inside what it
 //! touched survive, as they do with undelete. A redo reverses the undo's
 //! step the same way, so a move comes back with the same copies.
 //!
@@ -374,7 +372,7 @@ impl Accountant {
         for &e in &events {
             // In whichever text (#69).
             let target = match log.view().op_raw(e) {
-                Op::Undelete { target } | Op::Undo { target } => target,
+                Op::Undelete { target } => target,
                 _ => continue,
             };
             if in_step.contains(&target) {
@@ -439,17 +437,17 @@ impl Accountant {
         // A step whose events all cancelled has no first event to read.
         let before = events.first().map(|&e| log.view().event(e).parents).unwrap_or_default();
         let r = Reversal {
+            in_step: &in_step,
             step: events.first().copied().unwrap_or(undo_first),
             undo: undo_first,
             now: &now,
             undo_from: &undo_from,
             before: &before,
-            in_step: &in_step,
             books: self,
         };
         for (_, unit) in units {
             v = match unit {
-                Unit::Text(None, evs) => self.reverse_in_text(log, agent, v, None, &evs, &in_step),
+                Unit::Text(None, evs) => self.reverse_in_text(log, agent, v, None, &evs),
                 Unit::Text(Some(c), evs) => {
                     // The text's own books, if they're at the undo's start;
                     // else built there.
@@ -463,7 +461,7 @@ impl Accountant {
                             &built
                         }
                     };
-                    books.reverse_in_text(log, agent, v, Some(c), &evs, &in_step)
+                    books.reverse_in_text(log, agent, v, Some(c), &evs)
                 }
                 Unit::List(c, evs) => {
                     let kept = trusted(lists.as_deref_mut(), log.view(), &r, c);
@@ -496,7 +494,6 @@ impl Accountant {
         mut v: Vec<Lv>,
         text: Option<Lv>,
         evs: &[Lv],
-        in_step: &HashSet<Lv>,
     ) -> Vec<Lv> {
         let mut to_delete: BTreeSet<Lv> = BTreeSet::new();
         let mut to_undo: Vec<Lv> = Vec::new();
@@ -541,23 +538,6 @@ impl Accountant {
                     to_delete.insert(e);
                 }
                 Op::Delete { .. } => to_undo.push(e),
-                // The latest of a chain of undos in the step (or a move
-                // nothing in it undid): undone, so the chain's state goes
-                // back to what it was. But a chain from a move the step
-                // made, left cancelled, is as if never made: nothing to do.
-                Op::Move { .. } | Op::Undo { .. } => {
-                    let mut x = e;
-                    let mut hops = 0;
-                    while let Op::Undo { target } = log.text_view(text).event(x).op
-                        && in_step.contains(&target)
-                    {
-                        x = target;
-                        hops += 1;
-                    }
-                    if !(log.text_view(text).kind(x) == Kind::Move && hops % 2 == 1) {
-                        to_undo.push(e);
-                    }
-                }
                 Op::Undelete { target } => {
                     to_delete.insert(brought[&target]);
                 }
@@ -626,7 +606,7 @@ impl Accountant {
             at.pop();
             v = log.add_delete(text, agent, &v, first..last + 1);
         }
-        // Deletes and moves undone, by identity: one kind-2 run.
+        // Deletes undone, by identity: one kind-2 run.
         if !to_undo.is_empty() {
             v = log.add_undo(agent, &v, to_undo);
         }

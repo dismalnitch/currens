@@ -2,7 +2,7 @@
 //! place by default; policies can carry it on or fold it; every deletion
 //! that leaves a section headless is reported once, and so is its end.
 
-use currens::copies;
+use currens::reference;
 use currens::{
     Accountant, Ambiguity, Lv, Next, Op, OpLog, Policy, Resolution, Section, Start,
 };
@@ -205,34 +205,6 @@ fn typing_at_the_place_goes_in_the_section_and_a_new_heading_replaces_it() {
 }
 
 #[test]
-fn a_headless_section_moves_with_its_text() {
-    let mut log = OpLog::new();
-    let a = log.agent("a");
-    let v = log.add_insert(None, a, &[], 0, "AaaBbbCcc".chars());
-    let v = log.add_mark(None, a, &v, 0, 1);
-    let v = log.add_mark(None, a, &v, 3, 1);
-    let v = log.add_mark(None, a, &v, 6, 1);
-    let mut r = Replica::new();
-    r.merge(&log, &v);
-    let v = log.add_delete(None, a, &v, 3..4);
-    r.merge(&log, &v);
-    // "bb" is the headless section: moved to the end, it goes along.
-    let range = r.books.section_range(3).unwrap();
-    assert_eq!(range, 3..5);
-    let v = log.add_move(None, a, &v, range, 8);
-    r.merge(&log, &v);
-    assert_eq!(r.doc.iter().collect::<String>(), "AaaCccbb");
-    assert_eq!(
-        r.sections(),
-        vec![
-            (0, 0, 1, Start::Heading),
-            (3, 6, 1, Start::Heading),
-            (6, 3, 1, Start::Headless)
-        ]
-    );
-}
-
-#[test]
 fn headless_sections_are_saved_with_the_books() {
     let (mut log, v, mut r) = two_sections();
     let a = log.agent("a");
@@ -300,7 +272,7 @@ fn history(actions: &[Action]) -> (OpLog<char>, Vec<Vec<Lv>>) {
             Action::Merge(a, b) => versions[a] = log.union(&versions[a], &versions[b]),
             Action::Edit(w, edit) => {
                 let v = versions[w].clone();
-                let len = copies::checkout(log.view(), &v).len();
+                let len = reference::checkout(log.view(), &v).len();
                 let agent = agents[w];
                 versions[w] = match edit {
                     Edit::Insert(p, c) => log.add_insert(None, agent, &v, p.index(len + 1), [c]),
@@ -315,7 +287,10 @@ fn history(actions: &[Action]) -> (OpLog<char>, Vec<Vec<Lv>>) {
                         if to > a && to < b {
                             continue;
                         }
-                        log.add_move(None, agent, &v, a..b, to)
+                        let items = reference::identities(log.view(), &v)[a..b].to_vec();
+                        let at = if to > a { to - (b - a) } else { to };
+                        let v = log.add_delete(None, agent, &v, a..b);
+                        log.add_paste(None, agent, &v, at, &items)
                     }
                     Edit::Undo(k) => {
                         let deletes: Vec<Lv> = (0..log.len())
@@ -404,8 +379,8 @@ proptest! {
                 open.sort_unstable();
                 prop_assert_eq!(&open, &r.books.headless(), "open ambiguities at {:?}\n{}", r.books.version(), describe(&log));
                 let at = r.books.version().to_vec();
-                prop_assert_eq!(&r.doc, &copies::checkout(log.view(), &at), "text at {:?}\n{}", at, describe(&log));
-                let levels = copies::levels(log.view(), &at);
+                prop_assert_eq!(&r.doc, &reference::checkout(log.view(), &at), "text at {:?}\n{}", at, describe(&log));
+                let levels = reference::levels(log.view(), &at);
                 for item in 0..log.len() {
                     prop_assert_eq!(r.books.level(item), levels.get(&item).copied().unwrap_or(0), "level of {} at {:?}\n{}", item, at, describe(&log));
                 }
@@ -413,7 +388,7 @@ proptest! {
                 let sections = r.books.sections();
                 prop_assert!(sections.windows(2).all(|w| w[0].pos <= w[1].pos));
                 prop_assert!(sections.iter().all(|s| s.pos <= r.doc.len()));
-                let ids = copies::identities(log.view(), &at);
+                let ids = reference::identities(log.view(), &at);
                 for s in &sections {
                     if s.start == Start::Heading {
                         prop_assert_eq!(ids[s.pos], s.item);

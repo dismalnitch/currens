@@ -102,19 +102,6 @@ impl Sequence<char> for Text {
         let range = self.0.char_to_offset(range.start)..self.0.char_to_offset(range.end);
         self.0.remove(range);
     }
-
-    fn move_range(&mut self, range: std::ops::Range<usize>, to: usize) {
-        let bytes = self.0.char_to_offset(range.start)..self.0.char_to_offset(range.end);
-        let moved: String = self.0.slice(bytes.clone()).chars().collect();
-        let at = self.0.char_to_offset(to);
-        self.0.remove(bytes.clone());
-        let at = if at > bytes.start {
-            at - bytes.len()
-        } else {
-            at
-        };
-        self.0.insert(at, &moved);
-    }
 }
 
 /// The document at the tip, in a rope: one rope edit per change.

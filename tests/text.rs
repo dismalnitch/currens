@@ -719,9 +719,7 @@ fn section_edits_keep_an_outline() {
 }
 
 /// A move, and an insert made inside what it moves at the same time, used
-/// to panic the merge: "origins in a loop", in currens's `copies.rs`,
-/// with no loop there (currens#59: the check was a limit on the stack, not a
-/// loop found). Found by the isolates' two-writer test; nothing here is an
+/// to panic the merge (currens#59). Found by the isolates' two-writer test; nothing here is an
 /// isolate.
 #[test]
 fn a_move_and_an_insert_at_once() {

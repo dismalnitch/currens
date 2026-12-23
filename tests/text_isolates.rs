@@ -499,13 +499,7 @@ fn pieces() -> impl Strategy<Value = String> {
 
 /// Something done to one of two replicas, or a sync. Numbers are taken
 /// modulo what there is.
-///
-/// Moves aren't among what's tried at random: a move and an insert made
-/// at the same time can panic the merge with no isolate in sight (see
-/// `a_move_and_an_insert_at_once` in `text.rs`). `Do::Move` is here for
-/// when that's mended.
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 enum Do {
     Insert(bool, usize, String),
     InsertIn(bool, usize, bool, String),
@@ -526,6 +520,7 @@ fn doing() -> impl Strategy<Value = Do> {
         4 => (any::<bool>(), n(), s()).prop_map(|(w, a, t)| Do::Insert(w, a, t)),
         3 => (any::<bool>(), n(), any::<bool>(), s()).prop_map(|(w, i, e, t)| Do::InsertIn(w, i, e, t)),
         2 => (any::<bool>(), n(), n()).prop_map(|(w, a, b)| Do::Delete(w, a, b)),
+        2 => (any::<bool>(), n(), n(), n()).prop_map(|(w, a, b, to)| Do::Move(w, a, b, to)),
         3 => (any::<bool>(), n(), n(), any::<bool>()).prop_map(|(w, a, b, d)| Do::Mark(w, a, b, d)),
         1 => (any::<bool>(), n()).prop_map(|(w, i)| Do::Remove(w, i)),
         2 => Just(Do::Sync),

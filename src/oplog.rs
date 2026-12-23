@@ -34,9 +34,7 @@ pub(crate) enum Kind {
     Insert,
     Delete,
     Undelete,
-    Move,
     Mark,
-    Undo,
     /// Beside the text, not in it: see [`Aside`].
     Aside,
     /// A map's write (#70): a key set, or removed.
@@ -77,22 +75,10 @@ pub enum Op<T> {
     /// undelete of a delete exists, that delete is undone for good; a redo
     /// is a new delete.
     Undelete { target: Lv },
-    /// Moves the `len` items at `pos` to `to` (a position in the document
-    /// as it is, outside them or at either end), keeping their identities:
-    /// the same items, somewhere else. See `reference.rs` for what a move
-    /// does when others edit or move at the same time.
-    Move { pos: usize, len: usize, to: usize },
     /// Marks the item at `pos` as starting a section at `level`; level 0
     /// unmarks it. The mark is the item's, wherever it goes; the latest
     /// mark of an item wins (see `reference.rs`).
     Mark { pos: usize, level: u8 },
-    /// Undoes `target`, an earlier event this one includes: a move, or an
-    /// undo of one (#30). A move is cancelled while an undo of it is in
-    /// force: its originals come back where they were, its copies go. An
-    /// undo is in force unless an undo of it is: so a redo is an undo of
-    /// the undo, and brings back the same copies. (Deletes are undone by
-    /// [`Op::Undelete`]; in a chunk, both are kind 2.)
-    Undo { target: Lv },
     /// Something beside the text, not in it: the walk passes over it, and
     /// the [`Accountant`](crate::Accountant) keeps it.
     Aside(Aside),
@@ -269,12 +255,8 @@ pub(crate) enum RunOp<T> {
     /// Deletes `target..target + len` undone, in order: undoing a run of
     /// deletes.
     Undelete { target: Lv, len: usize },
-    /// One move: moves don't run together.
-    Move { pos: usize, len: usize, to: usize },
-    /// One mark: marks don't run together either.
+    /// One mark: marks don't run together.
     Mark { pos: usize, level: u8 },
-    /// One undo of a move, or of an undo of one.
-    Undo { target: Lv },
     /// One event beside the text.
     Aside(Aside),
     /// One write to a map (#70): `key` set to `value`.
@@ -298,9 +280,7 @@ impl<T> RunOp<T> {
         match self {
             RunOp::Insert { items, .. } => items.len(),
             RunOp::Delete { len, .. } | RunOp::Undelete { len, .. } => *len,
-            RunOp::Move { .. }
-            | RunOp::Mark { .. }
-            | RunOp::Undo { .. }
+            RunOp::Mark { .. }
             | RunOp::Aside(_)
             | RunOp::Set { .. }
             | RunOp::Remove { .. }
@@ -314,8 +294,7 @@ impl<T> RunOp<T> {
         match self {
             RunOp::Delete { pos, len } => RunOp::Delete { pos, len },
             RunOp::Undelete { target, len } => RunOp::Undelete { target, len },
-            RunOp::Undo { target } => RunOp::Undo { target },
-            _ => unreachable!("only deletes, undeletes and undos change item type"),
+            _ => unreachable!("only deletes and undeletes change item type"),
         }
     }
 }
@@ -679,7 +658,7 @@ impl<'a, T> Log<'a, T> {
                 one_sided -= 1;
             }
             visited.push((lv, side));
-            if let Some(d) = self.needs_replayed(lv) {
+            if let Some(d) = (self.kind(lv) == Kind::Undelete).then(|| self.undeleted(lv)) {
                 earliest_needed = Some(earliest_needed.map_or(d, |e| e.min(d)));
             }
             for p in self.parents(lv) {
@@ -902,9 +881,8 @@ impl<T: Clone> OpLog<T> {
     }
 
     /// Undoes `targets`, in a document at `parents`, as `agent`: one event
-    /// each, in order. A delete is undone by an undelete; a move, or an
-    /// undo of one (a redo), by an undo (#30). Each must be an event
-    /// `parents` includes. Returns the version after.
+    /// each, in order: deletes, each undone by an undelete. Each must be an
+    /// event `parents` includes. Returns the version after.
     pub fn add_undo(
         &mut self,
         agent: AgentId,
@@ -917,11 +895,7 @@ impl<T: Clone> OpLog<T> {
                 self.contains(parents, target),
                 "an undo undoes an event it includes"
             );
-            let op = match self.view().raw_kind(target) {
-                Kind::Delete => Op::Undelete { target },
-                Kind::Move | Kind::Undo => Op::Undo { target },
-                kind => panic!("event {target} is a {kind:?}: nothing to undo"),
-            };
+            let op = Op::Undelete { target };
             let seq = self.next_seq[agent.0 as usize];
             let lv = self.push(agent, seq, version, op);
             version = vec![lv];
@@ -1037,37 +1011,6 @@ impl<T: Clone> OpLog<T> {
     }
 
 
-    /// Moves the items in `range` to `to` (a position in the document as
-    /// it is, outside `range`), in a document at `parents`, as `agent`,
-    /// keeping their identities. Returns the version after.
-    ///
-    /// **Research, off the path to shipping (#68).** Range moves with
-    /// identity under concurrency are an open problem, and every known
-    /// divergence lives here (#61). A move to ship is a delete, an insert
-    /// a paste ([`add_paste`](Self::add_paste)) of what it deleted, in one step: what
-    /// `currens::text` does. This stays so older histories read, and for the
-    /// research (their tests: `--features range-moves`).
-    pub fn add_move(
-        &mut self,
-        text: Option<Lv>,
-        agent: AgentId,
-        parents: &[Lv],
-        range: Range<usize>,
-        to: usize,
-    ) -> Vec<Lv> {
-        assert!(
-            to <= range.start || to >= range.end,
-            "can't move {range:?} into itself, to {to}"
-        );
-        let seq = self.next_seq[agent.0 as usize];
-        let op = Op::Move {
-            pos: range.start,
-            len: range.len(),
-            to,
-        };
-        vec![self.push_in(text, agent, seq, normalize(parents.to_vec()), op)]
-    }
-
     /// Marks the item at `pos` as starting a section at `level` (0 to
     /// unmark), in a document at `parents`, as `agent`. Returns the version
     /// after.
@@ -1163,11 +1106,6 @@ impl<T: Clone> OpLog<T> {
                         .view().local(other, target)
                         .expect("an undelete's target arrives before it"),
                 },
-                Op::Undo { target } => Op::Undo {
-                    target: self
-                        .view().local(other, target)
-                        .expect("an undo's target arrives before it"),
-                },
                 Op::Aside(a) => Op::Aside(a.map(|lv| {
                     self.view().local(other, lv)
                         .expect("what an aside names arrives before it")
@@ -1204,12 +1142,12 @@ impl<T: Clone> OpLog<T> {
     }
 
     /// Adds one event editing `target` (#69; `None`: the root text). An
-    /// undo's target is its delete's or move's container, whatever
+    /// undo's target is its delete's container, whatever
     /// `target` says.
     fn push_in(&mut self, target: Option<Lv>, agent: AgentId, seq: u64, parents: Vec<Lv>, op: Op<T>) -> Lv {
         // An event that names an earlier one goes to that one's text.
         let named = match &op {
-            Op::Undelete { target: t } | Op::Undo { target: t } => Some(*t),
+            Op::Undelete { target: t } => Some(*t),
             Op::Aside(Aside::RangeSet { range, .. }) => Some(*range),
             Op::Aside(Aside::Repin { link, .. }) => Some(*link),
             Op::Aside(a) => a.comment(),
@@ -1257,12 +1195,6 @@ impl<T: Clone> OpLog<T> {
                 "an undelete undoes an earlier delete"
             );
         }
-        if let Op::Undo { target } = op {
-            assert!(
-                target < lv && matches!(self.view().raw_kind(target), Kind::Move | Kind::Undo),
-                "an undo undoes an earlier move, or an undo of one"
-            );
-        }
         match &op {
             Op::Aside(Aside::RangeAdd { start, end, .. }) => assert!(
                 [start, end]
@@ -1305,9 +1237,7 @@ impl<T: Clone> OpLog<T> {
             Op::Insert { pos, item } => RunOp::Insert { pos, items: vec![item] },
             Op::Delete { pos } => RunOp::Delete { pos, len: 1 },
             Op::Undelete { target } => RunOp::Undelete { target, len: 1 },
-            Op::Move { pos, len, to } => RunOp::Move { pos, len, to },
             Op::Mark { pos, level } => RunOp::Mark { pos, level },
-            Op::Undo { target } => RunOp::Undo { target },
             Op::Aside(a) => RunOp::Aside(a),
             Op::Elsewhere => panic!("an event elsewhere is added where it's made"),
         };
@@ -1387,9 +1317,7 @@ impl<'a, T: Clone> Log<'a, T> {
             },
             RunOp::Delete { pos, .. } => Op::Delete { pos: *pos },
             RunOp::Undelete { target, .. } => Op::Undelete { target: target + k },
-            &RunOp::Move { pos, len, to } => Op::Move { pos, len, to },
             &RunOp::Mark { pos, level } => Op::Mark { pos, level },
-            &RunOp::Undo { target } => Op::Undo { target },
             RunOp::Aside(a) => Op::Aside(a.clone()),
             RunOp::List => match run.list.expect("a list's run") {
                 RunOp::Insert { .. } => Op::Elsewhere,
@@ -1515,7 +1443,7 @@ impl<T> OpLog<T> {
         op: RunOp<T>,
     ) -> Lv {
         debug_assert!(
-            !matches!(op, RunOp::Undelete { .. } | RunOp::Undo { .. }),
+            !matches!(op, RunOp::Undelete { .. }),
             "undos go one at a time"
         );
         match target {
@@ -1528,7 +1456,7 @@ impl<T> OpLog<T> {
     /// inserts, or its deletes.
     pub(crate) fn push_list_run(&mut self, list: Lv, agent: AgentId, seq: u64, parents: Vec<Lv>, op: RunOp<Value>) -> Lv {
         debug_assert!(
-            !matches!(op, RunOp::Undelete { .. } | RunOp::Undo { .. }),
+            !matches!(op, RunOp::Undelete { .. }),
             "undos go one at a time"
         );
         self.push_list_op(list, agent, seq, parents, op, run_joins)
@@ -1679,33 +1607,6 @@ impl<'a, T> Log<'a, T> {
         kind_of(run.op)
     }
 
-    /// What undo `lv` undoes: a move, or an undo of one.
-    pub(crate) fn undone(&self, lv: Lv) -> Lv {
-        let run = self.run_of(lv);
-        match (run.list, run.op) {
-            (Some(&RunOp::Undo { target }), _) | (None, &RunOp::Undo { target }) => target,
-            _ => panic!("event {lv} isn't an undo"),
-        }
-    }
-
-    /// The move at the end of undo `lv`'s chain of targets.
-    pub(crate) fn undone_move(&self, mut lv: Lv) -> Lv {
-        while self.kind(lv) == Kind::Undo {
-            lv = self.undone(lv);
-        }
-        lv
-    }
-
-    /// What an undo-like event needs replayed with it, so the merge knows
-    /// what it brings back: an undelete's delete, an undo's move.
-    pub(crate) fn needs_replayed(&self, lv: Lv) -> Option<Lv> {
-        match self.kind(lv) {
-            Kind::Undelete => Some(self.undeleted(lv)),
-            Kind::Undo => Some(self.undone_move(lv)),
-            _ => None,
-        }
-    }
-
     /// The delete undelete `lv` undoes.
     pub(crate) fn undeleted(&self, lv: Lv) -> Lv {
         let run = self.run_of(lv);
@@ -1722,9 +1623,7 @@ fn kind_of<T>(op: &RunOp<T>) -> Kind {
         RunOp::Insert { .. } => Kind::Insert,
         RunOp::Delete { .. } => Kind::Delete,
         RunOp::Undelete { .. } => Kind::Undelete,
-        RunOp::Move { .. } => Kind::Move,
         RunOp::Mark { .. } => Kind::Mark,
-        RunOp::Undo { .. } => Kind::Undo,
         RunOp::Aside(_) => Kind::Aside,
         RunOp::Set { .. } => Kind::Set,
         RunOp::Remove { .. } => Kind::Remove,
@@ -1733,14 +1632,13 @@ fn kind_of<T>(op: &RunOp<T>) -> Kind {
     }
 }
 
-/// Event `k` of a list's run `op` that has no items: a delete, an
-/// undelete or an undo.
+/// Event `k` of a list's run `op` that has no items: a delete or an
+/// undelete.
 fn op_of<T>(op: &RunOp<Value>, k: usize) -> Op<T> {
     match *op {
         RunOp::Delete { pos, .. } => Op::Delete { pos },
         RunOp::Undelete { target, .. } => Op::Undelete { target: target + k },
-        RunOp::Undo { target } => Op::Undo { target },
-        _ => unreachable!("a list's run is value inserts, deletes, undeletes or undos"),
+        _ => unreachable!("a list's run is value inserts, deletes or undeletes"),
     }
 }
 

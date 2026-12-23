@@ -34,18 +34,8 @@ pub(crate) fn place<P: Placed>(
 ) -> usize {
     let len = list.len() as isize;
     let left_at = left.map_or(-1, |l| index_of(l) as isize);
-    // A right origin laid out before the left one (moves' rules can map an
-    // origin far off: see `copies.rs`) says nothing: as if there were none.
-    // Then every pair of origins is in order. That isn't quite enough for
-    // where an item lands not to depend on the order things were laid out
-    // in: a right origin carried deep into a sibling's subtree can still
-    // put a later sibling either side of it (currens#59). So both layouts
-    // lay records out in the same order, one every replica agrees on: by
-    // the event that made each, in Lamport order.
-    let right_at = right
-        .map(|r| index_of(r) as isize)
-        .filter(|&r| r > left_at)
-        .unwrap_or(len);
+    let right_at = right.map_or(len, |r| index_of(r) as isize);
+    debug_assert!(left_at < right_at, "an item's origins are in order");
 
     let mut dest = left_at + 1;
     let mut scanning = false;
@@ -59,11 +49,7 @@ pub(crate) fn place<P: Placed>(
         }
         let other = &list[i as usize];
         let other_left = other.left().map_or(-1, |l| index_of(l) as isize);
-        let other_right = other
-            .right()
-            .map(|r| index_of(r) as isize)
-            .filter(|&r| r > other_left)
-            .unwrap_or(len);
+        let other_right = other.right().map_or(len, |r| index_of(r) as isize);
 
         // Its left origin is before ours: we're past the items that could
         // go before us.

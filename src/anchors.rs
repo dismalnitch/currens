@@ -426,7 +426,6 @@ impl Anchors {
             Change::Delete { range } => {
                 self.remove(range.clone());
             }
-            Change::Move { range, to } => self.move_range(range.clone(), *to),
             Change::Mark { .. } | Change::Lost { .. } => {}
         }
     }
@@ -466,42 +465,6 @@ impl Anchors {
             self.unmark(&key, false);
         }
         self.place(pos, item);
-    }
-
-    /// The items in `range` move to `to` (a position before the move,
-    /// outside the range): watched ones among them go with them.
-    pub fn move_range(&mut self, range: Range<usize>, to: usize) {
-        let n = range.len();
-        if n == 0 || to == range.start || to == range.end {
-            return;
-        }
-        // The watched items inside, and how far in: ghosts at the start too,
-        // since they stand before what's moving.
-        let mut inside = Vec::new();
-        {
-            let mut cursor = self.marks.cursor::<Span>();
-            cursor.seek(&Pos(range.start), Bias::Left);
-            while let Some(m) = cursor.item() {
-                let at = cursor.start().items + m.before;
-                if at >= range.end {
-                    break;
-                }
-                if at >= range.start {
-                    inside.push((m.item, at - range.start, m.ghost, m.left, m.key.clone()));
-                }
-                cursor.next();
-            }
-        }
-        for (item, _, ghost, _, key) in &inside {
-            self.keys.remove(item);
-            self.unmark(key, !ghost);
-        }
-        self.remove(range.clone());
-        let at = if to > range.start { to - n } else { to };
-        self.insert(at, n);
-        for (item, offset, ghost, left, _) in inside {
-            self.put_mark(at + offset, item, ghost, left);
-        }
     }
 
     /// `n` new items go in at `pos`.
@@ -712,11 +675,6 @@ mod fallback_tests {
         Insert(prop::sample::Index, usize),
         Watch(prop::sample::Index),
         Delete(prop::sample::Index, usize),
-        Move(
-            prop::sample::Index,
-            prop::sample::Index,
-            prop::sample::Index,
-        ),
         Revive(prop::sample::Index, prop::sample::Index),
         Unwatch(prop::sample::Index),
     }
@@ -727,7 +685,6 @@ mod fallback_tests {
             3 => (i(), 1usize..4).prop_map(|(p, n)| Step::Insert(p, n)),
             3 => i().prop_map(Step::Watch),
             3 => (i(), 1usize..4).prop_map(|(p, n)| Step::Delete(p, n)),
-            2 => (i(), i(), i()).prop_map(|(a, b, t)| Step::Move(a, b, t)),
             2 => (i(), i()).prop_map(|(g, p)| Step::Revive(g, p)),
             1 => i().prop_map(Step::Unwatch),
         ]
@@ -778,28 +735,6 @@ mod fallback_tests {
                             }
                         }
                         model.splice(from..to, kept);
-                    }
-                    Step::Move(x, y, t) if len > 0 => {
-                        let (x, y) = (x.index(len), y.index(len));
-                        let (start, end) = (x.min(y), x.max(y) + 1);
-                        let to = t.index(len + 1);
-                        if to > start && to < end {
-                            continue;
-                        }
-                        a.move_range(start..end, to);
-                        if to == start || to == end {
-                            continue;
-                        }
-                        let (from, until) = (ghosts_from(&model, start), ghosts_from(&model, end));
-                        let block: Vec<Slot> = model[from..until].to_vec();
-                        let at = ins(&model, to);
-                        if to > start {
-                            model.splice(at..at, block);
-                            model.drain(from..until);
-                        } else {
-                            model.drain(from..until);
-                            model.splice(at..at, block);
-                        }
                     }
                     Step::Revive(g, p) => {
                         let ghosts: Vec<Lv> = model.iter().filter_map(|s| match s { Slot::Ghost(i) => Some(*i), _ => None }).collect();
